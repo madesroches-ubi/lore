@@ -28,6 +28,7 @@ hyper = { workspace = true, features = ["server", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 jsonwebtoken = { workspace = true }
 opentelemetry = { workspace = true }
+opentelemetry-http = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
 parking_lot = { workspace = true }
 percent-encoding = { workspace = true }

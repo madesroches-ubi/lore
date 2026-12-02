@@ -171,8 +171,10 @@ lz4-sys = "1.11"
 zstd-sys = { version = "2.0", default-features = false, features = ["experimental"] }
 mockall = "0.13.1"
 opentelemetry = "0.31.0"
+opentelemetry-http = { version = "0.31.0", default-features = false, features = ["reqwest"] }
 opentelemetry-otlp = { version = "0.31.0", default-features = false, features = [
     "grpc-tonic",
+    "http-proto",
     "tls",
     "tls-roots",
     "trace",

@@ -61,6 +61,19 @@ pub struct ExporterConfig {
     pub endpoint: String,
     pub queue_size: usize,
     pub timeout: u64,
+    #[serde(default)]
+    pub protocol: ExporterProtocol,
+}
+
+/// The OTLP transport an exporter sends over. The names are the values of
+/// `OTEL_EXPORTER_OTLP_PROTOCOL`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum ExporterProtocol {
+    #[default]
+    #[serde(rename = "grpc")]
+    Grpc,
+    #[serde(rename = "http/protobuf")]
+    HttpProtobuf,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

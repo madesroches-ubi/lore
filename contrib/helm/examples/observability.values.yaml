@@ -1,4 +1,4 @@
-# Ship logs/metrics/traces to an OTLP collector (OTLP/gRPC push — no /metrics scrape).
+# Ship logs/metrics/traces to an OTLP collector (OTLP push — no /metrics scrape).
 image:
   repository: ghcr.io/epicgames/lore/loreserver
   tag: ""  # empty = the chart's appVersion
@@ -6,6 +6,9 @@ image:
 telemetry:
   exporter:
     endpoint: http://otel-collector.observability.svc.cluster.local:4317
+    # Over OTLP/HTTP instead, a base URL; Lore appends /v1/<signal>:
+    #   endpoint: http://otel-collector.observability.svc.cluster.local:4318
+    #   protocol: http/protobuf
   logger:
     enableOtlp: true
   traces:

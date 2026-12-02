@@ -31,6 +31,7 @@ tracing = { workspace = true }
 bytes = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true }
+toml = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [lints]

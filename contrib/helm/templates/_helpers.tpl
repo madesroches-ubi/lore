@@ -485,7 +485,7 @@ A list of strings as a TOML array.
 
 {{/*
 Telemetry (OTLP) TOML block for the server config. Lore exports logs/metrics/traces
-over OTLP/gRPC — there is no Prometheus scrape endpoint — so this configures an OTLP
+over OTLP (gRPC or HTTP) — there is no Prometheus scrape endpoint — so this configures an OTLP
 exporter. Callers gate this on .Values.telemetry.exporter.endpoint (setting the
 endpoint is what actually enables export). Call with the root context.
 */}}
@@ -495,6 +495,7 @@ endpoint is what actually enables export). Call with the root context.
 endpoint = {{ $t.exporter.endpoint | quote }}
 queue_size = {{ $t.exporter.queueSize }}
 timeout = {{ $t.exporter.timeoutMs }}
+protocol = {{ $t.exporter.protocol | default "grpc" | quote }}
 
 [telemetry.logger]
 enable_otlp = {{ $t.logger.enableOtlp }}

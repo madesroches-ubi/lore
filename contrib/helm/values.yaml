@@ -542,13 +542,15 @@ presignedUrl:
   defaultTtlSeconds: 3600
   maxTtlSeconds: 86400
 
-# telemetry: observability. Lore exports logs/metrics/traces over OTLP/gRPC — it does
+# telemetry: observability. Lore exports logs/metrics/traces over OTLP (gRPC or HTTP) — it does
 # NOT serve a Prometheus /metrics endpoint, so there is nothing to scrape. Export is
 # OFF until you set exporter.endpoint (an OTLP collector). When unset, nothing here is
 # emitted and the server uses its built-in defaults.
 telemetry:
   exporter:
     endpoint: ""       # e.g. http://otel-collector.observability.svc.cluster.local:4317 — set this to enable OTLP export
+                       # (with protocol http/protobuf, a base URL such as http://otel-collector.observability.svc.cluster.local:4318)
+    protocol: grpc     # grpc | http/protobuf
     queueSize: 2048
     timeoutMs: 5000
   logger:

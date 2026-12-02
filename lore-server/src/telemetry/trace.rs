@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use lore_error_set::prelude::*;
 use lore_telemetry::ExporterConfig;
+use lore_telemetry::ExporterProtocol;
 use lore_telemetry::TelemetryError;
 use lore_telemetry::TraceConfig;
 use lore_telemetry::tracing::fields::SAMPLING_TIER_LOW;
@@ -19,6 +20,7 @@ use opentelemetry::trace::SpanKind;
 use opentelemetry::trace::TraceId;
 use opentelemetry_otlp::SpanExporter;
 use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_otlp::WithHttpConfig;
 use opentelemetry_sdk::trace::BatchConfigBuilder;
 use opentelemetry_sdk::trace::BatchSpanProcessor;
 use opentelemetry_sdk::trace::RandomIdGenerator;
@@ -29,9 +31,12 @@ use tokio::runtime::Handle;
 use tracing::debug;
 use tracing::error;
 
+use super::TRACES_PATH;
+use super::http_client::NetHttpClient;
 use super::on_net_runtime;
 use super::resource::resource;
 use super::resource_provider::ResourceDetectorProvider;
+use super::signal_endpoint;
 
 static TRACER_PROVIDER: OnceLock<RwLock<Arc<SdkTracerProvider>>> = OnceLock::new();
 
@@ -103,13 +108,27 @@ impl ShouldSample for PerOpSampler {
 /// Builds the OTLP span exporter, on the net runtime.
 #[lore_macro::test_pub]
 fn span_exporter(exporter_config: &ExporterConfig) -> Result<SpanExporter, TelemetryError> {
-    let exporter = on_net_runtime(|| {
-        SpanExporter::builder()
-            .with_tonic()
-            .with_endpoint(exporter_config.endpoint.clone())
-            .with_timeout(Duration::from_millis(exporter_config.timeout))
-            .build()
-    })
+    let timeout = Duration::from_millis(exporter_config.timeout);
+    let exporter = match exporter_config.protocol {
+        ExporterProtocol::Grpc => on_net_runtime(|| {
+            SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(exporter_config.endpoint.clone())
+                .with_timeout(timeout)
+                .build()
+        }),
+        ExporterProtocol::HttpProtobuf => {
+            let client = NetHttpClient::new(timeout)?;
+            on_net_runtime(|| {
+                SpanExporter::builder()
+                    .with_http()
+                    .with_http_client(client)
+                    .with_endpoint(signal_endpoint(&exporter_config.endpoint, TRACES_PATH))
+                    .with_timeout(timeout)
+                    .build()
+            })
+        }
+    }
     .internal("Failed to build OTLP span exporter")?;
     Ok(exporter)
 }

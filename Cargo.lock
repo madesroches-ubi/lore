@@ -2277,6 +2277,7 @@ dependencies = [
  "mockall",
  "opentelemetry",
  "opentelemetry-appender-tracing",
+ "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry-semantic-conventions",
  "opentelemetry_sdk",
@@ -2376,6 +2377,7 @@ dependencies = [
  "smallvec",
  "thiserror",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "tonic",
  "tower",
  "tracing",
@@ -2745,6 +2747,7 @@ dependencies = [
  "bytes",
  "http",
  "opentelemetry",
+ "reqwest",
 ]
 
 [[package]]
