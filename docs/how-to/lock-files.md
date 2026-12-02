@@ -75,7 +75,7 @@ Maps/level.umap:
 The command reads two sides:
 
 - **`current`** is the `.loreattributes` the current revision commits.
-- **`staged`** is the `.loreattributes` in your working tree, read only while a change to it is staged. A staged edit takes effect for the commands that read it before you commit, and a staged delete leaves this side without rules.
+- **`staged`** is the `.loreattributes` in your working tree, read only while a change to it's staged. A staged edit takes effect for the commands that read it before you commit, and a staged delete leaves this side without rules.
 
 A path is lockable when either side says so. A path inside a link or a layer is reported as excluded, with no attributes.
 
