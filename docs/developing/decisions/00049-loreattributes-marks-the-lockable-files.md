@@ -34,7 +34,7 @@ Chosen option: "A committed `.loreattributes` file at the repository root", beca
 The format:
 
 - **One file, at the root of the outer repository.** Links and layers are out of scope: a path inside one is excluded, and their own repositories' rules don't apply through the outer one.
-- **One rule per line.** The pattern is the first whitespace-delimited token, in the `.loreignore` syntax, compiled by the same code. A space in a pattern is written `\ `. The rest of the line is attributes: `name` sets one and `-name` unsets it. A pattern with no attributes does nothing.
+- **One rule per line.** The pattern is the first whitespace-delimited token, in the `.loreignore` syntax, compiled by the same code. A space in a pattern is escaped with a backslash. The rest of the line is attributes: `name` sets one and `-name` unsets it. A pattern with no attributes does nothing.
 - **The last matching line decides, for each attribute apart.** A line matches a path when it matches the path or an ancestor directory, so a rule on a directory covers what is under it.
 - **The attribute is named `lockable`**, the one key read. Any other key is kept and reported once per command rather than refused, so a file written for a later version loads.
 - **A refused file is refused whole.** A leading unescaped `!`, a token holding `=` and bytes that don't decode fail the load with the line number, because a file that loads missing a rule marks fewer files than it says. `-name` is how an exception is written.

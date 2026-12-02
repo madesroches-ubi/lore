@@ -11,7 +11,7 @@ Marking a file lockable records the decision in the repository. No command acts 
 
 ## Mark files lockable in `.loreattributes`
 
-`.loreattributes` sits at the repository root. Only that file counts: one in a subdirectory, in a [link](../glossary.md#link) or in a [layer](../glossary.md#layer) does nothing, and a path inside a link or a layer is never lockable here. You commit it, so the rules travel with the repository and change by commit.
+`.loreattributes` sits at the repository root. Only that file counts: one in a subdirectory, in a [linked repository](../glossary.md#link) or in a [layer](../glossary.md#layer) does nothing, and a path inside a link or a layer is never lockable here. You commit it, so the rules travel with the repository and change by commit.
 
 Each line is a pattern followed by attributes, separated by spaces or tabs:
 
@@ -26,7 +26,7 @@ Each line is a pattern followed by attributes, separated by spaces or tabs:
 | Part | Meaning |
 | --- | --- |
 | **`# text`, blank line** | Skipped. |
-| **Pattern** | The first token of the line, in the `.loreignore` syntax: case-insensitive, `/` anchors it, a trailing `/` means directories only, and `*`, `?` and `**` work as they do there. Write a space in a pattern as `\ `, and a leading `!` as `\!`. A pattern starting with an unescaped `!` is refused: unset an attribute with `-attribute` instead. |
+| **Pattern** | The first token of the line, in the `.loreignore` syntax: case-insensitive, `/` anchors it, a trailing `/` means directories only, and `*`, `?` and `**` work as they do there. Escape a space in a pattern with a backslash, and a leading `!` as `\!`. A pattern starting with an unescaped `!` is refused: unset an attribute with `-attribute` instead. |
 | **`lockable`** | Marks the paths the pattern matches lockable. |
 | **`-lockable`** | Takes the mark back from them. |
 
