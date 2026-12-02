@@ -51,6 +51,8 @@ Samples/Demo/docs
 
 A path no rule matches keeps its directory's verdict.
 
+`.loreattributes` takes the same patterns, each followed by attributes, to mark files lockable. See [Lock files](lock-files.md).
+
 ## Name a directory or what it holds
 
 A rule ending in a name, or in a name and `/`, matches that directory itself. A rule ending in `/*` or `/**` matches what the directory holds, and not the directory.

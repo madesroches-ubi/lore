@@ -144,6 +144,41 @@ impl FilterLine {
         }
     }
 
+    /// The line the authored `glob` compiles to as an exclusion, with whether the matcher
+    /// evaluates the glob's brace groups and the deepest path the line can match.
+    fn exclusion(glob: &str) -> (Self, bool, u32) {
+        let (glob, filename, ending_separator) = FilterInstance::compile(glob);
+        let literal = is_literal(&glob);
+        let expand = !filename && !literal && glob.contains('{');
+        let (min_depth, depth_max) = FilterInstance::depth_range(&glob, filename, expand);
+        let line = FilterLine {
+            compare: Compare::of(&glob, filename, literal),
+            glob,
+            negated: false,
+            directory: ending_separator,
+            filename,
+            min_depth,
+        };
+        (line, expand, depth_max)
+    }
+
+    /// The line the authored `glob` compiles to, for a caller that evaluates lines itself with
+    /// [`matches`](Self::matches) rather than through a [`FilterInstance`].
+    pub(crate) fn authored(glob: &str) -> Self {
+        Self::exclusion(glob).0
+    }
+
+    /// Whether this line matches the path `path`, whose last component is `name`, `depth`
+    /// components deep and a directory where `is_directory` says so. Both are in lowercase, the
+    /// form the glob is compiled to. A directory-only line matches no file, and a line needing
+    /// more components than `depth` matches nothing.
+    ///
+    /// Matches the path alone: no ancestor is tested, and exclusion and re-inclusion mean
+    /// nothing to it.
+    pub(crate) fn matches(&self, path: &str, name: &str, is_directory: bool, depth: u32) -> bool {
+        (is_directory || !self.directory) && self.min_depth <= depth && self.hits(path, name)
+    }
+
     /// Whether the glob matches `path`, or `name` for a name rule, as [`Compare`] decides it.
     fn hits(&self, path: &str, name: &str) -> bool {
         let text = if self.filename { name } else { path };
@@ -714,7 +749,10 @@ fn brace_alternatives(body: &str) -> impl Iterator<Item = &str> {
 /// `full` is expected to be non-empty. A leading separator would yield an empty
 /// prefix, which a `**` rule matches and no rule should be tested against, so it
 /// is skipped and does not count towards the depth.
-fn path_prefixes(full: &str, is_directory: bool) -> impl Iterator<Item = (&str, &str, bool, u32)> {
+pub(crate) fn path_prefixes(
+    full: &str,
+    is_directory: bool,
+) -> impl Iterator<Item = (&str, &str, bool, u32)> {
     let mut name_start = 0;
     let mut search_from = 0;
     let mut finished = false;
@@ -1458,24 +1496,14 @@ impl FilterInstance {
     /// [`covers_subtree`](Self::covers_subtree) report a subtree as untouched by
     /// a filter that excludes half of it.
     pub fn add_exclusion(&mut self, glob: &str) -> Result<(), FilterError> {
-        let (glob, filename, ending_separator) = Self::compile(glob);
-        let literal = is_literal(&glob);
-        let expand = !filename && !literal && glob.contains('{');
-        let (min_depth, depth_max) = Self::depth_range(&glob, filename, expand);
-        if filename {
+        let (line, expand, depth_max) = FilterLine::exclusion(glob);
+        if line.filename {
             self.exclude.insert_unprefixed(self.lines.len(), depth_max);
         } else {
             self.exclude
-                .insert(&glob, expand, self.lines.len(), depth_max);
+                .insert(&line.glob, expand, self.lines.len(), depth_max);
         }
-        self.push_line(FilterLine {
-            compare: Compare::of(&glob, filename, literal),
-            glob,
-            negated: false,
-            directory: ending_separator,
-            filename,
-            min_depth,
-        });
+        self.push_line(line);
         Ok(())
     }
 

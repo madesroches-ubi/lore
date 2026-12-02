@@ -109,6 +109,7 @@ use crate::event::revision_tree::LoreRevisionTreeMoveCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodeInfoEventData;
 use crate::event::revision_tree::LoreRevisionTreeNodePathEventData;
 use crate::event::revision_tree::LoreRevisionTreeResolvePathCompleteEventData;
+use crate::file::attributes::LoreFileAttributesEventData;
 use crate::file::audit::LoreFileAuditEventData;
 use crate::file::diff::LoreFileDiffEventData;
 use crate::file::dump::LoreFileDumpEventData;
@@ -1400,6 +1401,8 @@ pub enum LoreEvent {
     ScopeArchive(LoreScopeEventData),
     /// The scope of a branch, which a branch create and a branch info report.
     BranchScope(LoreBranchScopeEventData),
+    /// The attributes `.loreattributes` sets on a path.
+    FileAttributes(LoreFileAttributesEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

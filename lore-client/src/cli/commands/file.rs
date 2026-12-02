@@ -12,6 +12,7 @@ use lore::call_delegation::run_command;
 use lore::dependency;
 use lore::file::DEFAULT_CONTEXT_LINES;
 use lore::file::DEFAULT_MAX_REVISIONS;
+use lore::file::LoreFileAttributesArgs;
 use lore::file::LoreFileAuditArgs;
 use lore::file::LoreFileObliterateArgs;
 use lore::interface::*;
@@ -75,6 +76,13 @@ pub struct FileHashArgs {
     /// Path to a targets file
     #[clap(long, value_name = "file")]
     targets: Option<String>,
+}
+
+#[derive(Args)]
+pub struct FileAttributesArgs {
+    /// Paths to show the attributes of
+    #[clap(value_name = "paths", num_args = 1.., required = true)]
+    paths: Vec<String>,
 }
 
 #[derive(Args)]
@@ -586,6 +594,13 @@ pub enum FileCommands {
     // Status,
     /// Get info about the given file or directory
     Info(FileInfoArgs),
+    /// Show the attributes `.loreattributes` sets on paths, and the line that decided each
+    ///
+    /// Reports the rules of the current revision's `.loreattributes` and, where the
+    /// working tree's `.loreattributes` is staged, those of the staged file. A path is
+    /// lockable if either says so. A path inside a link or a layer is reported
+    /// excluded: only the repository's own root `.loreattributes` is read.
+    Attributes(FileAttributesArgs),
     /// Manage metadata of a given file or directory
     Metadata(FileMetadataArgs),
     /// Manage file dependencies of files outside links
@@ -1924,6 +1939,80 @@ pub fn handle_file_obliterate(globals: LoreGlobalArgs, args: &FileObliterateArgs
     return run_command(globals, obliterate_args.into(), callback) as u8;
 }
 
+/// The lines `lore file attributes` prints for one path: its status, then each side's
+/// attributes with the line that decided each.
+#[lore_macro::test_pub]
+fn attributes_lines(data: &LoreFileAttributesEventData) -> Vec<String> {
+    let yes_no = |flag: u8| if flag != 0 { "yes" } else { "no" };
+    let mut lines = vec![format!("{}:", data.path.as_str())];
+    if data.excluded != 0 {
+        lines.push(
+            "  excluded: inside a link or a layer, where the root .loreattributes does not apply"
+                .to_string(),
+        );
+        return lines;
+    }
+    lines.push(format!("  lockable: {}", yes_no(data.lockable)));
+    for (staged, name, present) in [
+        (0, "current", data.current_rules),
+        (1, "staged", data.staged_rules),
+    ] {
+        if present == 0 {
+            lines.push(format!("  {name}: no .loreattributes"));
+            continue;
+        }
+        let side: Vec<&LoreFileAttribute> = data
+            .attributes
+            .as_slice()
+            .iter()
+            .filter(|attribute| attribute.staged == staged)
+            .collect();
+        if side.is_empty() {
+            lines.push(format!("  {name}: no attribute set"));
+            continue;
+        }
+        lines.push(format!("  {name}:"));
+        for attribute in side {
+            let sign = if attribute.set != 0 { "" } else { "-" };
+            lines.push(format!(
+                "    {sign}{} (line {}: {})",
+                attribute.key.as_str(),
+                attribute.line,
+                attribute.pattern.as_str()
+            ));
+        }
+    }
+    lines
+}
+
+pub fn handle_file_attributes(globals: LoreGlobalArgs, args: &FileAttributesArgs) -> u8 {
+    let attributes_args = LoreFileAttributesArgs {
+        paths: LoreArray::from_vec(
+            args.paths
+                .iter()
+                .map(|path| LoreString::from(path.as_str()))
+                .collect(),
+        ),
+    };
+
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::FileAttributes(data) => {
+                for line in attributes_lines(data) {
+                    println!("{line}");
+                }
+            }
+            LoreEvent::Maintenance(data) => {
+                util::handle_maintenance_event(data);
+            }
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+
+    return run_command(globals, attributes_args.into(), callback) as u8;
+}
+
 pub fn handle_file_dump(globals: LoreGlobalArgs, args: &FileDumpArgs) -> u8 {
     let dump_args = LoreFileDumpArgs {
         address: LoreString::from(&args.address),
@@ -2172,6 +2261,9 @@ pub fn handle_file_commands(cmd: &FileCommands, globals: LoreGlobalArgs) -> u8 {
     match cmd {
         FileCommands::Info(args) => {
             return handle_file_info(globals, args);
+        }
+        FileCommands::Attributes(args) => {
+            return handle_file_attributes(globals, args);
         }
         FileCommands::Diff(args) => {
             return handle_file_diff(globals, args);
