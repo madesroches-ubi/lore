@@ -679,7 +679,7 @@
       "properties": {
         "exporter": {
           "type": "object",
-          "description": "OTLP exporter. When endpoint is set, all four fields (endpoint, queue_size, timeout, protocol) are emitted (they have no server-side individual defaults).",
+          "description": "OTLP exporter. When endpoint is set, all four fields (endpoint, protocol, queueSize, timeoutMs) are emitted; only endpoint, queueSize and timeoutMs lack server-side defaults (protocol defaults to grpc).",
           "properties": {
             "endpoint": { "type": "string", "description": "OTLP collector endpoint (e.g. http://otel-collector.observability.svc.cluster.local:4317 for gRPC; with protocol http/protobuf a base URL such as http://otel-collector.observability.svc.cluster.local:4318, to which /v1/<signal> is appended). Empty = no export." },
             "protocol": { "type": "string", "enum": ["grpc", "http/protobuf"], "description": "OTLP transport. Defaults to grpc." },
