@@ -7,6 +7,7 @@ use futures::future::Either;
 use lore_base::types::Address;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
+use lore_revision::attributes::AttributesError;
 use lore_revision::file;
 use lore_revision::file::audit::AuditOptions;
 pub use lore_revision::file::audit::DEFAULT_MAX_REVISIONS;
@@ -1289,6 +1290,67 @@ async fn dump_impl(
     }
 
     Ok(())
+}
+
+/// Arguments for reporting the attributes `.loreattributes` sets on paths.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(attributes_local)]
+pub struct LoreFileAttributesArgs {
+    /// Paths to report the attributes of
+    pub paths: LoreArray<LoreString>,
+}
+
+/// Reports the attributes `.loreattributes` sets on each path, with the line that decided each,
+/// as the current revision's rules and the staged `.loreattributes` set them.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## File Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::FileAttributes`](crate::interface::LoreEvent::FileAttributes) | Emitted for each path with its attributes and the lines that decided them |
+pub fn attributes(
+    globals: LoreGlobalArgs,
+    args: LoreFileAttributesArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, attributes_local)
+}
+
+fn attributes_local(
+    globals: LoreGlobalArgs,
+    args: LoreFileAttributesArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_read(globals, callback, args, attributes, attributes_impl)
+}
+
+async fn attributes_impl(
+    repository: Arc<RepositoryContext>,
+    args: LoreFileAttributesArgs,
+) -> Result<(), AttributesError> {
+    let paths = args
+        .paths
+        .as_slice()
+        .iter()
+        .map(|path| path.to_string())
+        .collect();
+
+    lore_revision::file::attributes::attributes_boxed(repository, paths).await
 }
 
 /// Arguments for computing the hash and size of one or more files.

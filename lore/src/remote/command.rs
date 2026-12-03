@@ -201,4 +201,5 @@ pub enum LoreCommand {
     ScopeInfo(crate::scope::LoreScopeInfoArgs),
     ScopeRename(crate::scope::LoreScopeRenameArgs),
     ScopeArchive(crate::scope::LoreScopeArchiveArgs),
+    FileAttributes(crate::file::LoreFileAttributesArgs),
 }

@@ -509,6 +509,14 @@ To take a file's lock for a branch and the authenticated user (`lore lock acquir
 
 See scope.
 
+### Lockable
+
+An attribute that marks a path as one a lock guards, set in the `.loreattributes` file at the repository root with the `.loreignore` pattern syntax (`*.uasset lockable`) and unset with `-lockable`. For each path, the last line that matches it or a directory above it decides. A path is lockable if the `.loreattributes` its current revision commits says so, or the staged one does. The attribute records the decision only; it doesn't take a lock. `lore file attributes` shows the line that decided a path.
+
+Compare to: unmergeable file.
+
+Also see: lock (n), ignore file.
+
 ### Lore
 
 The product, the system, the project, and the open-source project. Capital `L` when referring to any of these. Lowercase `lore` (in a code span) refers to the CLI binary or a command.

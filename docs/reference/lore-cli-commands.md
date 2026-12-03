@@ -111,6 +111,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore revision metadata set`↴](#lore-revision-metadata-set)
 * [`lore file`↴](#lore-file)
 * [`lore file info`↴](#lore-file-info)
+* [`lore file attributes`↴](#lore-file-attributes)
 * [`lore file metadata`↴](#lore-file-metadata)
 * [`lore file metadata clear`↴](#lore-file-metadata-clear)
 * [`lore file metadata get`↴](#lore-file-metadata-get)
@@ -1575,6 +1576,7 @@ File commands
 ###### **Subcommands:**
 
 * `info` — Get info about the given file or directory
+* `attributes` — Show the attributes `.loreattributes` sets on paths, and the line that decided each
 * `metadata` — Manage metadata of a given file or directory
 * `dependency` — Manage file dependencies of files outside links
 * `stage` — Stage changes for commit
@@ -1605,6 +1607,20 @@ Get info about the given file or directory
 * `--revision <revision>` — Revision to get info from
 * `--local` — If given, calculate the local file system size and hash based on the current local filter
 * `--filtered` — If given, calculate the repository size based on the current local filter
+
+## `lore file attributes`
+
+Show the attributes `.loreattributes` sets on paths, and the line that decided each
+
+Reports the rules of the current revision's `.loreattributes` and, where the working tree's `.loreattributes` is
+staged, those of the staged file. A path is lockable if either says so. A path inside a link or a layer is reported
+excluded: only the repository's own root `.loreattributes` is read.
+
+**Usage:** `lore file attributes <paths>...`
+
+###### **Arguments:**
+
+* `<paths>` — Paths to show the attributes of
 
 ## `lore file metadata`
 

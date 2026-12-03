@@ -3948,6 +3948,50 @@ typedef struct lore_branch_scope_event_data_t {
   uint8_t inherited;
 } lore_branch_scope_event_data_t;
 
+// One attribute of a path as the rules of one side decide it.
+typedef struct lore_file_attribute_t {
+  // Set when the rules are those of the staged side, the working tree's `.loreattributes`,
+  // and clear when they are those of the current revision.
+  uint8_t staged;
+  // The attribute.
+  struct lore_string_t key;
+  // Set when the deciding line sets the attribute, and clear when it unsets it.
+  uint8_t set;
+  // The 1-based number of the deciding line in `.loreattributes`.
+  uint32_t line;
+  // The pattern of the deciding line, as authored.
+  struct lore_string_t pattern;
+} lore_file_attribute_t;
+
+// A contiguous array of elements described by a pointer and a count.
+// Holds zero or more values of the element type laid out one after another.
+typedef struct lore_file_attribute_array_t {
+  // Pointer to the first element.
+  const struct lore_file_attribute_t *ptr;
+  // Number of elements in the array.
+  uintptr_t count;
+} lore_file_attribute_array_t;
+
+// Data for the event reporting the attributes of one path.
+typedef struct lore_file_attributes_event_data_t {
+  // The path, relative to the repository root.
+  struct lore_string_t path;
+  // Set when the staged tree holds the path as a directory. Clear for a path the tree lacks and
+  // for an excluded path.
+  uint8_t directory;
+  // Set when the path is inside a link or a layer, where the root `.loreattributes` does not
+  // apply and no attribute is reported.
+  uint8_t excluded;
+  // Set when either side sets `lockable` on the path.
+  uint8_t lockable;
+  // Set when the current revision commits a `.loreattributes`.
+  uint8_t current_rules;
+  // Set when the working tree's `.loreattributes` is staged, and read as the staged side.
+  uint8_t staged_rules;
+  // The attributes each side's rules decide for the path, the current side's first.
+  struct lore_file_attribute_array_t attributes;
+} lore_file_attributes_event_data_t;
+
 // An event delivered to a callback. Each variant names a kind of event and
 // carries the data for that event.
 //
@@ -4476,6 +4520,8 @@ enum lore_event_id_t {
   LORE_EVENT_SCOPE_ARCHIVE,
   // The scope of a branch, which a branch create and a branch info report.
   LORE_EVENT_BRANCH_SCOPE,
+  // The attributes `.loreattributes` sets on a path.
+  LORE_EVENT_FILE_ATTRIBUTES,
 };
 typedef uint32_t lore_event_tag_t;
 
@@ -4742,6 +4788,7 @@ typedef struct lore_event_t {
     struct lore_scope_event_data_t scope_rename;
     struct lore_scope_event_data_t scope_archive;
     struct lore_branch_scope_event_data_t branch_scope;
+    struct lore_file_attributes_event_data_t file_attributes;
   };
 } lore_event_t;
 
@@ -5424,6 +5471,12 @@ typedef struct lore_file_dump_args_t {
   // Repository path to dump; used when `address` is empty
   struct lore_string_t path;
 } lore_file_dump_args_t;
+
+// Arguments for reporting the attributes `.loreattributes` sets on paths.
+typedef struct lore_file_attributes_args_t {
+  // Paths to report the attributes of
+  struct lore_string_array_t paths;
+} lore_file_attributes_args_t;
 
 // Arguments for adding file dependencies, expanded from flat parallel arrays.
 typedef struct lore_file_dependency_add_args_t {
@@ -10005,6 +10058,59 @@ int32_t lore_file_dump(const struct lore_global_args_t *globals,
 void lore_file_dump_async(const struct lore_global_args_t *globals,
                           const struct lore_file_dump_args_t *args,
                           struct lore_event_callback_config_t callback);
+
+// Report the attributes the repository's root `.loreattributes` sets on each path, with the line
+// that decided each. The current revision's `.loreattributes` and the working tree's, where it is
+// staged, are reported apart. A path inside a link or a layer is reported excluded, with no
+// attributes.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_ATTRIBUTES` | `lore_file_attributes_event_data_t` | Emitted for each path with its attributes and the lines that decided them |
+int32_t lore_file_attributes(const struct lore_global_args_t *globals,
+                             const struct lore_file_attributes_args_t *args,
+                             struct lore_event_callback_config_t callback);
+
+// Asynchronous version of `lore_file_attributes`.
+//
+// # Events
+//
+// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
+//
+// ## Standard Events
+//
+// These events are emitted by all interface functions:
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
+// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
+// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
+//
+// ## File Events
+//
+// | Tag | Data Type | Description |
+// |-----|-----------|-------------|
+// | `LORE_EVENT_FILE_ATTRIBUTES` | `lore_file_attributes_event_data_t` | Emitted for each path with its attributes and the lines that decided them |
+void lore_file_attributes_async(const struct lore_global_args_t *globals,
+                                const struct lore_file_attributes_args_t *args,
+                                struct lore_event_callback_config_t callback);
 
 // Adds dependency relationships between files.
 //
