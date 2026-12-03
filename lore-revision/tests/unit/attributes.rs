@@ -9,6 +9,7 @@ use lore_base::types::Hash;
 use lore_base::types::RepositoryId;
 use lore_revision::attributes::Excluded;
 use lore_revision::attributes::LOCKABLE;
+use lore_revision::attributes::Placement;
 use lore_revision::attributes::RulePair;
 use lore_revision::attributes::Rules;
 use lore_revision::attributes::load;
@@ -24,6 +25,7 @@ use serde::Serialize;
 use crate::helper::TempDir;
 use crate::helper::committed_repository;
 use crate::helper::mount_intermediate;
+use crate::helper::mount_link_at;
 use crate::helper::recorded;
 use crate::helper::stage_paths;
 use crate::helper::test_file_write;
@@ -37,16 +39,23 @@ fn rules(text: &str) -> Rules {
     Rules::parse(text.as_bytes()).expect("the rules parse")
 }
 
+/// Whether `rules` set `lockable` on the file `name`.
+fn sets_lockable(rules: &Rules, name: &str) -> bool {
+    rules
+        .decide(&path(name), false, LOCKABLE)
+        .is_some_and(|decision| decision.set)
+}
+
 /// Whether the rules of `text` make the file `name` lockable.
 fn lockable(text: &str, name: &str) -> bool {
-    rules(text).lockable(&path(name))
+    sets_lockable(&rules(text), name)
 }
 
 #[test]
 fn a_line_without_attributes_and_comments_set_nothing() {
     let rules = rules("# a comment\n\n*.uasset\n   \n  # indented\n");
-    assert!(rules.rules().is_empty());
-    assert!(!rules.lockable(&path("a.uasset")));
+    assert!(rules.decisions(&path("a.uasset"), false).is_empty());
+    assert!(!sets_lockable(&rules, "a.uasset"));
 }
 
 #[test]
@@ -103,7 +112,9 @@ fn an_escaped_space_stays_in_the_pattern() {
 fn tabs_and_runs_of_spaces_separate_the_attributes() {
     assert!(lockable("*.uasset\t  lockable\n", "a.uasset"));
     let rules = rules("*.uasset \t-lockable  colour\n");
-    assert_eq!(rules.rules().len(), 1);
+    let decisions = rules.decisions(&path("a.uasset"), false);
+    assert_eq!(decisions.len(), 2);
+    assert!(!decisions[0].set);
 }
 
 #[test]
@@ -113,7 +124,7 @@ fn unknown_keys_are_kept_and_decide_nothing_about_lockable() {
         rules.unknown_keys().collect::<Vec<_>>(),
         ["colour", "shape"]
     );
-    assert!(rules.lockable(&path("a.uasset")));
+    assert!(sets_lockable(&rules, "a.uasset"));
     let decisions = rules.decisions(&path("a.uasset"), false);
     let keys: Vec<_> = decisions.iter().map(|decision| decision.key).collect();
     assert_eq!(keys, ["colour", "shape", "lockable"]);
@@ -169,13 +180,13 @@ fn the_last_matching_line_decides_each_attribute_apart() {
 fn a_rule_on_an_ancestor_directory_applies_to_what_is_below_it() {
     let text = "/Rawdata/*.txt -lockable\n/Rawdata/ lockable\n";
     let rules = rules(text);
-    assert!(rules.lockable(&path("Rawdata/a.txt")));
+    assert!(sets_lockable(&rules, "Rawdata/a.txt"));
     let decision = rules
         .decide(&path("Rawdata/a.txt"), false, LOCKABLE)
         .unwrap();
     assert_eq!(decision.line, 2);
     assert_eq!(decision.pattern, "/Rawdata/");
-    assert!(rules.lockable(&path("Rawdata/deep/er/b.bin")));
+    assert!(sets_lockable(&rules, "Rawdata/deep/er/b.bin"));
 }
 
 #[test]
@@ -252,7 +263,7 @@ async fn a_revision_without_the_file_has_no_rules_and_an_empty_file_has_an_empty
             .await
             .expect("load")
             .expect("an empty file is a rule set");
-        assert!(empty.rules().is_empty());
+        assert!(empty.decisions(&path("a.uasset"), false).is_empty());
     })
     .await;
 }
@@ -266,11 +277,11 @@ async fn the_committed_rules_make_a_file_lockable() {
             .await
             .expect("load")
             .expect("the file is committed");
-        assert!(loaded.lockable(&path("Maps/a.uasset")));
+        assert!(sets_lockable(&loaded, "Maps/a.uasset"));
 
         let pair = pair(&repository).await;
-        assert!(pair.lockable(&path("a.uasset")));
-        assert!(!pair.lockable(&path("a.txt")));
+        assert!(pair.lockable(&path("a.uasset"), false));
+        assert!(!pair.lockable(&path("a.txt"), false));
         assert!(pair.staged().is_none(), "nothing is staged");
     })
     .await;
@@ -285,8 +296,8 @@ async fn a_working_tree_edit_that_is_not_staged_is_not_read() {
             b"*.txt lockable\n",
         );
         let pair = pair(&repository).await;
-        assert!(pair.lockable(&path("a.uasset")));
-        assert!(!pair.lockable(&path("a.txt")));
+        assert!(pair.lockable(&path("a.uasset"), false));
+        assert!(!pair.lockable(&path("a.txt"), false));
     })
     .await;
 }
@@ -301,12 +312,15 @@ async fn a_staged_edit_is_read_from_the_working_tree_and_either_side_makes_a_fil
 
         let pair = pair(&repository).await;
         assert!(pair.staged().is_some());
-        assert!(pair.lockable(&path("a.txt")), "the staged side says so");
         assert!(
-            pair.lockable(&path("a.uasset")),
+            pair.lockable(&path("a.txt"), false),
+            "the staged side says so"
+        );
+        assert!(
+            pair.lockable(&path("a.uasset"), false),
             "the committed side still says so"
         );
-        assert!(!pair.lockable(&path("a.bin")));
+        assert!(!pair.lockable(&path("a.bin"), false));
     })
     .await;
 }
@@ -321,7 +335,7 @@ async fn a_file_staged_for_the_first_time_is_read_from_the_working_tree() {
 
         let pair = pair(&repository).await;
         assert!(pair.current().is_none());
-        assert!(pair.lockable(&path("a.txt")));
+        assert!(pair.lockable(&path("a.txt"), false));
     })
     .await;
 }
@@ -340,11 +354,39 @@ async fn a_staged_delete_leaves_no_staged_rules_whatever_the_working_tree_holds(
 
         let pair = pair(&repository).await;
         assert!(pair.staged().is_none(), "the delete is what is staged");
-        assert!(!pair.lockable(&path("a.txt")));
+        assert!(!pair.lockable(&path("a.txt"), false));
         assert!(
-            pair.lockable(&path("a.uasset")),
+            pair.lockable(&path("a.uasset"), false),
             "the committed side still answers for what it commits"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_staged_directory_named_like_the_file_gives_no_rules() {
+    crate::helper::in_execution(async {
+        let (repository, tempdir) = committed_repository("", &[]).await;
+        let root = tempdir.to_path_buf();
+        std::fs::create_dir_all(root.join(DOT_LOREATTRIBUTES)).expect("Create directory failed");
+        test_file_write(&root.join(DOT_LOREATTRIBUTES).join("inner.txt"), b"text");
+        stage_paths(&repository, &root, &[DOT_LOREATTRIBUTES], true, false).await;
+
+        let pair = pair(&repository).await;
+        assert!(pair.current().is_none());
+        assert!(pair.staged().is_none(), "a directory holds no rules");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_directory_only_rule_makes_a_directory_lockable_and_no_file_of_its_name() {
+    crate::helper::in_execution(async {
+        let (repository, _tempdir) = attributes_repository("build/ lockable\n").await;
+        let pair = pair(&repository).await;
+        assert!(pair.lockable(&path("build"), true));
+        assert!(!pair.lockable(&path("build"), false));
+        assert!(pair.lockable(&path("build/out.bin"), false));
     })
     .await;
 }
@@ -456,9 +498,10 @@ async fn a_path_in_a_link_or_a_layer_is_excluded_and_one_beside_them_is_not() {
         ] {
             assert_eq!(
                 excluded
-                    .contains(&repository, &staged, &path(name))
+                    .place(&repository, &staged, &path(name))
                     .await
-                    .expect("the check answers"),
+                    .expect("the check answers")
+                    == Placement::Excluded,
                 expected,
                 "{name}"
             );
@@ -556,6 +599,29 @@ async fn the_command_reports_a_directory_and_a_path_in_a_link() {
         assert_eq!(events[1].excluded, 1);
         assert_eq!(events[1].lockable, 0);
         assert!(events[1].attributes.as_slice().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_path_in_a_link_whose_state_the_store_lacks_is_reported_excluded() {
+    crate::helper::in_execution(async {
+        let (repository, _tempdir) = attributes_repository("*.uasset lockable\n").await;
+        mount_link_at(
+            &repository,
+            "vendor",
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            Hash::from(rand::random::<[u8; 32]>()),
+            false,
+        )
+        .await;
+
+        let events = reported(&repository, &["vendor", "vendor/src/a.uasset"]).await;
+        for event in &events {
+            assert_eq!(event.excluded, 1, "{}", event.path.as_str());
+            assert_eq!(event.directory, 0);
+            assert_eq!(event.lockable, 0);
+        }
     })
     .await;
 }

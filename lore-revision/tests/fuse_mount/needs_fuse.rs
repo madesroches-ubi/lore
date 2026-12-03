@@ -469,6 +469,105 @@ async fn sync_into_fuse_instance_shows_committed_tree() {
     .await;
 }
 
+/// The staged side of `.loreattributes` on a FUSE instance is the file the mount serves: the
+/// service never reads through its own mount, so the provider holds the content.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staged_loreattributes_is_read_from_the_mount_provider() {
+    skip_without_fuse!();
+    let _serial = SERIAL.lock().await;
+    let execution = service_execution().await;
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let (_store_dir, store) = canonical_dir("lore-fuse-mount-store-");
+        let (_dir, path) = canonical_dir("lore-fuse-mount-attributes-");
+        let _guard = MountGuard(path.clone());
+        let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let (repository, token) = create_instance(
+            &path,
+            repository_id,
+            shared_store_config(&store, VfsType::Fuse),
+        )
+        .await;
+        let (_twin_dir, target) = commit_from_twin(
+            &store,
+            repository_id,
+            &[(DOT_LOREATTRIBUTES, b"*.uasset lockable\n")],
+        )
+        .await;
+        let operation = repository
+            .file_system()
+            .begin_operation()
+            .await
+            .expect("the FUSE provider begins an operation");
+        lore_revision::fs::realize::realize_state(
+            repository.clone(),
+            repository.clone(),
+            operation,
+            State::new(),
+            target.clone(),
+            SyncOptions::default(),
+        )
+        .await
+        .expect("syncing into the virtual clone succeeds");
+        lore_revision::instance::store_current_anchor(&repository, target.revision())
+            .await
+            .expect("the anchor stores");
+
+        let edited = path.join(DOT_LOREATTRIBUTES);
+        lore_base::lore_spawn_blocking!(move || std::fs::write(edited, b"*.txt lockable\n"))
+            .await
+            .expect("write task completes")
+            .expect("the edit goes through the mount");
+        helper::stage_paths(&repository, &path, &[DOT_LOREATTRIBUTES], true, false).await;
+
+        let (current, _branch) = lore_revision::instance::load_current_anchor_boxed(&repository)
+            .await
+            .expect("the current anchor loads");
+        let staged = lore_revision::instance::load_staged_revision(&repository)
+            .await
+            .expect("the staged anchor loads")
+            .expect("the edit is staged");
+        let current_state = State::deserialize(repository.clone(), current)
+            .await
+            .expect("the current state loads");
+        let staged_state = State::deserialize_staged(repository.clone(), staged, current)
+            .await
+            .expect("the staged state loads");
+        let pair = RulePair::new(&repository, &current_state, &staged_state)
+            .await
+            .expect("both sides load");
+
+        let asset = RelativePath::new_from_clean_parts("a.uasset", "");
+        let text = RelativePath::new_from_clean_parts("a.txt", "");
+        assert!(pair.staged().is_some(), "the staged side is read");
+        assert!(
+            pair.lockable(&text, false),
+            "the edited rules come from the mount"
+        );
+        assert!(
+            pair.lockable(&asset, false),
+            "the committed side still answers"
+        );
+        assert!(
+            !pair
+                .staged()
+                .expect("the staged side")
+                .decide(&asset, false, "lockable")
+                .is_some_and(|decision| decision.set),
+            "the staged side holds the edit alone"
+        );
+
+        drop(repository);
+        drop(token);
+        let manager = MountManagerState::mount_manager().expect("manager is initialised");
+        manager
+            .fuse()
+            .unmount(&path, false)
+            .await
+            .expect("unmounts");
+    }))
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_endpoint_is_lazily_unmounted_before_remount() {
     skip_without_fuse!();

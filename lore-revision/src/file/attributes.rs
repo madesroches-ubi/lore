@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::attributes::AttributesError;
 use crate::attributes::Excluded;
-use crate::attributes::LOCKABLE;
+use crate::attributes::Placement;
 use crate::attributes::RulePair;
 use crate::attributes::Rules;
 use crate::event;
@@ -85,31 +85,6 @@ fn side_attributes(
         .collect()
 }
 
-/// Whether `path` is a directory in `state`, where it holds one there.
-async fn is_directory(
-    repository: &Arc<RepositoryContext>,
-    state: &Arc<State>,
-    path: &RelativePath,
-) -> Result<bool, AttributesError> {
-    let found = match state.locate_node(repository.clone(), path.as_str()).await {
-        Ok(found) if found.is_valid_or_root() => found,
-        Ok(_) => return Ok(false),
-        Err(error) if error.is_node_not_found() => return Ok(false),
-        Err(error) => {
-            return Err(AttributesError::internal_with_context(
-                error,
-                "finding the path",
-            ));
-        }
-    };
-    let node = found
-        .held((repository.clone(), state.clone()))
-        .read()
-        .await
-        .forward_any::<AttributesError>("reading the path's node")?;
-    Ok(node.is_directory())
-}
-
 /// Reports, in a [`LoreFileAttributesEventData`] event for each of `paths`, the attributes the
 /// rules of the current revision and those of the staged `.loreattributes` set on it, with the
 /// line that decided each.
@@ -151,19 +126,18 @@ pub(crate) async fn attributes(
         .forward::<AttributesError>("loading the layers")?;
 
     for path in relative_paths {
-        let excluded = excluded_paths
-            .contains(&repository, &staged, &path)
+        let placement = excluded_paths
+            .place(&repository, &staged, &path)
             .await
             .forward::<AttributesError>("checking for a link or a layer")?;
-        let directory = is_directory(&repository, &staged, &path).await?;
+        let excluded = placement == Placement::Excluded;
+        let directory = placement == Placement::Directory;
         let mut attributes = Vec::new();
         if !excluded {
             attributes.extend(side_attributes(rules.current(), false, &path, directory));
             attributes.extend(side_attributes(rules.staged(), true, &path, directory));
         }
-        let lockable = attributes
-            .iter()
-            .any(|attribute| attribute.set != 0 && attribute.key.as_str() == LOCKABLE);
+        let lockable = !excluded && rules.lockable(&path, directory);
         event::LoreEvent::FileAttributes(LoreFileAttributesEventData {
             path: path.as_str().into(),
             directory: u8::from(directory),

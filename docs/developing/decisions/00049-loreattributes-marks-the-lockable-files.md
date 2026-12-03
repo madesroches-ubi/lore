@@ -7,7 +7,7 @@ date: 2026-12-02
 
 ## Context and Problem Statement
 
-A lock guards a file that two people shouldn't edit at once. Which files that's has to be a decision of the repository: every user, and later the server, must read the same answer, and a team changes the answer over time, so the change belongs in the history.
+A lock guards a file that two people shouldn't edit at once. Which files those are has to be a decision of the repository: every user, and later the server, must read the same answer, and a team changes the answer over time, so the change belongs in the history.
 
 The [successor locks proposal](../../proposals/2026-06-19-successor-locks-unmergeable-files.md) answers it per file, with the unmergeability bits of a node's mode ([ADR-00047](00047-a-node-mode-holds-lore-flags-in-its-top-bits.md)), and per extension, with a list in the repository's metadata. Neither names files by path: a rule such as "everything under `Rawdata/` except the text files" needs one entry for each file. Both also tie locking to what a file is. Some binary files merge, and some text files, such as a lookup table two people edit, need a lock all the same.
 
@@ -37,7 +37,7 @@ The format:
 - **One rule per line.** The pattern is the first whitespace-delimited token, in the `.loreignore` syntax, compiled by the same code. A space in a pattern is escaped with a backslash. The rest of the line is attributes: `name` sets one and `-name` unsets it. A pattern with no attributes does nothing.
 - **The last matching line decides, for each attribute apart.** A line matches a path when it matches the path or an ancestor directory, so a rule on a directory covers what's under it.
 - **The attribute is named `lockable`**, the one key read. Any other key is kept and reported once per command rather than refused, so a file written for a later version loads.
-- **A refused file is refused whole.** A leading unescaped `!`, a token holding `=` and bytes that don't decode fail the load with the line number, because a file that loads missing a rule marks fewer files than it says. `-name` is how an exception is written.
+- **A refused file is refused whole.** A leading unescaped `!`, a token holding `=` and bytes that don't decode fail the load, naming the line for the first two and the file and the reason for the last, because a file that loads missing a rule marks fewer files than it says. `-name` is how an exception is written.
 - **Rules are read from a revision's tree.** The committed side comes from the revision the caller supplies. The staged side comes from the working tree's file where it's staged, which the staged state alone doesn't hold, since a staged modify keeps its parent's content address. A staged delete leaves that side without rules. A path is lockable where either side says so.
 
 The proposal's per-file bits stay as they are. Once its `lore file unmergeable` commands exist, `.loreattributes` supplies the default for a file whose bits are on auto, and a file's own bits override it.
@@ -50,6 +50,7 @@ The proposal's per-file bits stay as they are. Once its `lore file unmergeable` 
 - Bad, because there are now two places a file's lockability can be set, the file and, later, the node's bits, with a precedence a user has to learn.
 - Bad, because the staged side reads the working tree, so a command that decides lockability reads the disk once per run.
 - Bad, because a path inside a link or a layer can't be marked from the outer repository.
+- Bad, because a lookup checks every rule against the path and each ancestor, so its cost grows with the number of rules and the depth of the path, and the file is read whole with no size limit. A per-file consult on the push path needs an index over the rules, as the ignore filter builds, and a cap on the file's size, as a follow-up.
 
 ## Pros and Cons of the Options
 

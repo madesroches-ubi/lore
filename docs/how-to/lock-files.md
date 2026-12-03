@@ -1,8 +1,8 @@
-# Lock files
+# Mark files lockable
 
 A [lockable](../glossary.md#lockable) file is one a [lock](../glossary.md#lock-n) guards. Use this guide to mark the files that need a lock in a `.loreattributes` file, and to check which of your paths the file marks. A file that can't be merged, such as a binary asset, usually belongs on the list. So can a text file that two people shouldn't edit at once.
 
-Marking a file lockable records the decision in the repository. No command acts on it yet: `lore stage`, `lore sync` and `lore push` don't take or check a lock for it.
+Marking a file lockable records the decision in the repository. No command acts on it yet: `lore stage`, `lore sync` and `lore push` don't take or check a lock for it. To take a lock, see [`lore lock acquire`](../reference/lore-cli-commands.md#lore-lock-acquire).
 
 ## Before you start
 
@@ -41,7 +41,7 @@ The last line that matches a path decides, and a line matches a path when its pa
 
 With these two lines, `Rawdata/a.txt` is lockable, because the second line matches the directory `Rawdata`, and it comes last. Swap the lines and `Rawdata/a.txt` isn't lockable.
 
-Lore reads one attribute, `lockable`. A name it doesn't read is kept, and each command that loads the file warns once about it. A token with an `=`, such as `lockable=true`, or a file Lore can't decode as text, is refused: the whole file fails to load, naming the line, and no path is lockable by it.
+Lore reads one attribute, `lockable`. A name it doesn't read is kept, and each command that loads the file warns once about it. A leading `!`, a token with an `=`, such as `lockable=true`, an empty `-`, or a file Lore can't decode as text, is refused: the whole file fails to load, and no path is lockable by it. The refusal of the first three names the line, and that of a file Lore can't decode names the file and the reason.
 
 ## Check what the file decides for a path
 
@@ -75,7 +75,7 @@ Maps/level.umap:
 The command reads two sides:
 
 - **`current`** is the `.loreattributes` the current revision commits.
-- **`staged`** is the `.loreattributes` in your working tree, read only while a change to it's staged. A staged edit takes effect for the commands that read it before you commit, and a staged delete leaves this side without rules.
+- **`staged`** is the `.loreattributes` in your working tree, read only while a change to the file is staged. A staged edit takes effect for the commands that read it before you commit, and a staged delete leaves this side without rules.
 
 A path is lockable when either side says so. A path inside a link or a layer is reported as excluded, with no attributes.
 
