@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use lore_error_set::prelude::*;
 use lore_telemetry::ExporterConfig;
+use lore_telemetry::ExporterProtocol;
 use lore_telemetry::MetricsConfig;
 use lore_telemetry::TelemetryError;
 use lore_telemetry::set_meter_provider;
 use opentelemetry_otlp::MetricExporter;
 use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_otlp::WithHttpConfig;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::metrics::PeriodicReader;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -20,20 +22,32 @@ use tokio::runtime::Handle;
 use tracing::debug;
 use tracing::warn;
 
+use super::METRICS_PATH;
+use super::http_client::NetHttpClient;
 use super::on_net_runtime;
 use super::resource::resource;
 use super::resource_provider::ResourceDetectorProvider;
+use super::signal_endpoint;
 
-/// Builds the OTLP metric exporter, on the net runtime.
+/// Builds the OTLP metric exporter. A gRPC exporter is built on the net runtime, and an HTTP
+/// exporter's client sends its requests there.
 #[lore_macro::test_pub]
 fn metric_exporter(exporter_config: &ExporterConfig) -> Result<MetricExporter, TelemetryError> {
-    let exporter = on_net_runtime(|| {
-        MetricExporter::builder()
-            .with_tonic()
-            .with_endpoint(exporter_config.endpoint.clone())
-            .with_timeout(Duration::from_millis(exporter_config.timeout))
-            .build()
-    })
+    let timeout = Duration::from_millis(exporter_config.timeout);
+    let exporter = match exporter_config.protocol {
+        ExporterProtocol::Grpc => on_net_runtime(|| {
+            MetricExporter::builder()
+                .with_tonic()
+                .with_endpoint(exporter_config.endpoint.clone())
+                .with_timeout(timeout)
+                .build()
+        }),
+        ExporterProtocol::HttpProtobuf => MetricExporter::builder()
+            .with_http()
+            .with_http_client(NetHttpClient::new(timeout)?)
+            .with_endpoint(signal_endpoint(&exporter_config.endpoint, METRICS_PATH))
+            .build(),
+    }
     .internal("Failed to build OTLP metric exporter")?;
     Ok(exporter)
 }
@@ -41,7 +55,7 @@ fn metric_exporter(exporter_config: &ExporterConfig) -> Result<MetricExporter, T
 /// Initializes an OTLP meter provider for exporting metrics.
 ///
 /// Creates a meter provider configured with:
-/// - OTLP exporter using gRPC/tonic
+/// - OTLP exporter over the configured protocol
 /// - Periodic reader with configurable export interval
 /// - Resource attributes from the environment and configuration
 ///

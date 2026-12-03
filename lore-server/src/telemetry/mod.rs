@@ -10,6 +10,10 @@
 //! - `lore-io` syscall pool metrics
 
 mod guard;
+#[cfg(not(feature = "test-util"))]
+mod http_client;
+#[cfg(feature = "test-util")]
+pub mod http_client;
 mod io_pool;
 #[cfg(not(feature = "test-util"))]
 mod log;
@@ -90,6 +94,21 @@ fn log_filter(directives: &str) -> EnvFilter {
 fn on_net_runtime<T>(build: impl FnOnce() -> T) -> T {
     let _net = lore_base::runtime::net_runtime().enter();
     build()
+}
+
+/// The path an OTLP/HTTP logs request is posted to.
+const LOGS_PATH: &str = "/v1/logs";
+/// The path an OTLP/HTTP metrics request is posted to.
+const METRICS_PATH: &str = "/v1/metrics";
+/// The path an OTLP/HTTP traces request is posted to.
+const TRACES_PATH: &str = "/v1/traces";
+
+/// The URL an OTLP/HTTP exporter posts a signal to: the base `endpoint` and `signal_path`.
+///
+/// The SDK adds no path to an endpoint set in code. A path prefix on the base is kept.
+#[lore_macro::test_pub]
+fn signal_endpoint(endpoint: &str, signal_path: &str) -> String {
+    format!("{}{signal_path}", endpoint.trim_end_matches('/'))
 }
 
 fn is_filtered_otel_name(name: &str) -> bool {

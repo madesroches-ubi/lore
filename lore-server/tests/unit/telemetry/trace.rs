@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::time::SystemTime;
 
 use lore_server::telemetry::trace::*;
+use lore_telemetry::ExporterProtocol;
 use lore_telemetry::tracing::fields::SAMPLING_TIER_LOW;
 use opentelemetry::Context;
 use opentelemetry::KeyValue;
@@ -230,15 +231,30 @@ mod span_exporter {
 
     use super::*;
     use crate::telemetry::assert_connects_while_the_core_blocking_pool_is_held;
+    use crate::telemetry::assert_http_export_posts_to;
 
     /// The span exporter reaches a collector named by hostname while every core blocking thread
     /// is held.
     #[test]
     fn connects_by_hostname_while_the_core_blocking_pool_is_held() {
-        assert_connects_while_the_core_blocking_pool_is_held(|config| {
+        for protocol in [ExporterProtocol::Grpc, ExporterProtocol::HttpProtobuf] {
+            assert_connects_while_the_core_blocking_pool_is_held(protocol, |config| {
+                let exporter = span_exporter(config).expect("building the exporter");
+                Box::new(move || {
+                    let _ = futures::executor::block_on(exporter.export(Vec::new()));
+                })
+            });
+        }
+    }
+
+    /// The span exporter posts to `/v1/traces` of the base endpoint.
+    #[test]
+    fn http_export_posts_to_the_signal_path() {
+        assert_http_export_posts_to("/v1/traces", |config| {
             let exporter = span_exporter(config).expect("building the exporter");
             Box::new(move || {
-                let _ = futures::executor::block_on(exporter.export(Vec::new()));
+                futures::executor::block_on(exporter.export(Vec::new()))
+                    .expect("the export succeeds");
             })
         });
     }

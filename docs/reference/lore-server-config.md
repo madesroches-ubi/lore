@@ -821,13 +821,14 @@ webhook_url = "https://compliance.example.com/notify"
 | `telemetry.logger.format` | `json` (shipped default) | Log line format. One of `ansi`, `json`, or `text`. |
 | `telemetry.logger.output` | `stdout` | Log destination. One of `stdout`, `stderr`, or a `{ file = "<path>" }` table. |
 | `telemetry.logger.enable_otlp` | `false` | Forward logs over OTLP in addition to the local output. |
-| `telemetry.exporter.endpoint` | none | OTLP collector endpoint, for example `http://collector:4317`. |
+| `telemetry.exporter.endpoint` | none | OTLP collector endpoint, for example `http://collector:4317` over gRPC. Over HTTP it is the base URL, for example `http://collector:4318`, and Lore appends `/v1/logs`, `/v1/metrics` and `/v1/traces`. |
+| `telemetry.exporter.protocol` | `grpc` | OTLP transport. One of `grpc` or `http/protobuf`. The HTTP client uses `HTTP_PROXY` for `http://` endpoints and `HTTPS_PROXY` for `https://` endpoints, with `ALL_PROXY` as the fallback, honors `NO_PROXY`, and on macOS and Windows also follows the system proxy settings. A SOCKS proxy (`socks4`, `socks4a`, `socks5` or `socks5h`) isn't supported and makes export fail, so exclude the collector with `NO_PROXY`. gRPC export ignores all of these. |
 | `telemetry.exporter.queue_size` | none | Export queue size. |
 | `telemetry.exporter.timeout` | none | Export timeout in milliseconds. |
 | `telemetry.additional_labels` | none | Extra key-value labels attached to exported telemetry. |
 
 > [!NOTE]
-> `[telemetry.exporter]` is optional as a whole, but when the table is present all three fields (`endpoint`, `queue_size`, `timeout`) are required — they have no individual defaults. Logs, metrics, and traces are exported over OTLP only when `[telemetry.exporter]` is configured; `telemetry.logger.enable_otlp` forwards logs only in that case.
+> `[telemetry.exporter]` is optional as a whole, but when the table is present three fields (`endpoint`, `queue_size`, `timeout`) are required — they have no individual defaults. `protocol` is optional. Logs, metrics, and traces are exported over OTLP only when `[telemetry.exporter]` is configured; `telemetry.logger.enable_otlp` forwards logs only in that case.
 
 ### Metrics and traces
 

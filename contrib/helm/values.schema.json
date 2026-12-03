@@ -675,13 +675,14 @@
     },
     "telemetry": {
       "type": "object",
-      "description": "Observability. Lore exports over OTLP/gRPC (no Prometheus scrape endpoint). Export is enabled only when telemetry.exporter.endpoint is set.",
+      "description": "Observability. Lore exports over OTLP, gRPC or HTTP, with no Prometheus scrape endpoint. Export is enabled only when telemetry.exporter.endpoint is set.",
       "properties": {
         "exporter": {
           "type": "object",
-          "description": "OTLP exporter. When endpoint is set, all three fields are emitted (they have no server-side individual defaults).",
+          "description": "OTLP exporter. When endpoint is set, all four fields (endpoint, protocol, queueSize, timeoutMs) are emitted; only endpoint, queueSize and timeoutMs lack server-side defaults (protocol defaults to grpc).",
           "properties": {
-            "endpoint": { "type": "string", "description": "OTLP collector endpoint (e.g. http://otel-collector.observability.svc.cluster.local:4317). Empty = no export." },
+            "endpoint": { "type": "string", "description": "OTLP collector endpoint (e.g. http://otel-collector.observability.svc.cluster.local:4317 for gRPC; with protocol http/protobuf a base URL such as http://otel-collector.observability.svc.cluster.local:4318, to which /v1/<signal> is appended). Empty = no export." },
+            "protocol": { "type": "string", "enum": ["grpc", "http/protobuf"], "description": "OTLP transport. Defaults to grpc." },
             "queueSize": { "type": "integer", "description": "Export queue size." },
             "timeoutMs": { "type": "integer", "description": "Export timeout in milliseconds." }
           }

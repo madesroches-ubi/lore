@@ -5,28 +5,42 @@ use std::time::Duration;
 
 use lore_error_set::prelude::*;
 use lore_telemetry::ExporterConfig;
+use lore_telemetry::ExporterProtocol;
 use lore_telemetry::TelemetryError;
 use opentelemetry_otlp::LogExporter;
 use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_otlp::WithHttpConfig;
 use opentelemetry_sdk::logs::BatchConfigBuilder;
 use opentelemetry_sdk::logs::BatchLogProcessor;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use tokio::runtime::Handle;
 
+use super::LOGS_PATH;
+use super::http_client::NetHttpClient;
 use super::on_net_runtime;
 use super::resource::resource;
 use super::resource_provider::ResourceDetectorProvider;
+use super::signal_endpoint;
 
-/// Builds the OTLP log exporter, on the net runtime.
+/// Builds the OTLP log exporter. A gRPC exporter is built on the net runtime, and an HTTP
+/// exporter's client sends its requests there.
 #[lore_macro::test_pub]
 fn log_exporter(exporter_config: &ExporterConfig) -> Result<LogExporter, TelemetryError> {
-    let exporter = on_net_runtime(|| {
-        LogExporter::builder()
-            .with_tonic()
-            .with_endpoint(exporter_config.endpoint.clone())
-            .with_timeout(Duration::from_millis(exporter_config.timeout))
-            .build()
-    })
+    let timeout = Duration::from_millis(exporter_config.timeout);
+    let exporter = match exporter_config.protocol {
+        ExporterProtocol::Grpc => on_net_runtime(|| {
+            LogExporter::builder()
+                .with_tonic()
+                .with_endpoint(exporter_config.endpoint.clone())
+                .with_timeout(timeout)
+                .build()
+        }),
+        ExporterProtocol::HttpProtobuf => LogExporter::builder()
+            .with_http()
+            .with_http_client(NetHttpClient::new(timeout)?)
+            .with_endpoint(signal_endpoint(&exporter_config.endpoint, LOGS_PATH))
+            .build(),
+    }
     .internal("Failed to build OTLP log exporter")?;
     Ok(exporter)
 }
@@ -34,7 +48,7 @@ fn log_exporter(exporter_config: &ExporterConfig) -> Result<LogExporter, Telemet
 /// Initializes an OTLP logger provider for exporting logs.
 ///
 /// Creates a logger provider configured with:
-/// - OTLP exporter using gRPC/tonic
+/// - OTLP exporter over the configured protocol
 /// - Batch processing for efficient export
 /// - Resource attributes from the environment and configuration
 pub fn init_logger_provider(
