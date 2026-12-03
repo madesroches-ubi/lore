@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use lore_base::types::Hash;
 use lore_base::types::RepositoryId;
+use lore_revision::attributes::Decision;
 use lore_revision::attributes::Excluded;
 use lore_revision::attributes::LOCKABLE;
 use lore_revision::attributes::Placement;
@@ -46,6 +47,17 @@ fn sets_lockable(rules: &Rules, name: &str) -> bool {
         .is_some_and(|decision| decision.set)
 }
 
+/// The decisions `rules` report for `path`.
+fn decisions_of<'rules>(
+    rules: &'rules Rules,
+    path: &RelativePath,
+    is_directory: bool,
+) -> Vec<Decision<'rules>> {
+    let mut out = Vec::new();
+    rules.decisions(path, is_directory, &mut out);
+    out
+}
+
 /// Whether the rules of `text` make the file `name` lockable.
 fn lockable(text: &str, name: &str) -> bool {
     sets_lockable(&rules(text), name)
@@ -54,7 +66,7 @@ fn lockable(text: &str, name: &str) -> bool {
 #[test]
 fn a_line_without_attributes_and_comments_set_nothing() {
     let rules = rules("# a comment\n\n*.uasset\n   \n  # indented\n");
-    assert!(rules.decisions(&path("a.uasset"), false).is_empty());
+    assert!(decisions_of(&rules, &path("a.uasset"), false).is_empty());
     assert!(!sets_lockable(&rules, "a.uasset"));
 }
 
@@ -112,9 +124,22 @@ fn an_escaped_space_stays_in_the_pattern() {
 fn tabs_and_runs_of_spaces_separate_the_attributes() {
     assert!(lockable("*.uasset\t  lockable\n", "a.uasset"));
     let rules = rules("*.uasset \t-lockable  colour\n");
-    let decisions = rules.decisions(&path("a.uasset"), false);
+    let decisions = decisions_of(&rules, &path("a.uasset"), false);
     assert_eq!(decisions.len(), 2);
     assert!(!decisions[0].set);
+}
+
+#[test]
+fn the_last_token_of_a_line_decides_a_key_it_repeats() {
+    let rules = rules("*.uasset lockable -lockable\n");
+    let decision = rules
+        .decide(&path("a.uasset"), false, LOCKABLE)
+        .expect("the line decides");
+    assert!(!decision.set);
+    assert_eq!(decision.line, 1);
+    let decisions = decisions_of(&rules, &path("a.uasset"), false);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0], decision);
 }
 
 #[test]
@@ -125,7 +150,7 @@ fn unknown_keys_are_kept_and_decide_nothing_about_lockable() {
         ["colour", "shape"]
     );
     assert!(sets_lockable(&rules, "a.uasset"));
-    let decisions = rules.decisions(&path("a.uasset"), false);
+    let decisions = decisions_of(&rules, &path("a.uasset"), false);
     let keys: Vec<_> = decisions.iter().map(|decision| decision.key).collect();
     assert_eq!(keys, ["colour", "shape", "lockable"]);
     assert!(!decisions[1].set);
@@ -192,7 +217,7 @@ fn a_rule_on_an_ancestor_directory_applies_to_what_is_below_it() {
 #[test]
 fn a_path_no_line_matches_has_no_attributes() {
     let rules = rules("*.uasset lockable\n");
-    assert!(rules.decisions(&path("a.txt"), false).is_empty());
+    assert!(decisions_of(&rules, &path("a.txt"), false).is_empty());
 }
 
 /// The repository root's `.loreattributes` as `committed` text, committed, with the working tree
@@ -263,7 +288,7 @@ async fn a_revision_without_the_file_has_no_rules_and_an_empty_file_has_an_empty
             .await
             .expect("load")
             .expect("an empty file is a rule set");
-        assert!(empty.decisions(&path("a.uasset"), false).is_empty());
+        assert!(decisions_of(&empty, &path("a.uasset"), false).is_empty());
     })
     .await;
 }
@@ -491,6 +516,8 @@ async fn a_path_in_a_link_or_a_layer_is_excluded_and_one_beside_them_is_not() {
             ("vendor/src/new.uasset", true),
             ("layered", true),
             ("layered/deep/a.uasset", true),
+            ("Layered/deep/a.uasset", true),
+            ("LAYERED", true),
             ("vendors/a.uasset", false),
             ("layered2/a.uasset", false),
             ("seed.txt", false),

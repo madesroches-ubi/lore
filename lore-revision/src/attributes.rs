@@ -86,7 +86,6 @@ pub struct Rules {
     rules: Vec<AttributeRule>,
     /// The attributes the file mentions, in the order it first mentions them.
     keys: Vec<String>,
-    unknown_keys: BTreeSet<String>,
 }
 
 /// The pattern at the start of `line`, which has no leading whitespace, and the attributes after
@@ -110,7 +109,7 @@ fn refusal(number: usize, reason: impl std::fmt::Display) -> InvalidArguments {
 }
 
 impl Decision<'_> {
-    /// Whether this decision sets `lockable`: the one definition of a lockable path.
+    /// Whether this decision sets `lockable`.
     pub fn locks(&self) -> bool {
         self.set && self.key == LOCKABLE
     }
@@ -161,9 +160,6 @@ impl Rules {
                 if key.is_empty() {
                     return Err(refusal(number, "`-` names no attribute").into());
                 }
-                if key != LOCKABLE {
-                    parsed.unknown_keys.insert(key.to_string());
-                }
                 if !parsed.keys.iter().any(|known| known == key) {
                     parsed.keys.push(key.to_string());
                 }
@@ -187,7 +183,10 @@ impl Rules {
 
     /// The attributes the file sets or unsets that aren't read, in order.
     pub fn unknown_keys(&self) -> impl Iterator<Item = &str> {
-        self.unknown_keys.iter().map(String::as_str)
+        self.keys
+            .iter()
+            .map(String::as_str)
+            .filter(|key| *key != LOCKABLE)
     }
 
     /// The line that decides attribute `key` of `path`, a directory where `is_directory` says
@@ -224,20 +223,61 @@ impl Rules {
         })
     }
 
-    /// The decision for every attribute the file mentions that decides something for `path`, in
-    /// the order the file first mentions them.
-    pub fn decisions(&self, path: &RelativePath, is_directory: bool) -> Vec<Decision<'_>> {
-        self.keys
-            .iter()
-            .filter_map(|key| self.decide(path, is_directory, key))
-            .collect()
+    /// Appends to `out` the decision for every attribute the file mentions that decides
+    /// something for `path`, in the order the file first mentions them.
+    ///
+    /// The rules are walked once, last to first, and each is matched against `path` once. The
+    /// walk ends when every attribute the file mentions is decided.
+    pub fn decisions<'rules>(
+        &'rules self,
+        path: &RelativePath,
+        is_directory: bool,
+        out: &mut Vec<Decision<'rules>>,
+    ) {
+        let lowercase = path.as_lowercase_str();
+        if lowercase.is_empty() || lowercase == "." {
+            return;
+        }
+        let start = out.len();
+        for rule in self.rules.iter().rev() {
+            let mut matched = None;
+            for attribute in rule.attributes.iter().rev() {
+                let decided = out[start..]
+                    .iter()
+                    .any(|decision| decision.key == attribute.key);
+                if decided {
+                    continue;
+                }
+                let matches = *matched.get_or_insert_with(|| {
+                    path_prefixes(lowercase, is_directory).any(
+                        |(prefix, name, directory, depth)| {
+                            rule.line.matches(prefix, name, directory, depth)
+                        },
+                    )
+                });
+                if !matches {
+                    break;
+                }
+                out.push(Decision {
+                    key: attribute.key.as_str(),
+                    set: attribute.set,
+                    line: rule.number,
+                    pattern: rule.pattern.as_str(),
+                });
+            }
+            if out.len() - start == self.keys.len() {
+                break;
+            }
+        }
+        out[start..]
+            .sort_unstable_by_key(|decision| self.keys.iter().position(|key| key == decision.key));
     }
 }
 
 /// The rules the revision `state` commits, or `None` where it holds no `.loreattributes` at the
 /// root, which an empty file is distinct from.
 ///
-/// What the working tree holds of a staged `.loreattributes` isn't read here: [`RulePair::new`]
+/// What the working tree holds of a staged `.loreattributes` isn't read here: `load_staged`
 /// reads it.
 #[lore_macro::test_pub]
 async fn load(
@@ -373,7 +413,8 @@ impl RulePair {
 
     /// Whether either side sets `lockable` on `path`, a directory where `is_directory` says so.
     /// The last line that decides on a side wins there.
-    pub fn lockable(&self, path: &RelativePath, is_directory: bool) -> bool {
+    #[lore_macro::test_pub]
+    fn lockable(&self, path: &RelativePath, is_directory: bool) -> bool {
         [&self.current, &self.staged]
             .into_iter()
             .flatten()
@@ -386,7 +427,7 @@ impl RulePair {
 }
 
 /// Warns once for each distinct unknown key across `sets`.
-pub fn warn_unknown_keys<'rules>(sets: impl IntoIterator<Item = &'rules Rules>) {
+fn warn_unknown_keys<'rules>(sets: impl IntoIterator<Item = &'rules Rules>) {
     let keys: BTreeSet<&str> = sets.into_iter().flat_map(Rules::unknown_keys).collect();
     for key in keys {
         lore_warn!("{DOT_LOREATTRIBUTES}: the attribute `{key}` is not read; only `{LOCKABLE}` is");
@@ -394,7 +435,8 @@ pub fn warn_unknown_keys<'rules>(sets: impl IntoIterator<Item = &'rules Rules>) 
 }
 
 /// The paths a `.loreattributes` doesn't apply to: those inside a link or a layer, whose own
-/// repository's rules would govern them. Only the root file of the outer repository is read.
+/// repository's rules would govern them. It also answers whether a path is a directory the tree
+/// holds.
 #[derive(Clone, Debug, Default)]
 pub struct Excluded {
     layer_mounts: Vec<String>,
@@ -407,7 +449,10 @@ impl Excluded {
             .await
             .forward_any::<AttributesError>("listing the layers")?;
         Ok(Self {
-            layer_mounts: layer::mount_paths(&layers),
+            layer_mounts: layer::mount_paths(&layers)
+                .into_iter()
+                .map(|mount| mount.to_lowercase())
+                .collect(),
         })
     }
 
@@ -421,7 +466,7 @@ impl Excluded {
         state: &Arc<State>,
         path: &RelativePath,
     ) -> Result<Placement, AttributesError> {
-        if is_path_under_layer_mask(path.as_str(), &self.layer_mounts) {
+        if is_path_under_layer_mask(path.as_lowercase_str(), &self.layer_mounts) {
             return Ok(Placement::Excluded);
         }
         let stop = state

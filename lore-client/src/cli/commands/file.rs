@@ -1961,18 +1961,19 @@ fn attributes_lines(data: &LoreFileAttributesEventData) -> Vec<String> {
             lines.push(format!("  {name}: no .loreattributes"));
             continue;
         }
-        let side: Vec<&LoreFileAttribute> = data
-            .attributes
-            .as_slice()
+        let attributes = data.attributes.as_slice();
+        if !attributes
             .iter()
-            .filter(|attribute| attribute.staged == staged)
-            .collect();
-        if side.is_empty() {
+            .any(|attribute| attribute.staged == staged)
+        {
             lines.push(format!("  {name}: no attribute set"));
             continue;
         }
         lines.push(format!("  {name}:"));
-        for attribute in side {
+        for attribute in attributes
+            .iter()
+            .filter(|attribute| attribute.staged == staged)
+        {
             let sign = if attribute.set != 0 { "" } else { "-" };
             lines.push(format!(
                 "    {sign}{} (line {}: {})",

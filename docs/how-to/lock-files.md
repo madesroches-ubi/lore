@@ -2,7 +2,7 @@
 
 A [lockable](../glossary.md#lockable) file is one a [lock](../glossary.md#lock-n) guards. Use this guide to mark the files that need a lock in a `.loreattributes` file, and to check which of your paths the file marks. A file that can't be merged, such as a binary asset, usually belongs on the list. So can a text file that two people shouldn't edit at once.
 
-Marking a file lockable records the decision in the repository. No command acts on it yet: `lore stage`, `lore sync` and `lore push` don't take or check a lock for it. To take a lock, see [`lore lock acquire`](../reference/lore-cli-commands.md#lore-lock-acquire).
+Marking a file lockable records the decision in the repository. Only `lore file attributes` reads it: `lore stage`, `lore sync` and `lore push` don't take or check a lock for it. To take a lock, see [`lore lock acquire`](../reference/lore-cli-commands.md#lore-lock-acquire).
 
 ## Before you start
 

@@ -6,6 +6,7 @@ use lore_error_set::prelude::*;
 use serde::Serialize;
 
 use crate::attributes::AttributesError;
+use crate::attributes::Decision;
 use crate::attributes::Excluded;
 use crate::attributes::Placement;
 use crate::attributes::RulePair;
@@ -67,19 +68,21 @@ pub struct LoreFileAttributesEventData {
 }
 
 /// Appends the attributes of `rules` for `path` to `out`, in the form an event carries, and
-/// returns whether they set `lockable`.
-fn side_attributes(
-    rules: Option<&Rules>,
+/// returns whether they set `lockable`. `scratch` holds the decisions, and is emptied first.
+fn side_attributes<'rules>(
+    rules: Option<&'rules Rules>,
     staged: bool,
     path: &RelativePath,
     is_directory: bool,
+    scratch: &mut Vec<Decision<'rules>>,
     out: &mut Vec<LoreFileAttribute>,
 ) -> bool {
     let mut lockable = false;
-    for decision in rules
-        .into_iter()
-        .flat_map(|rules| rules.decisions(path, is_directory))
-    {
+    scratch.clear();
+    if let Some(rules) = rules {
+        rules.decisions(path, is_directory, scratch);
+    }
+    for decision in scratch.iter() {
         lockable |= decision.locks();
         out.push(LoreFileAttribute {
             staged: u8::from(staged),
@@ -132,6 +135,7 @@ pub(crate) async fn attributes(
         .await
         .forward::<AttributesError>("loading the layers")?;
 
+    let mut scratch = Vec::new();
     for path in relative_paths {
         let placement = excluded_paths
             .place(&repository, &staged, &path)
@@ -142,8 +146,22 @@ pub(crate) async fn attributes(
         let mut attributes = Vec::new();
         let mut lockable = false;
         if !excluded {
-            lockable |= side_attributes(rules.current(), false, &path, directory, &mut attributes);
-            lockable |= side_attributes(rules.staged(), true, &path, directory, &mut attributes);
+            lockable |= side_attributes(
+                rules.current(),
+                false,
+                &path,
+                directory,
+                &mut scratch,
+                &mut attributes,
+            );
+            lockable |= side_attributes(
+                rules.staged(),
+                true,
+                &path,
+                directory,
+                &mut scratch,
+                &mut attributes,
+            );
         }
         event::LoreEvent::FileAttributes(LoreFileAttributesEventData {
             path: path.as_str().into(),
