@@ -24,7 +24,8 @@ pub struct NetHttpClient(reqwest::Client);
 impl NetHttpClient {
     /// Builds a client that fails a request after `timeout` and follows no redirects. The SDK
     /// applies its own timeout only to the clients it builds itself. A followed redirect would
-    /// resend the export as a body-less `GET`, and carry the exporter's headers to another host.
+    /// resend the export, or a body-less `GET` for 301 to 303, with the exporter's headers, to the
+    /// host the `Location` names.
     ///
     /// Builds the net runtime, as building a gRPC exporter does, so its size is fixed from then
     /// on.
@@ -45,7 +46,7 @@ impl NetHttpClient {
 #[async_trait]
 impl HttpClient for NetHttpClient {
     /// A spawned task doesn't inherit the caller's OpenTelemetry context, so the request future
-    /// runs in a context with telemetry suppressed, and its own log events don't feed the next
+    /// is given a context with telemetry suppressed, and its own log events don't feed the next
     /// batch. The connection tasks the client spawns run outside that context.
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
         let client = self.0.clone();

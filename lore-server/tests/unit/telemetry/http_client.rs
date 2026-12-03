@@ -48,7 +48,7 @@ mod net_http_client {
     }
 
     /// A collector that answers with a redirect has its answer returned, not followed: a followed
-    /// redirect would resend the export as a body-less `GET`, with its headers, to another host.
+    /// redirect would resend the export, with its headers, to the host the `Location` names.
     #[test]
     fn a_redirect_is_not_followed() {
         lore_base::runtime::core_runtime().block_on(async {
