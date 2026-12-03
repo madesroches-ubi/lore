@@ -3976,7 +3976,8 @@ typedef struct lore_file_attribute_array_t {
 typedef struct lore_file_attributes_event_data_t {
   // The path, relative to the repository root.
   struct lore_string_t path;
-  // Set when the path is a directory.
+  // Set when the staged tree holds the path as a directory. Clear for a path the tree lacks and
+  // for an excluded path.
   uint8_t directory;
   // Set when the path is inside a link or a layer, where the root `.loreattributes` does not
   // apply and no attribute is reported.

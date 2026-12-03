@@ -45,7 +45,8 @@ pub struct LoreFileAttribute {
 pub struct LoreFileAttributesEventData {
     /// The path, relative to the repository root.
     pub path: LoreString,
-    /// Set when the path is a directory.
+    /// Set when the staged tree holds the path as a directory. Clear for a path the tree lacks and
+    /// for an excluded path.
     #[serde(with = "u8_as_bool")]
     pub directory: u8,
     /// Set when the path is inside a link or a layer, where the root `.loreattributes` does not
@@ -65,24 +66,30 @@ pub struct LoreFileAttributesEventData {
     pub attributes: LoreArray<LoreFileAttribute>,
 }
 
-/// The attributes of `rules` for `path`, in the form an event carries.
+/// Appends the attributes of `rules` for `path` to `out`, in the form an event carries, and
+/// returns whether they set `lockable`.
 fn side_attributes(
     rules: Option<&Rules>,
     staged: bool,
     path: &RelativePath,
     is_directory: bool,
-) -> Vec<LoreFileAttribute> {
-    rules
+    out: &mut Vec<LoreFileAttribute>,
+) -> bool {
+    let mut lockable = false;
+    for decision in rules
         .into_iter()
         .flat_map(|rules| rules.decisions(path, is_directory))
-        .map(|decision| LoreFileAttribute {
+    {
+        lockable |= decision.locks();
+        out.push(LoreFileAttribute {
             staged: u8::from(staged),
             key: decision.key.into(),
             set: u8::from(decision.set),
             line: decision.line as u32,
             pattern: decision.pattern.into(),
-        })
-        .collect()
+        });
+    }
+    lockable
 }
 
 /// Reports, in a [`LoreFileAttributesEventData`] event for each of `paths`, the attributes the
@@ -100,7 +107,7 @@ pub(crate) async fn attributes(
         .iter()
         .map(|path| RelativePath::new_from_user_path(root, path))
         .collect::<Result<Vec<_>, _>>()
-        .forward::<AttributesError>("invalid path")?;
+        .forward::<AttributesError>("resolving the paths")?;
 
     let (current_revision, _branch) =
         crate::instance::load_current_anchor(&repository)
@@ -133,11 +140,11 @@ pub(crate) async fn attributes(
         let excluded = placement == Placement::Excluded;
         let directory = placement == Placement::Directory;
         let mut attributes = Vec::new();
+        let mut lockable = false;
         if !excluded {
-            attributes.extend(side_attributes(rules.current(), false, &path, directory));
-            attributes.extend(side_attributes(rules.staged(), true, &path, directory));
+            lockable |= side_attributes(rules.current(), false, &path, directory, &mut attributes);
+            lockable |= side_attributes(rules.staged(), true, &path, directory, &mut attributes);
         }
-        let lockable = !excluded && rules.lockable(&path, directory);
         event::LoreEvent::FileAttributes(LoreFileAttributesEventData {
             path: path.as_str().into(),
             directory: u8::from(directory),

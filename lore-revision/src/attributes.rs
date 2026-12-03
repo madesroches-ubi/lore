@@ -84,6 +84,8 @@ pub struct Decision<'rules> {
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
     rules: Vec<AttributeRule>,
+    /// The attributes the file mentions, in the order it first mentions them.
+    keys: Vec<String>,
     unknown_keys: BTreeSet<String>,
 }
 
@@ -107,13 +109,20 @@ fn refusal(number: usize, reason: impl std::fmt::Display) -> InvalidArguments {
     }
 }
 
+impl Decision<'_> {
+    /// Whether this decision sets `lockable`: the one definition of a lockable path.
+    pub fn locks(&self) -> bool {
+        self.set && self.key == LOCKABLE
+    }
+}
+
 impl Rules {
     /// Parses the bytes of a `.loreattributes` file.
     ///
-    /// The whole file is refused with `InvalidArguments` when it cannot be decoded, naming the
-    /// file and the reason, when a pattern starts with an unescaped `!`, or when an attribute holds
-    /// `=` or no name, naming the line. A line with a pattern and no attribute does nothing. The keys the file sets that
-    /// aren't read are kept, for [`Self::unknown_keys`], rather than reported.
+    /// The whole file is refused with `InvalidArguments`. A decode failure names the file and the
+    /// reason; a leading unescaped `!`, a token holding `=` and an empty `-` name the line. A line
+    /// with a pattern and no attribute does nothing. The keys the file sets that aren't read are
+    /// kept, for [`Self::unknown_keys`], rather than reported.
     pub fn parse(bytes: &[u8]) -> Result<Self, AttributesError> {
         let text = decode_text_for_parsing(bytes).map_err(|error| InvalidArguments {
             reason: format!("{DOT_LOREATTRIBUTES}: {}", error.reason),
@@ -154,6 +163,9 @@ impl Rules {
                 }
                 if key != LOCKABLE {
                     parsed.unknown_keys.insert(key.to_string());
+                }
+                if !parsed.keys.iter().any(|known| known == key) {
+                    parsed.keys.push(key.to_string());
                 }
                 attributes.push(Attribute {
                     key: key.to_string(),
@@ -215,13 +227,8 @@ impl Rules {
     /// The decision for every attribute the file mentions that decides something for `path`, in
     /// the order the file first mentions them.
     pub fn decisions(&self, path: &RelativePath, is_directory: bool) -> Vec<Decision<'_>> {
-        let mut keys: Vec<&str> = Vec::new();
-        for attribute in self.rules.iter().flat_map(|rule| &rule.attributes) {
-            if !keys.contains(&attribute.key.as_str()) {
-                keys.push(attribute.key.as_str());
-            }
-        }
-        keys.into_iter()
+        self.keys
+            .iter()
             .filter_map(|key| self.decide(path, is_directory, key))
             .collect()
     }
@@ -373,7 +380,7 @@ impl RulePair {
             .any(|rules| {
                 rules
                     .decide(path, is_directory, LOCKABLE)
-                    .is_some_and(|decision| decision.set)
+                    .is_some_and(|decision| decision.locks())
             })
     }
 }

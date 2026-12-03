@@ -469,10 +469,10 @@ async fn sync_into_fuse_instance_shows_committed_tree() {
     .await;
 }
 
-/// The staged side of `.loreattributes` on a FUSE instance is the file the mount serves: the
-/// service never reads through its own mount, so the provider holds the content.
+/// On a FUSE instance, the staged side of `.loreattributes` reflects the edited, staged file and
+/// the committed side still answers. It doesn't show which source the staged side was read from.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_staged_loreattributes_is_read_from_the_mount_provider() {
+async fn a_staged_loreattributes_on_a_fuse_instance_is_read_beside_the_committed_one() {
     skip_without_fuse!();
     let _serial = SERIAL.lock().await;
     let execution = service_execution().await;
@@ -541,7 +541,7 @@ async fn a_staged_loreattributes_is_read_from_the_mount_provider() {
         assert!(pair.staged().is_some(), "the staged side is read");
         assert!(
             pair.lockable(&text, false),
-            "the edited rules come from the mount"
+            "the staged side holds the edited rules"
         );
         assert!(
             pair.lockable(&asset, false),

@@ -617,6 +617,7 @@ async fn a_path_in_a_link_whose_state_the_store_lacks_is_reported_excluded() {
         .await;
 
         let events = reported(&repository, &["vendor", "vendor/src/a.uasset"]).await;
+        assert_eq!(events.len(), 2);
         for event in &events {
             assert_eq!(event.excluded, 1, "{}", event.path.as_str());
             assert_eq!(event.directory, 0);
