@@ -38,8 +38,8 @@ impl NetHttpClient {
 
 #[async_trait]
 impl HttpClient for NetHttpClient {
-    /// The spawned request carries the SDK thread's telemetry suppression, which a spawned task
-    /// would otherwise lose, so the client's own log events don't feed the next batch.
+    /// The spawned request runs with telemetry suppressed, which a spawned task would otherwise
+    /// lose, so the client's own log events don't feed the next batch.
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
         let client = self.0.clone();
         let context = Context::current().with_telemetry_suppressed();

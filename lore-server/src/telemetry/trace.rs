@@ -105,7 +105,8 @@ impl ShouldSample for PerOpSampler {
     }
 }
 
-/// Builds the OTLP span exporter, on the net runtime.
+/// Builds the OTLP span exporter. A gRPC exporter is built on the net runtime, and an HTTP
+/// exporter's client sends its requests there.
 #[lore_macro::test_pub]
 fn span_exporter(exporter_config: &ExporterConfig) -> Result<SpanExporter, TelemetryError> {
     let timeout = Duration::from_millis(exporter_config.timeout);
@@ -117,17 +118,11 @@ fn span_exporter(exporter_config: &ExporterConfig) -> Result<SpanExporter, Telem
                 .with_timeout(timeout)
                 .build()
         }),
-        ExporterProtocol::HttpProtobuf => {
-            let client = NetHttpClient::new(timeout)?;
-            on_net_runtime(|| {
-                SpanExporter::builder()
-                    .with_http()
-                    .with_http_client(client)
-                    .with_endpoint(signal_endpoint(&exporter_config.endpoint, TRACES_PATH))
-                    .with_timeout(timeout)
-                    .build()
-            })
-        }
+        ExporterProtocol::HttpProtobuf => SpanExporter::builder()
+            .with_http()
+            .with_http_client(NetHttpClient::new(timeout)?)
+            .with_endpoint(signal_endpoint(&exporter_config.endpoint, TRACES_PATH))
+            .build(),
     }
     .internal("Failed to build OTLP span exporter")?;
     Ok(exporter)

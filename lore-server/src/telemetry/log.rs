@@ -22,7 +22,8 @@ use super::resource::resource;
 use super::resource_provider::ResourceDetectorProvider;
 use super::signal_endpoint;
 
-/// Builds the OTLP log exporter, on the net runtime.
+/// Builds the OTLP log exporter. A gRPC exporter is built on the net runtime, and an HTTP
+/// exporter's client sends its requests there.
 #[lore_macro::test_pub]
 fn log_exporter(exporter_config: &ExporterConfig) -> Result<LogExporter, TelemetryError> {
     let timeout = Duration::from_millis(exporter_config.timeout);
@@ -34,17 +35,11 @@ fn log_exporter(exporter_config: &ExporterConfig) -> Result<LogExporter, Telemet
                 .with_timeout(timeout)
                 .build()
         }),
-        ExporterProtocol::HttpProtobuf => {
-            let client = NetHttpClient::new(timeout)?;
-            on_net_runtime(|| {
-                LogExporter::builder()
-                    .with_http()
-                    .with_http_client(client)
-                    .with_endpoint(signal_endpoint(&exporter_config.endpoint, LOGS_PATH))
-                    .with_timeout(timeout)
-                    .build()
-            })
-        }
+        ExporterProtocol::HttpProtobuf => LogExporter::builder()
+            .with_http()
+            .with_http_client(NetHttpClient::new(timeout)?)
+            .with_endpoint(signal_endpoint(&exporter_config.endpoint, LOGS_PATH))
+            .build(),
     }
     .internal("Failed to build OTLP log exporter")?;
     Ok(exporter)

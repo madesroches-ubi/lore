@@ -33,9 +33,15 @@ mod net_http_client {
                 collector.accept(),
                 tokio::time::timeout(Duration::from_secs(5), client.send_bytes(request)),
             );
-            result
+            let error = result
                 .expect("the request fails at the client's timeout")
                 .expect_err("an unanswered request fails");
+            assert!(
+                error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout),
+                "the request fails with a timeout, not {error}"
+            );
         });
     }
 }

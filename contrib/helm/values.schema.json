@@ -675,7 +675,7 @@
     },
     "telemetry": {
       "type": "object",
-      "description": "Observability. Lore exports over OTLP (gRPC or HTTP) (no Prometheus scrape endpoint). Export is enabled only when telemetry.exporter.endpoint is set.",
+      "description": "Observability. Lore exports over OTLP, gRPC or HTTP, with no Prometheus scrape endpoint. Export is enabled only when telemetry.exporter.endpoint is set.",
       "properties": {
         "exporter": {
           "type": "object",
