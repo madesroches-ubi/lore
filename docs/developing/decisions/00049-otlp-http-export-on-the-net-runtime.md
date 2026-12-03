@@ -28,7 +28,7 @@ How should the HTTP exporters send their requests?
 
 ## Decision Outcome
 
-Chosen option: "a Lore `HttpClient` that spawns each request on the net runtime" (`NetHttpClient`). `send_bytes` runs on the SDK's export thread, spawns the request on net and awaits its handle, so connections, DNS lookups and the timeout run there. It runs the spawned request with telemetry suppressed, which a spawned task would otherwise lose, so the client's own log events don't feed the next batch. It reuses `opentelemetry-http`'s `HttpClient` implementation for `reqwest::Client`, and sets the timeout on the reqwest client itself.
+Chosen option: "a Lore `HttpClient` that spawns each request on the net runtime" (`NetHttpClient`). `send_bytes` runs on the SDK's export thread, spawns the request on net and awaits its handle, so connections, DNS lookups and the timeout run there. It runs the spawned request future with telemetry suppressed, which a spawned task would otherwise lose, so that future's own log events don't feed the next batch. The connection tasks the client spawns run outside that context, as tonic's do. It reuses `opentelemetry-http`'s `HttpClient` implementation for `reqwest::Client`, and sets the timeout on the reqwest client itself. The client follows no redirects, as tonic doesn't.
 
 The other options are rejected. The blocking client adds three hidden threads and runtimes outside Lore's pools. The async clients fail on threads without a Tokio runtime. The experimental processors change all three processors for both protocols and need runtime wiring of their own.
 
@@ -37,6 +37,6 @@ Lore enables the SDK's `http-proto` feature and no client feature, so a missed `
 ### Consequences
 
 - Good, because HTTP export runs where gRPC export runs, with no extra threads.
-- Good, because later telemetry that exports over HTTP, such as client telemetry, can reuse this client once it moves to a crate that telemetry can depend on.
+- Good, because later telemetry that exports over HTTP, such as client telemetry, can reuse this client once it moves out of `lore-server`.
 - Bad, because Lore owns a small client the SDK would otherwise provide, and must keep it in step with the SDK's `HttpClient` trait.
 - Neutral, because `http/json` is not supported.

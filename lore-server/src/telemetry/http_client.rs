@@ -22,14 +22,20 @@ use opentelemetry_http::HttpError;
 pub struct NetHttpClient(reqwest::Client);
 
 impl NetHttpClient {
-    /// Builds a client that fails a request after `timeout`. The SDK applies its own timeout only
-    /// to the clients it builds itself.
+    /// Builds a client that fails a request after `timeout` and follows no redirects. The SDK
+    /// applies its own timeout only to the clients it builds itself. A followed redirect would
+    /// resend the export as a body-less `GET`, and carry the exporter's headers to another host.
+    ///
+    /// Builds the net runtime, as building a gRPC exporter does, so its size is fixed from then
+    /// on.
     pub fn new(timeout: Duration) -> Result<Self, TelemetryError> {
+        lore_base::runtime::net_runtime();
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .tls_built_in_webpki_certs(true)
             .tls_built_in_native_certs(true)
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .internal("Failed to build OTLP HTTP client")?;
         Ok(Self(client))
@@ -38,8 +44,9 @@ impl NetHttpClient {
 
 #[async_trait]
 impl HttpClient for NetHttpClient {
-    /// The spawned request runs with telemetry suppressed, which a spawned task would otherwise
-    /// lose, so the client's own log events don't feed the next batch.
+    /// A spawned task doesn't inherit the caller's OpenTelemetry context, so the request future
+    /// runs in a context with telemetry suppressed, and its own log events don't feed the next
+    /// batch. The connection tasks the client spawns run outside that context.
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
         let client = self.0.clone();
         let context = Context::current().with_telemetry_suppressed();
