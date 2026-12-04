@@ -59,6 +59,8 @@ static LOG_CONFIG: OnceLock<parking_lot::RwLock<LoreLogConfig>> = OnceLock::new(
 pub fn initialize() {
     lore_base::log::set_log_callback(Some(lore_log_dispatch));
     lore_base::log::set_log_level(LoreLogLevel::Debug);
+    // Telemetry may already export lines more verbose than Debug.
+    crate::telemetry::keep_exported_log_level();
 }
 
 pub fn log_level() -> LoreLogLevel {

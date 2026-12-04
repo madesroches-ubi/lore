@@ -149,11 +149,25 @@ fn export_logs(level: LoreLogLevel) {
     if lore_base::log::log_callback().is_none() {
         lore_base::log::set_log_callback(Some(crate::log::lore_log_dispatch));
     }
+    keep_exported_log_level();
+}
+
+/// Lowers the library's log level to the level exported, where that is more verbose, so a later
+/// reset of the level does not stop the export.
+pub(crate) fn keep_exported_log_level() {
+    let exported = match EXPORTED_LOG_LEVEL.load(Ordering::Relaxed) {
+        1 => LoreLogLevel::Trace,
+        2 => LoreLogLevel::Debug,
+        3 => LoreLogLevel::Info,
+        4 => LoreLogLevel::Warn,
+        5 => LoreLogLevel::Error,
+        _ => return,
+    };
     // A level of None passes every message, and a callback reached only by the messages at or
     // above the level it is set to must see the ones this exports. Never less verbose than set.
     let current = lore_base::log::log_level();
-    if current == LoreLogLevel::None || level < current {
-        lore_base::log::set_log_level(level);
+    if current == LoreLogLevel::None || exported < current {
+        lore_base::log::set_log_level(exported);
     }
 }
 
