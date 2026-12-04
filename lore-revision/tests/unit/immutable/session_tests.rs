@@ -102,6 +102,7 @@ async fn an_upload_the_remote_refuses_fails_with_the_refusal() {
             absent_address(),
             Fragment::default(),
             Some(Bytes::from_static(b"payload")),
+            None,
         )
     })
     .await;

@@ -9,16 +9,22 @@ description = "Telemetry and observability utilities for Lore"
 test = false
 
 [dependencies]
+async-trait = { workspace = true }
 axum = { workspace = true }
+bytes = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
+lore-base = { workspace = true }
 lore-error-set = { workspace = true }
 opentelemetry = { workspace = true }
+opentelemetry-http = { workspace = true }
+opentelemetry-otlp = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 pin-project = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
+reqwest = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }
 thiserror = { workspace = true }
@@ -28,7 +34,8 @@ tower = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-bytes = { workspace = true }
+futures = { workspace = true }
+lore-base = { workspace = true, features = ["test-util"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tokio = { workspace = true }
 toml = { workspace = true }

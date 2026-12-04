@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 pub mod caller_buffer;
 pub mod chunker;
+pub mod client_metrics;
 pub mod compress;
 pub mod concurrency;
 pub mod conformance;

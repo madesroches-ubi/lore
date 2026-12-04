@@ -144,9 +144,12 @@ async fn fail_service_call(event_dispatcher: &EventDispatcher, err: ServiceCallE
     // command does, with the failure's own code: a caller has to be able
     // to tell a call that never reached a service from one the service
     // ran and reported on.
+    let message = format!("Failed to send command to Lore service because: {err}");
+    // The event goes straight to the caller, past the log callback, so the line is exported here.
+    crate::telemetry::emit_log(LoreLogLevel::Error, module_path!(), &message, None);
     event_dispatcher.send(LoreEvent::Log(EventDispatcher::make_log(
         LoreLogLevel::Error,
-        format!("Failed to send command to Lore service because: {err}"),
+        message,
     )));
     event_dispatcher
         .complete(LoreErrorDetail::from_error(&err))

@@ -25,6 +25,7 @@ pub mod scope;
 pub mod service;
 pub mod shared_store;
 pub mod storage;
+pub mod telemetry;
 mod util;
 
 use interface::LoreString;
@@ -38,7 +39,7 @@ pub use lore_base::version::LORE_LIBRARY_VERSION;
 /// consumer aliases this into scope as `lore_error_set`.
 pub use lore_error_set as error_set;
 pub use lore_revision::global::AuthSettings;
-pub use lore_revision::global::load_auth_settings;
+pub use lore_revision::global::load_cli_settings;
 
 /// Time allowed for each wait shutdown drives from a synchronous caller: the drains before the
 /// runtime shutdown, whose timeout in `lore_revision::interface::shutdown` it matches, and the
@@ -85,6 +86,9 @@ pub fn shutdown() -> bool {
     }
 
     lore_revision::interface::drop_connections();
+
+    // Before the runtimes stop: the final export runs on the net runtime.
+    telemetry::shutdown_configured();
 
     lore_revision::interface::shutdown();
 

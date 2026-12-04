@@ -11,6 +11,9 @@ use lore_telemetry::ExporterConfig;
 use lore_telemetry::ExporterProtocol;
 use lore_telemetry::TelemetryError;
 use lore_telemetry::TraceConfig;
+use lore_telemetry::export::NetHttpClient;
+use lore_telemetry::export::TRACES_PATH;
+use lore_telemetry::export::signal_endpoint;
 use lore_telemetry::tracing::fields::SAMPLING_TIER_LOW;
 use opentelemetry::Context;
 use opentelemetry::KeyValue;
@@ -31,12 +34,9 @@ use tokio::runtime::Handle;
 use tracing::debug;
 use tracing::error;
 
-use super::TRACES_PATH;
-use super::http_client::NetHttpClient;
 use super::on_net_runtime;
 use super::resource::resource;
 use super::resource_provider::ResourceDetectorProvider;
-use super::signal_endpoint;
 
 static TRACER_PROVIDER: OnceLock<RwLock<Arc<SdkTracerProvider>>> = OnceLock::new();
 

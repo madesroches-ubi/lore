@@ -6,8 +6,11 @@
 //! second time in test mode. A test that needs a process of its own goes in a
 //! separate `tests/*.rs` file instead.
 
+mod client;
 mod config;
+mod export;
 mod grpc_tower_layer;
 mod instrument_provider;
 mod observe;
+mod round_trip_stats;
 mod user_agent_filter;

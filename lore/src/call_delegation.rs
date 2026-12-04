@@ -15,6 +15,7 @@ use lore_revision::event::LoreEndEventData;
 use lore_revision::event::LoreErrorDetail;
 use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreGlobalArgs;
+use opentelemetry::trace::SpanKind;
 
 use crate::args::LoreArgs;
 use crate::interface::LoreEventCallback;
@@ -34,6 +35,9 @@ use crate::remote::service_process::reach_running_service;
 use crate::remote::service_process::running_as_service;
 use crate::remote::service_process::service_in_use;
 use crate::remote::service_process::service_in_use_blocking;
+use crate::telemetry::finish_operation;
+use crate::telemetry::set_relayed;
+use crate::telemetry::start_operation;
 
 /// Rejection of a call whose arguments are malformed, before the verb runs.
 #[lore_macro::test_pub]
@@ -481,7 +485,7 @@ fn handed_back_locally(call: HandedBack) -> impl Future<Output = i32> {
 /// Checks for the service before choosing what to run, so the calling thread's stack holds the
 /// relay's future or this command's, never a future sized for every command.
 pub fn run_command(
-    globals: LoreGlobalArgs,
+    mut globals: LoreGlobalArgs,
     command: LoreCommand,
     callback: LoreEventCallback,
 ) -> i32 {
@@ -490,7 +494,9 @@ pub fn run_command(
     } else if service_in_use_blocking() {
         run_relayed(globals, command, callback)
     } else {
-        command.run_local(globals, callback)
+        let mut span = start_operation(command.operation_name(), SpanKind::Internal, &mut globals);
+        set_relayed(&mut span, false);
+        finish_operation(span, command.run_local(globals, callback))
     }
 }
 
@@ -498,30 +504,50 @@ pub fn run_command(
 /// create only the service may act through, as [`forced_service_call`] does. Not inlined, for the
 /// reason [`run_relayed`] gives.
 #[inline(never)]
-fn run_forced(globals: LoreGlobalArgs, command: LoreCommand, callback: LoreEventCallback) -> i32 {
-    block_on_command(pin!(forced_service_call(globals, command, callback)))
+fn run_forced(
+    mut globals: LoreGlobalArgs,
+    command: LoreCommand,
+    callback: LoreEventCallback,
+) -> i32 {
+    let mut span = start_operation(command.operation_name(), SpanKind::Internal, &mut globals);
+    set_relayed(&mut span, true);
+    let status = block_on_command(pin!(forced_service_call(globals, command, callback)));
+    finish_operation(span, status)
 }
 
 /// Relays `command` to the Lore service and blocks until it finishes. Not inlined, so the relay's
 /// future is in a frame of its own rather than under every command run in this process.
 #[inline(never)]
-fn run_relayed(globals: LoreGlobalArgs, command: LoreCommand, callback: LoreEventCallback) -> i32 {
-    match crate::runtime().block_on(pin!(run_service_call(None, globals, command, callback))) {
-        Relayed::Ran(status) => status,
-        Relayed::HandedBack(call) => {
-            block_on_command(Box::pin(handed_back_locally(*call)).as_mut())
-        }
-    }
+fn run_relayed(
+    mut globals: LoreGlobalArgs,
+    command: LoreCommand,
+    callback: LoreEventCallback,
+) -> i32 {
+    let mut span = start_operation(command.operation_name(), SpanKind::Internal, &mut globals);
+    let status =
+        match crate::runtime().block_on(pin!(run_service_call(None, globals, command, callback))) {
+            Relayed::Ran(status) => {
+                set_relayed(&mut span, true);
+                status
+            }
+            Relayed::HandedBack(call) => {
+                set_relayed(&mut span, false);
+                block_on_command(Box::pin(handed_back_locally(*call)).as_mut())
+            }
+        };
+    finish_operation(span, status)
 }
 
 /// Runs `command` to completion in this process, for the commands that act on the Lore service
 /// rather than through it. Blocks on the runtime, so it is called from outside it.
 pub fn run_command_locally(
-    globals: LoreGlobalArgs,
+    mut globals: LoreGlobalArgs,
     command: LoreCommand,
     callback: LoreEventCallback,
 ) -> i32 {
-    command.run_local(globals, callback)
+    let mut span = start_operation(command.operation_name(), SpanKind::Internal, &mut globals);
+    set_relayed(&mut span, false);
+    finish_operation(span, command.run_local(globals, callback))
 }
 
 /// Blocks on `running`, a command's future pinned in the caller's frame.
@@ -542,12 +568,14 @@ pub(crate) fn block_on_command(running: Pin<&mut dyn Future<Output = i32>>) -> i
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn dispatch_command(
-    globals: LoreGlobalArgs,
+    mut globals: LoreGlobalArgs,
     command: LoreCommand,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
     async move {
-        if command_requires_service(&globals, &command) {
+        let mut span = start_operation(command.operation_name(), SpanKind::Internal, &mut globals);
+        let status = if command_requires_service(&globals, &command) {
+            set_relayed(&mut span, true);
             let relay = pin!(forced_service_call(globals, command, callback));
             relay.await
         } else if service_in_use().await {
@@ -555,22 +583,27 @@ pub(crate) fn dispatch_command(
                 let relay = pin!(run_service_call(None, globals, command, callback));
                 relay.await
             };
+            set_relayed(&mut span, matches!(relayed, Relayed::Ran(_)));
             relayed_status(relayed).await
         } else {
+            set_relayed(&mut span, false);
             let handler = pin!(command.invoke_local(globals, callback));
             handler.await
-        }
+        };
+        finish_operation(span, status)
     }
 }
 
 /// Runs `command` in this process, for the commands that act on the Lore service rather than
 /// through it.
 pub(crate) fn invoke_locally(
-    globals: LoreGlobalArgs,
+    mut globals: LoreGlobalArgs,
     command: LoreCommand,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    command.invoke_local(globals, callback)
+    let mut span = start_operation(command.operation_name(), SpanKind::Internal, &mut globals);
+    set_relayed(&mut span, false);
+    lore_telemetry::with_operation(span, command.invoke_local(globals, callback))
 }
 
 /// Runs the call of `args` in the Lore service when it requires one or one is in use, and with
@@ -593,13 +626,15 @@ pub(crate) fn dispatch_call<
     Handler: Fn(LoreGlobalArgs, ArgsType, LoreEventCallback) -> Fut,
     Fut: Future<Output = i32> + 'static,
 >(
-    globals: LoreGlobalArgs,
+    mut globals: LoreGlobalArgs,
     args: ArgsType,
     callback: LoreEventCallback,
     handler: Handler,
 ) -> impl Future<Output = i32> {
     async move {
-        if args_require_service(&globals, &args, running_as_service()) {
+        let mut span = start_operation(ArgsType::OPERATION, SpanKind::Internal, &mut globals);
+        let status = if args_require_service(&globals, &args, running_as_service()) {
+            set_relayed(&mut span, true);
             let relay = pin!(forced_service_call(globals, args.to_command(), callback));
             relay.await
         } else if service_in_use().await {
@@ -607,11 +642,14 @@ pub(crate) fn dispatch_call<
                 let relay = pin!(run_service_call(None, globals, args.to_command(), callback));
                 relay.await
             };
+            set_relayed(&mut span, matches!(relayed, Relayed::Ran(_)));
             relayed_status(relayed).await
         } else {
+            set_relayed(&mut span, false);
             let handler = pin!(handler(globals, args, callback));
             handler.await
-        }
+        };
+        finish_operation(span, status)
     }
 }
 

@@ -9,6 +9,10 @@ use crate::interface::LoreEventCallback;
 use crate::remote::command::LoreCommand;
 
 pub trait LoreArgs {
+    /// The name of the operation span of this call, such as `branch.push`, from the name of the
+    /// arguments struct. `LoreCommand::operation_name` gives the same name from the variant.
+    const OPERATION: &'static str;
+
     fn to_command(self) -> LoreCommand;
 
     /// Whether this call's own arguments require the Lore service, whatever instance it names:

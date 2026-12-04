@@ -14,6 +14,7 @@ use lore_base::env::AUTH_STORE_VAR;
 use lore_base::env::AuthStore;
 use lore_base::env::GLOBAL_PATH_VAR;
 use lore_error_set::prelude::*;
+use lore_telemetry::ClientTelemetryConfig;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -161,20 +162,62 @@ impl AuthSettings {
     }
 }
 
-/// The `[auth]` settings of the global configuration at `file`. A missing file has none; one that
-/// can't be read, isn't TOML, or holds an `[auth]` table that doesn't parse is an error. Other
-/// tables aren't read. Reads synchronously, for a caller that runs before the runtime exists.
-pub fn load_auth_settings_from(file: &Path) -> Result<AuthSettings, GlobalConfigError> {
-    /// The global configuration's `[auth]` table alone.
-    #[derive(Serialize, Deserialize, Default)]
-    #[serde(default)]
-    struct AuthTable {
-        auth: AuthConfig,
-    }
-    let config: AuthTable = crate::util::config::load_blocking(file)
-        .forward::<GlobalConfigError>("Loading the global configuration's [auth] table")?;
+/// What the CLI reads from the global configuration before it runs a command.
+#[derive(Debug)]
+pub struct CliSettings {
+    /// The `[auth]` settings. An error stops the command.
+    pub auth: Result<AuthSettings, GlobalConfigError>,
+    /// The `[telemetry]` settings, `None` where the configuration has no `[telemetry]` table. An
+    /// error turns telemetry off and nothing else.
+    pub telemetry: Result<Option<ClientTelemetryConfig>, GlobalConfigError>,
+}
+
+/// The `[telemetry]` table of the TOML document `text`, `None` where it has none. Fails where the
+/// text is not TOML or the table does not parse.
+pub fn telemetry_from_toml(text: &str) -> Result<Option<ClientTelemetryConfig>, GlobalConfigError> {
+    let table: toml::Table = toml::from_str(text)
+        .map_err(|error| GlobalConfigError::internal(format!("not valid TOML: {error}")))?;
+    telemetry_from_table(&table, "")
+}
+
+/// The `[telemetry]` table of `table`, which was read from `file`, `None` where it has none.
+fn telemetry_from_table(
+    table: &toml::Table,
+    file: &str,
+) -> Result<Option<ClientTelemetryConfig>, GlobalConfigError> {
+    table
+        .get("telemetry")
+        .map(|telemetry| {
+            telemetry.clone().try_into().map_err(|error| {
+                let separator = if file.is_empty() { "" } else { ": " };
+                GlobalConfigError::internal(format!("{file}{separator}[telemetry]: {error}"))
+            })
+        })
+        .transpose()
+}
+
+/// The `[auth]` and `[telemetry]` settings of the global configuration at `file`, parsed from one
+/// read. A missing file has none; one that can't be read or isn't TOML is an error. A table that
+/// doesn't parse is the error of its own setting. Other tables aren't read. Reads synchronously,
+/// for a caller that runs before the runtime exists.
+pub fn load_cli_settings_from(file: &Path) -> Result<CliSettings, GlobalConfigError> {
+    let table: toml::Table = crate::util::config::load_blocking(file)
+        .forward::<GlobalConfigError>("Loading the global configuration")?;
     let config_dir = file.parent().unwrap_or(Path::new(""));
-    Ok(AuthSettings::from_config(config.auth, config_dir))
+    let auth = table
+        .get("auth")
+        .map_or_else(
+            || Ok(AuthConfig::default()),
+            |auth| auth.clone().try_into::<AuthConfig>(),
+        )
+        .map(|auth| AuthSettings::from_config(auth, config_dir))
+        .map_err(|error| {
+            GlobalConfigError::internal(format!(
+                "Loading the global configuration's [auth] table: {error}"
+            ))
+        });
+    let telemetry = telemetry_from_table(&table, &file.display().to_string());
+    Ok(CliSettings { auth, telemetry })
 }
 
 /// Refuses a value of `LORE_AUTH_STORE` that names neither store, which the token store would read
@@ -191,17 +234,32 @@ fn check_auth_store_value(value: Option<&str>) -> Result<(), GlobalConfigError> 
     }
 }
 
-/// [`load_auth_settings_from`] the global configuration file. Where there is no per-user directory
+/// [`load_cli_settings_from`] the global configuration file. Where there is no per-user directory
 /// to hold one, there are no settings, and nothing is created. A `LORE_AUTH_STORE` that names
-/// neither store is an error, since the token store would read it as the secure store; a blank one
-/// is unset.
-pub fn load_auth_settings() -> Result<AuthSettings, GlobalConfigError> {
+/// neither store is an error of the `[auth]` settings, since the token store would read it as the
+/// secure store; a blank one is unset.
+pub fn load_cli_settings() -> Result<CliSettings, GlobalConfigError> {
     let store = std::env::var(AUTH_STORE_VAR).ok();
-    check_auth_store_value(store.as_deref())?;
     let mut settings = match global_config_dir_path() {
-        Some(directory) => load_auth_settings_from(&directory.join(CONFIG))?,
-        None => AuthSettings::default(),
+        Some(directory) => load_cli_settings_from(&directory.join(CONFIG))?,
+        None => CliSettings {
+            auth: Ok(AuthSettings::default()),
+            telemetry: Ok(None),
+        },
     };
+    settings.auth = settings.auth.and_then(|auth| {
+        check_auth_store_value(store.as_deref())?;
+        resolve_auth_settings(auth, store.as_deref())
+    });
+    Ok(settings)
+}
+
+/// `settings`, with a relative path made absolute, refused where it chooses the fallback store
+/// with no directory of its own.
+fn resolve_auth_settings(
+    mut settings: AuthSettings,
+    store: Option<&str>,
+) -> Result<AuthSettings, GlobalConfigError> {
     // A relative `LORE_GLOBAL_PATH` gives a relative path, which a service resolves against its own
     // working directory.
     settings.path = settings
@@ -210,7 +268,7 @@ pub fn load_auth_settings() -> Result<AuthSettings, GlobalConfigError> {
     let default = project_directory().map(|directory| directory.config_local_dir().to_path_buf());
     check_fallback_has_a_path(
         &settings,
-        store.as_deref(),
+        store,
         std::env::var(AUTH_PATH_VAR).ok().as_deref(),
         default.as_deref(),
     )?;

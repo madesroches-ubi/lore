@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-mod http_client;
 mod io_pool;
 mod log;
 mod metrics;
@@ -72,30 +71,6 @@ async fn loopback_collector() -> (TcpListener, Option<TcpListener>, u16) {
         }
     }
     panic!("no port is free on both loopback addresses");
-}
-
-#[test]
-fn a_signal_endpoint_appends_the_signal_path() {
-    assert_eq!(
-        signal_endpoint("http://c:4318", "/v1/traces"),
-        "http://c:4318/v1/traces"
-    );
-}
-
-#[test]
-fn a_signal_endpoint_drops_a_trailing_slash() {
-    assert_eq!(
-        signal_endpoint("http://c:4318/", "/v1/traces"),
-        "http://c:4318/v1/traces"
-    );
-}
-
-#[test]
-fn a_signal_endpoint_keeps_a_path_prefix() {
-    assert_eq!(
-        signal_endpoint("https://gw/otlp", "/v1/traces"),
-        "https://gw/otlp/v1/traces"
-    );
 }
 
 /// An export that runs to completion on the calling thread, as the SDK's processors run theirs.

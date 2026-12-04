@@ -490,6 +490,16 @@ impl ValidateText for LoreGlobalArgs {
                     .validate_text()
                     .map_err(|error| error.inside("access_token"))
             })
+            .and_then(|()| {
+                self.trace_parent
+                    .validate_text()
+                    .map_err(|error| error.inside("trace_parent"))
+            })
+            .and_then(|()| {
+                self.trace_state
+                    .validate_text()
+                    .map_err(|error| error.inside("trace_state"))
+            })
     }
 }
 
@@ -646,8 +656,8 @@ pub const DEFAULT_EVENT_INTERVAL_MS: u64 = 100;
 ///
 /// Zero every byte of it, padding included, before setting the fields a call
 /// uses, as every structure passed to the library: a field left zero selects
-/// its default, and a field a release adds in its padding is left unset by
-/// code built against an earlier header.
+/// its default. A release that appends fields grows the structure, so a caller
+/// recompiles against the header of the release it links.
 #[repr(C)]
 #[derive(
     Default, Debug, Clone, PartialEq, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
@@ -773,10 +783,16 @@ pub struct LoreGlobalArgs {
     /// instance still flushes after completing, where that call changed the modified times the
     /// instance records. Any non-zero value fails rather than waits.
     pub no_block: u8,
+    /// The W3C `traceparent` of the span this call is a child of, or empty for a call that starts
+    /// a trace. A value that doesn't parse is ignored. A call that records telemetry replaces it
+    /// with the `traceparent` of its own span, which the work of the call reads.
+    pub trace_parent: LoreString,
+    /// The W3C `tracestate` that goes with `trace_parent`.
+    pub trace_state: LoreString,
 }
 
 // Lock the C ABI size of `LoreGlobalArgs` (`lore_global_args_t`), which callers zero-initialize.
-const _: () = assert!(std::mem::size_of::<LoreGlobalArgs>() == 192);
+const _: () = assert!(std::mem::size_of::<LoreGlobalArgs>() == 224);
 
 impl LoreGlobalArgs {
     pub fn repository_path(&self) -> &str {
@@ -1086,6 +1102,9 @@ pub struct ExecutionContext {
     cancellation: Option<crate::runtime::Cancellation>,
     /// The linked repositories that refused this call's caller, which the rest of the call skips.
     denied_repositories: parking_lot::Mutex<std::collections::HashSet<crate::lore::RepositoryId>>,
+    /// The span this call runs in, read from `globals.trace_parent` when the context is built.
+    /// `None` for a call with no valid `trace_parent`.
+    trace: Option<opentelemetry::trace::SpanContext>,
 }
 
 impl ExecutionContext {
@@ -1104,6 +1123,7 @@ impl ExecutionContext {
             globals.correlation_id = uuid::Uuid::new_v4().to_string().into();
         }
         dispatcher.correlation_id = globals.correlation_id.to_string();
+        let trace = trace_context_of(&globals);
 
         Self {
             globals,
@@ -1111,6 +1131,7 @@ impl ExecutionContext {
             log_level: LoreLogLevel::Debug,
             user_id: Mutex::new(user_id),
             mode,
+            trace,
             ..Default::default()
         }
     }
@@ -1183,6 +1204,7 @@ impl ExecutionContext {
             mode: self.mode,
             caller_state: self.caller_state.clone(),
             environment,
+            trace: self.trace.clone(),
             ..Default::default()
         }
     }
@@ -1205,6 +1227,7 @@ impl ExecutionContext {
             caller_state: self.caller_state.clone(),
             fragment_stats: OnceLock::from(self.fragment_stats().clone()),
             environment: self.environment.clone(),
+            trace: self.trace.clone(),
             ..Default::default()
         }
     }
@@ -1239,6 +1262,12 @@ impl ExecutionContext {
     pub fn fragment_stats(&self) -> &Arc<lore_storage::FragmentWriteStats> {
         self.fragment_stats
             .get_or_init(Arc::<lore_storage::FragmentWriteStats>::default)
+    }
+
+    /// The span this call runs in, which the spans and log lines of the call are children of.
+    /// `None` where the call has none.
+    pub fn trace(&self) -> Option<&opentelemetry::trace::SpanContext> {
+        self.trace.as_ref()
     }
 
     /// The counters this call's push registers into. See the field.
@@ -1279,8 +1308,20 @@ impl Default for ExecutionContext {
             denied_repositories: Default::default(),
             environment: None,
             cancellation: None,
+            trace: None,
         }
     }
+}
+
+/// The span context `globals.trace_parent` and `trace_state` name. `None` for a call that names
+/// none, or text that is not a `traceparent`.
+fn trace_context_of(globals: &LoreGlobalArgs) -> Option<opentelemetry::trace::SpanContext> {
+    if globals.trace_parent.is_empty() {
+        return None;
+    }
+    let trace_parent = std::str::from_utf8(globals.trace_parent.as_bytes()).ok()?;
+    let trace_state = std::str::from_utf8(globals.trace_state.as_bytes()).unwrap_or_default();
+    lore_telemetry::trace_context::parse_trace_context(trace_parent, trace_state)
 }
 
 impl ExecutionContext {

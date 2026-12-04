@@ -65,6 +65,7 @@ pub mod state;
 pub mod store;
 #[cfg(feature = "test-util")]
 pub mod test_util;
+pub(crate) mod transfer_span;
 pub mod unmergeable;
 pub mod util;
 

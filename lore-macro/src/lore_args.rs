@@ -5,6 +5,7 @@ use quote::quote;
 use syn::DeriveInput;
 use syn::Path;
 
+use crate::operation_name;
 use crate::validate_text::get_validate_text_tokens;
 
 pub fn get_lore_args_impl(input: &DeriveInput) -> TokenStream {
@@ -39,8 +40,12 @@ pub fn get_lore_args_impl(input: &DeriveInput) -> TokenStream {
             quote! {}
         };
 
+    let operation = operation_name::from_args_struct(&name.to_string());
+
     quote! {
         impl crate::args::LoreArgs for #name {
+            const OPERATION: &'static str = #operation;
+
             fn to_command(self) -> crate::remote::command::LoreCommand {
                 self.into()
             }

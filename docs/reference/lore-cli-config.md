@@ -219,6 +219,39 @@ A token store directory holds the logins of one key, so `fallback` needs a direc
 
 A user-level `config.toml` that can't be read, isn't TOML, or holds an `[auth]` table that doesn't parse stops every `lore` command with an error naming the file. Other tables don't affect it.
 
+### `[telemetry]` table
+
+Without a `[telemetry]` table the client exports nothing. With one, the `lore` command and the service export traces, metrics and logs over OTLP. `[telemetry.exporter]` is required.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `exporter.endpoint` | string | required | The collector. For `grpc` the endpoint itself; for `http/protobuf` the base URL, such as `http://collector:4318`, to which Lore appends `/v1/traces`, `/v1/metrics` and `/v1/logs`. |
+| `exporter.protocol` | `grpc` or `http/protobuf` | `grpc` | The OTLP transport. |
+| `exporter.queue_size` | integer | required | Records queued for export before new ones are dropped. |
+| `exporter.timeout` | integer | required | Milliseconds an export request may take. |
+| `exporter.headers` | table of strings | none | Sent with every export request, as gRPC metadata or HTTP headers, for a collector that wants an API key. |
+| `traces.sample_rate` | number from 0 to 1 | `1.0` | The share of traces started by this process that are recorded. A command that arrives with a trace context follows its caller's decision. |
+| `metrics.export_interval_millis` | integer above 0 | `30000` | How often metrics export. A process that exits earlier exports them at shutdown. |
+| `logs.enabled` | boolean | `true` | Whether log events are exported. |
+| `logs.level` | `error`, `warn`, `info`, `debug` or `trace` | `info` | The least severe level exported. |
+| `additional_labels` | table of strings | none | Resource attributes added to everything exported. |
+| `shutdown_timeout` | integer, milliseconds | `2000` | The longest a process waits to flush when it exits. An unreachable collector can't hold a command longer. |
+
+```toml
+[telemetry.exporter]
+endpoint = "http://collector:4318"
+protocol = "http/protobuf"
+queue_size = 2048
+timeout = 10000
+
+[telemetry.traces]
+sample_rate = 0.5
+```
+
+Each command is one trace: an operation span named for the command, such as `branch.push`, with child spans `fragments.download` and `fragments.upload` that carry the count and the sum, shortest and longest of the round trips to the server. A command relayed to the service continues the trace of the process that ran it. Metrics are `lore.client.fragment.reads`, `lore.client.transfer.bytes` and `lore.client.transfer.fragments`.
+
+A `[telemetry]` table that doesn't parse turns telemetry off with a warning on standard error, and the command runs.
+
 ### Giving a run its own service
 
 | Variable | Effect |

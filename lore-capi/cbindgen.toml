@@ -15,11 +15,15 @@ header = '''// LORE C API
 //   2. Optional. Configure logging with lore_log_configure. You can call this
 //      at any time.
 //
-//   3. Run operations. Each operation takes a lore_global_args_t value, an
+//   3. Optional. Turn on telemetry export with lore_telemetry_configure, after
+//      the calls of step 1 and before any operation. Without it nothing is
+//      exported.
+//
+//   4. Run operations. Each operation takes a lore_global_args_t value, an
 //      operation-specific arguments value, and a lore_event_callback_config_t.
 //      The library reports progress and results as events to the callback.
 //
-//   4. Call lore_shutdown when you are done with the library.
+//   5. Call lore_shutdown when you are done with the library.
 //
 // Return values
 //

@@ -128,6 +128,8 @@ class LoreGlobalArgs(Structure):
         ("trust_remote", c_uint8),
         ("fast_flush", c_uint8),
         ("no_block", c_uint8),
+        ("trace_parent", LoreString),
+        ("trace_state", LoreString),
     ]
 
 

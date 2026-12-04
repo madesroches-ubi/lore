@@ -8,6 +8,9 @@ use lore_telemetry::ExporterConfig;
 use lore_telemetry::ExporterProtocol;
 use lore_telemetry::MetricsConfig;
 use lore_telemetry::TelemetryError;
+use lore_telemetry::export::METRICS_PATH;
+use lore_telemetry::export::NetHttpClient;
+use lore_telemetry::export::signal_endpoint;
 use lore_telemetry::set_meter_provider;
 use opentelemetry_otlp::MetricExporter;
 use opentelemetry_otlp::WithExportConfig;
@@ -22,12 +25,9 @@ use tokio::runtime::Handle;
 use tracing::debug;
 use tracing::warn;
 
-use super::METRICS_PATH;
-use super::http_client::NetHttpClient;
 use super::on_net_runtime;
 use super::resource::resource;
 use super::resource_provider::ResourceDetectorProvider;
-use super::signal_endpoint;
 
 /// Builds the OTLP metric exporter. A gRPC exporter is built on the net runtime, and an HTTP
 /// exporter's client sends its requests there.

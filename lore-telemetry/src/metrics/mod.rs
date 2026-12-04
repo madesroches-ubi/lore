@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use opentelemetry::metrics::Meter;
 use opentelemetry::metrics::MeterProvider;
@@ -58,7 +60,16 @@ pub fn meter_provider() -> Arc<SdkMeterProvider> {
     }
 }
 
+static METER_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether any code has asked for a meter, whose instruments take the provider current when they
+/// are created: a provider installed after that does not see them.
+pub fn meter_requested() -> bool {
+    METER_REQUESTED.load(Ordering::Relaxed)
+}
+
 /// Gets a meter with the given name from the global meter provider.
 pub fn meter(name: &'static str) -> Meter {
+    METER_REQUESTED.store(true, Ordering::Relaxed);
     meter_provider().meter(name)
 }

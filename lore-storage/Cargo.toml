@@ -60,6 +60,8 @@ lore-base = { workspace = true, features = ["test-util"] }
 # Refusals of unbuffered opens and writes, as a volume refuses them.
 lore-io = { workspace = true, features = ["test-util"] }
 lore-storage = { workspace = true, features = ["test-util"] }
+# In-memory exporters, for the tests of what the instruments report.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # A session over a stub peer, with no live connection behind it.
 lore-transport = { workspace = true, features = ["test-util"] }
 # `test-util` for paused time, so a retry ladder is asserted rather than spent.

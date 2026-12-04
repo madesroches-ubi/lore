@@ -10,8 +10,11 @@ use futures::FutureExt;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::ContentSource;
+use lore_telemetry::RoundTripStats;
+use lore_telemetry::TransferDirection;
 use lore_transport::ProtocolError;
 use lore_transport::StorageSession;
+use opentelemetry::KeyValue;
 use serde::Serialize;
 use tokio::sync::mpsc::Sender;
 use tokio::task::JoinError;
@@ -39,6 +42,12 @@ use crate::store::StoreError;
 use crate::store::StoreMatch;
 use crate::store::StoreMatchResult;
 use crate::store::query_one;
+use crate::transfer_span::Transfer;
+use crate::transfer_span::record_transfer_span;
+use crate::transfer_span::round_trip_stats;
+use crate::transfer_span::timed_download;
+use crate::transfer_span::timed_round_trip;
+use crate::transfer_span::transfer_started;
 
 #[error_set]
 pub enum ImmutableError {
@@ -285,15 +294,25 @@ pub fn store_raw_store_retry(
 }
 
 /// Store a raw fragment to a remote session with retry on `SlowDown`.
+///
+/// Adds the time of each attempt to `round_trips`, where given, without the wait between
+/// attempts.
 pub async fn store_raw_remote_retry(
     remote_storage: Arc<StorageSession>,
     address: Address,
     fragment: Fragment,
     payload: Option<Bytes>,
+    round_trips: Option<&RoundTripStats>,
 ) -> Result<(), ImmutableError> {
     let mut retry = lore_storage::store_retry();
     loop {
-        match remote_storage.put(address, fragment, payload.clone()).await {
+        let attempt = timed_round_trip(
+            round_trips,
+            TransferDirection::Upload,
+            remote_storage.put(address, fragment, payload.clone()),
+        )
+        .await;
+        match attempt {
             Ok(_) => return Ok(()),
             Err(error @ ProtocolError::SlowDown(_)) => {
                 if !retry.wait().await {
@@ -933,6 +952,7 @@ fn fetch_to_cache(
     permits: CacheGets,
     address: Address,
     replace: bool,
+    round_trips: Option<Arc<RoundTripStats>>,
 ) -> impl Future<Output = Fetch> {
     async move {
         let mut stored = false;
@@ -962,7 +982,12 @@ fn fetch_to_cache(
                 address,
                 options,
                 None,
-                || lore_storage::read::fetch_remote(&remote_storage, address, options),
+                || {
+                    timed_download(
+                        round_trips.clone(),
+                        lore_storage::read::fetch_remote(&remote_storage, address, options),
+                    )
+                },
                 || drop(permit.take()),
             )
             .await
@@ -1153,6 +1178,7 @@ pub(crate) async fn cache_through(
     const MAX_REQUEST_COUNT: usize = 1000;
     const MAX_ROUNDS: usize = 2 * (lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH + 2);
 
+    let started = transfer_started();
     let mut query_address = address;
     query_address.sort_unstable();
     query_address.dedup();
@@ -1166,6 +1192,9 @@ pub(crate) async fn cache_through(
     let mut total_already_local = 0;
     let mut total_bytes = 0;
     let mut total_query_count = 0;
+    // Local hits, counted where a query finds a fragment held, and where a fetch finds it local.
+    let mut held_hits = 0u64;
+    let mut local_hits = 0u64;
     let mut failure = None;
     let mut rounds = 0;
 
@@ -1262,7 +1291,10 @@ pub(crate) async fn cache_through(
                     Ok(Fetch::Local(address)) => {
                         total_already_local += 1;
                         if cache_fragmented {
+                            // The next round queries it and counts it held.
                             additional_address.push(address);
+                        } else {
+                            local_hits += 1;
                         }
                         return;
                     }
@@ -1320,6 +1352,7 @@ pub(crate) async fn cache_through(
             let address = address.as_type_slice::<Address>();
             for (index, &local) in held.iter().enumerate() {
                 if local == LocalCopy::Held {
+                    held_hits += 1;
                     continue;
                 }
 
@@ -1333,6 +1366,7 @@ pub(crate) async fn cache_through(
                         permits.clone(),
                         address[index],
                         local == LocalCopy::Corrupt,
+                        round_trip_stats(started.as_ref()),
                     )
                 );
 
@@ -1407,13 +1441,35 @@ pub(crate) async fn cache_through(
         }
     }
 
-    Cached {
+    lore_storage::read::count_local_reads(held_hits + local_hits);
+    let cached = Cached {
         fragments: total_fetches - total_already_local,
         bytes: total_bytes,
         already_local: total_already_local,
         queried: total_query_count,
         failure,
-    }
+    };
+    record_download_span(started, &cached);
+    cached
+}
+
+/// Records the `fragments.download` span of a [`cache_through`] that started as `started`.
+fn record_download_span(started: Option<Transfer>, cached: &Cached) {
+    let count = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
+    record_transfer_span(
+        "fragments.download",
+        TransferDirection::Download,
+        started,
+        vec![
+            KeyValue::new("lore.fragments", count(cached.fragments)),
+            KeyValue::new(
+                "lore.bytes",
+                i64::try_from(cached.bytes).unwrap_or(i64::MAX),
+            ),
+            KeyValue::new("lore.fragments.already_local", count(cached.already_local)),
+            KeyValue::new("lore.fragments.queried", count(cached.queried)),
+        ],
+    );
 }
 
 /// Keeps the failure of a [`cache_through`] store task in `failure`, unless it holds an earlier one.
