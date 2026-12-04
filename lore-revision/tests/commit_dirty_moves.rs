@@ -1042,6 +1042,104 @@ async fn a_merge_carry_keeps_the_kind_of_each_path() {
     .await;
 }
 
+/// Stores `bytes` as the merge carry of `instance`, as a blob of its own making.
+async fn store_raw_carry(instance: &TestRepository, bytes: Vec<u8>) {
+    let address = lore_revision::immutable::write(
+        instance.repository.clone(),
+        lore_base::types::Context::default(),
+        bytes::Bytes::from(bytes),
+        lore_revision::immutable::write_options_from_repository(instance.repository.clone())
+            .with_local_cache_priority()
+            .with_max_size_chunk(),
+    )
+    .await
+    .expect("the blob is written");
+    let key = lore_storage::hash::hash_function(instance.repository.salt(), "merge-dirty-tracking");
+    instance
+        .repository
+        .try_write_mutable_store()
+        .expect("the write token")
+        .store(
+            instance.repository.id,
+            key,
+            address.hash,
+            lore_storage::store_types::KeyType::Untyped,
+        )
+        .await
+        .expect("the key is stored");
+}
+
+/// A carry blob header, with `paths` entries to follow.
+fn carry_header(version: u32, parents: (Hash, Hash), paths: u32) -> Vec<u8> {
+    use zerocopy::IntoBytes;
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&u32::from_le_bytes(*b"MDTB").to_le_bytes());
+    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(parents.0.as_bytes());
+    bytes.extend_from_slice(parents.1.as_bytes());
+    bytes.extend_from_slice(&paths.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes
+}
+
+/// A merge carry written before paths had kinds, whose every path is dirty, reads as dirty ones;
+/// a blob of a version the code does not know, one cut short, and one whose kind is unknown read
+/// as no carry, so that a corrupt carry never blocks a commit.
+#[tokio::test]
+async fn a_merge_carry_of_the_dirty_only_version_reads_as_dirty_and_a_malformed_one_as_none() {
+    use lore_revision::merge_carry::CarryKind;
+
+    with_instance(|instance| async move {
+        let parents = (Hash::from([1u8; 32]), Hash::from([2u8; 32]));
+        let entry = |kind: Option<u8>, path: &str| {
+            let mut bytes = (path.len() as u32).to_le_bytes().to_vec();
+            bytes.extend(kind);
+            bytes.extend_from_slice(path.as_bytes());
+            bytes
+        };
+
+        let mut v1 = carry_header(1, parents, 2);
+        v1.extend(entry(None, "a.txt"));
+        v1.extend(entry(None, "dir/b.txt"));
+        store_raw_carry(&instance, v1).await;
+        let held = lore_revision::merge_carry::load(instance.repository.clone())
+            .await
+            .expect("the carry reads")
+            .expect("the carry is held");
+        assert_eq!((held.parent_self, held.parent_other), parents);
+        assert_eq!(
+            held.paths
+                .iter()
+                .map(|carried| (carried.path.to_string(), carried.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a.txt".to_string(), CarryKind::Dirty),
+                ("dir/b.txt".to_string(), CarryKind::Dirty)
+            ]
+        );
+
+        let mut unknown_version = carry_header(99, parents, 1);
+        unknown_version.extend(entry(Some(0), "a.txt"));
+        let mut unknown_kind = carry_header(2, parents, 1);
+        unknown_kind.extend(entry(Some(0xEE), "a.txt"));
+        let mut cut_short = carry_header(2, parents, 2);
+        cut_short.extend(entry(Some(0), "a.txt"));
+        for (name, blob) in [
+            ("unknown version", unknown_version),
+            ("unknown kind", unknown_kind),
+            ("cut short", cut_short),
+        ] {
+            store_raw_carry(&instance, blob).await;
+            let loaded = lore_revision::merge_carry::load(instance.repository.clone())
+                .await
+                .expect("the carry reads");
+            assert!(loaded.is_none(), "{name}: {loaded:?}");
+        }
+    })
+    .await;
+}
+
 /// The moves of [`a_commit_keeps_a_file_dirty_moved_into_a_new_directory_at_a_moved_ones_path`],
 /// with the moved file's edit staged first, then `front` moved to the front of the root's
 /// children. Answers what the revision holds and the new directory's node.

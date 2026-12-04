@@ -886,6 +886,9 @@ async fn report_staged_changes(
 /// holds the mode and the content the current revision holds at the path, as
 /// [`state::file_unchanged_against_current`] decides.
 ///
+/// A file that keeps its name but carries a staged move, as the children of a directory staged as a
+/// case-only rename do, is not a staged modification: the move covers it, so it is never unchanged.
+///
 /// Reads the working tree through `operation`, and so only for a staged modification of a file.
 async fn staged_change_is_unchanged(
     operation: &InstanceOperationImpl,
@@ -895,6 +898,7 @@ async fn staged_change_is_unchanged(
         || change.action != FileAction::Keep
         || change.flags.is_merge()
         || !change.from.mapping.node.is_valid_node_id()
+        || FileAction::from_node_flags(change.to.flags.bits()) != FileAction::Keep
     {
         return Ok(false);
     }
