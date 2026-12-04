@@ -7,6 +7,7 @@ import sys
 import pytest
 from error_types import LoreException
 from lore_parsers import (
+    find_status_entry,
     parse_commit_stats_json,
     parse_jsonl,
     parse_status_json,
@@ -911,6 +912,13 @@ def test_commit_of_a_merge_keeps_a_removed_directory_it_brought_a_file_into(
     assert sorted(repo.clone().read_files()) == kept
 
 
+def _staged_entry(repo: Lore, path: str) -> dict | None:
+    """The status entry of `path` where it is staged, `None` where it is not."""
+    entries = parse_status_json(repo.status(json=True, offline=True))
+    entry = find_status_entry(entries, path)
+    return entry if entry and entry["flagStaged"] else None
+
+
 @pytest.mark.smoke
 def test_commit_unchanged_release_drops_files_staged_as_unchanged(new_lore_repo):
     """By default a commit drops the files staged as unchanged, and a commit of nothing else
@@ -920,10 +928,9 @@ def test_commit_unchanged_release_drops_files_staged_as_unchanged(new_lore_repo)
     base = repo.revision_history(offline=True)[0].signature
 
     repo.stage("same.txt", unchanged=True, offline=True)
-    output = repo.commit("Nothing but unchanged", offline=True)
-    assert "No changes to commit; 1 unchanged files released" in output
+    repo.commit("Nothing but unchanged", offline=True)
     assert repo.revision_history(offline=True)[-1].signature == base
-    assert "same.txt" not in repo.status(offline=True)
+    assert not _staged_entry(repo, "same.txt")
 
     repo.write_files({"edited.txt": "edited, longer\n"})
     repo.stage(["same.txt", "edited.txt"], unchanged=True, offline=True)
@@ -934,19 +941,21 @@ def test_commit_unchanged_release_drops_files_staged_as_unchanged(new_lore_repo)
 
 @pytest.mark.smoke
 def test_commit_dry_run_reports_the_release_of_files_staged_as_unchanged(new_lore_repo):
-    """A dry-run commit of nothing but files staged as unchanged reports their release as the
-    real commit does, and leaves them staged."""
+    """A dry-run commit of nothing but files staged as unchanged ends without making a revision
+    as the real commit does, and leaves them staged."""
     repo: Lore = new_lore_repo()
     repo.write_commit_push("Base", {"same.txt": "same\n"})
+    base = repo.revision_history(offline=True)[-1].signature
 
     repo.stage("same.txt", unchanged=True, offline=True)
-    output = repo.commit("Nothing but unchanged", dry_run=True, offline=True)
-    assert "No changes to commit; 1 unchanged files released" in output
-    assert "same.txt (unchanged)" in repo.status(offline=True).replace("\\", "/")
+    repo.commit("Nothing but unchanged", dry_run=True, offline=True)
+    assert repo.revision_history(offline=True)[-1].signature == base
+    entry = _staged_entry(repo, "same.txt")
+    assert entry and entry["flagUnchanged"]
 
-    output = repo.commit("Nothing but unchanged", offline=True)
-    assert "No changes to commit; 1 unchanged files released" in output
-    assert "same.txt" not in repo.status(offline=True)
+    repo.commit("Nothing but unchanged", offline=True)
+    assert repo.revision_history(offline=True)[-1].signature == base
+    assert not _staged_entry(repo, "same.txt")
 
 
 @pytest.mark.smoke

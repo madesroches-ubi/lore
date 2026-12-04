@@ -160,8 +160,11 @@ pub(crate) async fn cherry_pick(
     // Check if a merge/cherry-pick is already in progress
     validate_merge_in_progress(repository.clone()).await?;
 
-    // The carry outlives this call only while a merge is left in progress for the
-    // eventual commit to replay it; a failure or a dry run leaves nothing for it.
+    // The carry outlives this call once the merge is left in progress for the eventual
+    // commit or abort to replay it, which is once `apply_diff` has replaced the staged
+    // anchor, even if the commit after it fails. An earlier failure or a dry run leaves
+    // nothing for it.
+    let mut staged_anchor_replaced = false;
     let result: Result<Hash, MergeError> = async {
         // Refuse on actually-staged nodes; tolerate dirty-only tracking by
         // snapshotting it into a `merge_carry` blob so it can be replayed
@@ -224,6 +227,7 @@ pub(crate) async fn cherry_pick(
             &options.inherit_metadata,
         )
         .await?;
+        staged_anchor_replaced = !execution_context().globals().dry_run();
 
         let has_conflicts = state_staged.is_conflict();
 
@@ -274,7 +278,7 @@ pub(crate) async fn cherry_pick(
         Ok(signature)
     }
     .await;
-    if result.is_err() || execution_context().globals().dry_run() {
+    if !staged_anchor_replaced {
         crate::merge_carry::delete(repository)
             .await
             .forward::<MergeError>("clearing merge tracking carry")?;

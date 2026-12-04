@@ -9,19 +9,24 @@
 use lore_revision::commit::CommitOptions;
 use lore_revision::commit::CommitUnchanged;
 use lore_revision::file;
+use lore_revision::filter::FilterMode;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreString;
 use lore_revision::node::Node;
+use lore_revision::node::ROOT_NODE;
 use lore_revision::revision::sync;
 use lore_revision::revision::sync::SyncOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
+use lore_revision::state::diff_collect;
 
 use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::commit;
 use super::instance::commit_edits;
 use super::instance::current;
+use super::instance::node_at;
+use super::instance::revision_state;
 use super::instance::run;
 use super::instance::stage;
 use super::instance::sync_to;
@@ -91,6 +96,37 @@ async fn is_staged(instance: &Instance, path: &str) -> bool {
         .is_some_and(|node| node.is_staged())
 }
 
+/// Whether the instance's staged state holds a node staged for the commit anywhere.
+async fn has_staged_nodes(instance: &Instance) -> bool {
+    let (_, staged, _) = State::deserialize_current_and_staged(instance.repository.clone())
+        .await
+        .expect("Failed to read the states");
+    match staged {
+        Some(staged) => staged
+            .node_has_staged_children(instance.repository.clone(), ROOT_NODE)
+            .await
+            .expect("Failed to read the staged nodes"),
+        None => false,
+    }
+}
+
+/// Whether the instance's staged state tracks the node at `path` as dirty.
+async fn is_dirty(instance: &Instance, path: &str) -> bool {
+    staged_node(instance, path)
+        .await
+        .is_some_and(|node| node.is_dirty())
+}
+
+/// Marks the file at `path` dirty, without staging it.
+async fn mark_dirty(instance: &Instance, path: &str) {
+    file::dirty::dirty(
+        instance.repository.clone(),
+        LoreArray::from_vec(vec![LoreString::from(instance.path.join(path).as_path())]),
+    )
+    .await
+    .expect("Failed to mark the file dirty");
+}
+
 /// Syncs the instance to `revision` keeping the changes it forwards.
 async fn sync_forwarding(
     instance: &Instance,
@@ -133,6 +169,12 @@ async fn a_sync_refuses_a_staged_unchanged_file_the_revision_changes_and_carries
             assert_eq!(working_tree(&instance.path), before);
             assert_eq!(current(&instance).await, second);
             assert!(is_staged(&instance, "a.txt").await);
+            // Still staged as unchanged: its staged content is the current revision's.
+            let held = node_at(&instance, second, "a.txt").await;
+            let staged = staged_node(&instance, "a.txt")
+                .await
+                .expect("The staged node");
+            assert_eq!(staged.address.hash, held.address.hash);
 
             // Without the file the revision changes, the sync goes through and carries the rest.
             let released = commit(&instance, "Nothing").await.expect("the release");
@@ -177,6 +219,7 @@ async fn a_sync_refuses_a_staged_add_the_revision_adds() {
                 std::fs::read_to_string(instance.path.join("n.txt")).expect("n.txt"),
                 "ours"
             );
+            assert!(is_staged(&instance, "n.txt").await);
 
             // Staged beside the addition rather than over it, the add is carried.
             std::fs::remove_file(instance.path.join("n.txt")).expect("remove");
@@ -218,11 +261,23 @@ async fn a_sync_refuses_a_staged_delete_the_revision_changes() {
                 "{refused:?}"
             );
             assert_eq!(current(&instance).await, first);
+            assert!(!instance.path.join("a.txt").exists());
+            assert!(
+                staged_node(&instance, "a.txt")
+                    .await
+                    .is_some_and(|node| node.is_staged_delete())
+            );
 
             sync_forwarding(&instance, second)
                 .await
                 .expect("The sync keeping the local changes");
             assert_eq!(current(&instance).await, second);
+            assert!(!instance.path.join("a.txt").exists());
+            assert!(
+                staged_node(&instance, "a.txt")
+                    .await
+                    .is_some_and(|node| node.is_staged_delete())
+            );
         },
     )
     .await;
@@ -273,7 +328,34 @@ async fn a_sync_refuses_a_staged_move_the_revision_changes() {
                 "{refused:?}"
             );
             assert_eq!(current(&instance).await, second);
-            assert!(instance.path.join("moved.txt").exists());
+            assert_eq!(
+                std::fs::read_to_string(instance.path.join("moved.txt")).expect("moved.txt"),
+                "v2"
+            );
+            assert!(
+                staged_node(&instance, "moved.txt")
+                    .await
+                    .is_some_and(|node| node.is_staged_move())
+            );
+            let (_, staged, _) = State::deserialize_current_and_staged(instance.repository.clone())
+                .await
+                .expect("Failed to read the states");
+            let changes = diff_collect(
+                instance.repository.clone(),
+                revision_state(&instance, second).await,
+                instance.repository.clone(),
+                staged.expect("The staged state"),
+                None,
+                FilterMode::CHANGES,
+            )
+            .await
+            .expect("Failed to diff the staged state");
+            assert!(changes.iter().any(|change| {
+                change.path().as_str() == "moved.txt"
+                    && change
+                        .move_source()
+                        .is_some_and(|from| from.as_str() == "a.txt")
+            }));
         },
     )
     .await;
@@ -371,6 +453,134 @@ async fn a_commit_keeps_or_releases_the_staged_unchanged_files() {
             let released = commit_with(CommitUnchanged::Release, "edited again").await;
             assert_ne!(released, kept);
             assert!(!is_staged(&instance, "b.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A file staged as added that the revision adds too is kept by a sync that keeps the local
+/// changes, still staged, with its local content.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_keeping_the_local_changes_keeps_a_staged_add_the_revision_adds() {
+    run(
+        "a_sync_keeping_the_local_changes_keeps_a_staged_add_the_revision_adds",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("n.txt", "theirs")], "Add").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            write(&instance, "n.txt", "ours");
+            stage(&instance, &instance.path.join("n.txt")).await;
+            sync_forwarding(&instance, second)
+                .await
+                .expect("The sync keeping the local changes");
+            assert_eq!(current(&instance).await, second);
+            assert_eq!(
+                std::fs::read_to_string(instance.path.join("n.txt")).expect("n.txt"),
+                "ours"
+            );
+            assert!(is_staged(&instance, "n.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A directory staged as added is refused where the revision adds a file at its path, which
+/// realizing could not create the directory over. Nothing is written by the refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_staged_added_directory_the_revision_adds_a_file_at() {
+    run(
+        "a_sync_refuses_a_staged_added_directory_the_revision_adds_a_file_at",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let file_at =
+                commit_edits(&instance, &[Edit::Write("d", "theirs")], "Add a file").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+            write(&instance, "d/x.txt", "ours");
+            stage(&instance, &instance.path.join("d")).await;
+            let before = working_tree(&instance.path);
+            let refused = sync_to(&instance, file_at).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, first);
+            assert_eq!(working_tree(&instance.path), before);
+            assert!(is_staged(&instance, "d/x.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A commit that releases the staged files carrying no change, with other paths tracked as dirty
+/// only, leaves those paths tracked and nothing staged, so that a sync is accepted after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_of_unchanged_files_keeps_the_dirty_only_paths() {
+    run(
+        "a_release_of_unchanged_files_keeps_the_dirty_only_paths",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("dir/c.txt", "v2")], "Edit").await;
+            write(&instance, "b.txt", "dirty");
+            mark_dirty(&instance, "b.txt").await;
+            stage_unchanged(&instance, "a.txt").await;
+            assert!(is_staged(&instance, "a.txt").await);
+
+            let released = lore_revision::commit::commit_boxed(
+                instance.repository.clone(),
+                &instance.write_token,
+                {
+                    let mut options = CommitOptions::new("Nothing".to_string());
+                    options.unchanged = CommitUnchanged::Release;
+                    options
+                },
+            )
+            .await
+            .expect("A commit of unchanged files alone ends cleanly");
+            assert_eq!(released, second);
+            assert_eq!(current(&instance).await, second);
+            assert!(!is_staged(&instance, "a.txt").await);
+            assert!(is_dirty(&instance, "b.txt").await);
+            assert!(!has_staged_nodes(&instance).await);
+
+            sync_to(&instance, first)
+                .await
+                .expect("A sync is accepted with only dirty paths left");
+            assert_eq!(current(&instance).await, first);
+        },
+    )
+    .await;
+}
+
+/// A staged move whose destination the working tree no longer holds cannot be staged again once
+/// the sync has realized the new revision: the sync still succeeds, leaves the move unstaged and
+/// tracks its source as dirty, which nothing else holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_that_cannot_stage_a_carried_move_again_leaves_it_unstaged_and_dirty() {
+    run(
+        "a_sync_that_cannot_stage_a_carried_move_again_leaves_it_unstaged_and_dirty",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_move(&instance, "a.txt", "moved.txt").await;
+            assert!(is_staged(&instance, "moved.txt").await);
+            std::fs::remove_file(instance.path.join("moved.txt")).expect("remove");
+
+            sync_to(&instance, second)
+                .await
+                .expect("The sync succeeds although the move cannot be staged again");
+            assert_eq!(current(&instance).await, second);
+            assert!(!is_staged(&instance, "moved.txt").await);
+            assert!(!has_staged_nodes(&instance).await);
+            assert!(is_dirty(&instance, "a.txt").await);
         },
     )
     .await;

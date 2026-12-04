@@ -1186,6 +1186,9 @@ async fn release_unchanged(
         );
         return Ok(());
     }
+    // A provider that holds its state is not handed anything: it is told of a revision made
+    // current ([`hand_over_committed`]), and none is made here. The files released stand as they
+    // were read, and the staged anchor is no input of the provider.
     let has_dirty = state_staged
         .node_has_dirty_children(repository.clone(), crate::node::ROOT_NODE)
         .await

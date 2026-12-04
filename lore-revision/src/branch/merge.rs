@@ -1047,6 +1047,7 @@ pub async fn merge_start(
                 .await
                 .ok()
                 .unwrap_or_default();
+            validate_merge_in_progress(repository.clone()).await?;
             check_and_capture_dirty_for_merge(
                 repository.clone(),
                 state_staged_opt.as_ref(),
@@ -1054,7 +1055,6 @@ pub async fn merge_start(
                 state_current.revision(),
             )
             .await?;
-            validate_merge_in_progress(repository.clone()).await?;
             let MergeRepositoryResult {
                 mut signature,
                 has_conflicts,
@@ -1150,6 +1150,7 @@ pub async fn merge_start(
             // already the in-progress merge — the carry was stored on the
             // original `merge start`).
             if !is_resume {
+                validate_merge_in_progress(repository.clone()).await?;
                 let source_latest = branch::load_latest(repository.clone(), branch)
                     .await
                     .ok()
@@ -1161,9 +1162,6 @@ pub async fn merge_start(
                     state_current.revision(),
                 )
                 .await?;
-            }
-            if !is_resume {
-                validate_merge_in_progress(repository.clone()).await?;
             }
             merge_start_all(
                 repository,
@@ -5919,7 +5917,8 @@ pub(crate) async fn check_and_capture_dirty_for_merge(
                 .map(crate::merge_carry::CarriedPath::staged_unchanged),
         )
         .collect();
-    if carried.is_empty() {
+    // A dry run never writes the staged anchor, so nothing would clear the carry.
+    if carried.is_empty() || execution_context().globals().dry_run() {
         return Ok(());
     }
 

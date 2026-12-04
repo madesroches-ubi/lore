@@ -13,6 +13,7 @@ use super::Node;
 use super::State;
 use super::StateError;
 use crate::change::FileAction;
+use crate::change::NodeChange;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::interface::LoreArray;
@@ -149,19 +150,14 @@ pub(crate) async fn incoming_change(
     })
 }
 
-/// Whether `target` changes anything below the directory `directory` against `current`, for a
-/// staged directory delete or move, whose files no staged path of their own stands for. A file
-/// the target deletes is no change when `ignore_deletes` is set, as the staged delete of the
-/// directory deletes it too. The directory itself counts as changed only when the target moves
-/// or deletes it, unless `ignore_deletes`.
-pub(crate) async fn directory_changes_below(
+/// The changes `target` makes against `current`, for [`directory_changes_below`] to filter once
+/// per staged directory.
+pub(crate) async fn incoming_changes(
     repository: &Arc<RepositoryContext>,
     current: &Arc<State>,
     target: &Arc<State>,
-    directory: &RelativePath,
-    ignore_deletes: bool,
-) -> Result<bool, StateError> {
-    let changes = super::diff_collect(
+) -> Result<Vec<NodeChange>, StateError> {
+    super::diff_collect(
         repository.clone(),
         current.clone(),
         repository.clone(),
@@ -169,8 +165,20 @@ pub(crate) async fn directory_changes_below(
         None,
         FilterMode::CHANGES,
     )
-    .await?;
-    Ok(changes.iter().any(|change| {
+    .await
+}
+
+/// Whether `changes`, those of [`incoming_changes`], touch anything below the directory
+/// `directory`, for a staged directory delete or move, whose files no staged path of their own
+/// stands for. A file the target deletes is no change when `ignore_deletes` is set, as the staged
+/// delete of the directory deletes it too. The directory itself counts as changed only when the
+/// target moves or deletes it, unless `ignore_deletes`.
+pub(crate) fn directory_changes_below(
+    changes: &[NodeChange],
+    directory: &RelativePath,
+    ignore_deletes: bool,
+) -> bool {
+    changes.iter().any(|change| {
         if ignore_deletes && change.action == FileAction::Delete {
             return false;
         }
@@ -182,7 +190,7 @@ pub(crate) async fn directory_changes_below(
                 || (!ignore_deletes && path.as_lowercase_str() == directory.as_lowercase_str())
         };
         at_or_below(change.path()) || change.relocated_from().is_some_and(at_or_below)
-    }))
+    })
 }
 
 /// The node `state` holds at `path`, `None` where it holds none.

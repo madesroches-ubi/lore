@@ -1278,8 +1278,9 @@ async fn staged_node_is_directory(
 /// A file staged as unchanged is refused where the revision changes or deletes it, since realizing
 /// would overwrite it with no word, as it would delete it. A file staged as added is refused where
 /// the revision adds it too, and one staged as deleted where the revision changes it, as realizing
-/// would restore it, unless `forward_changes` keeps the local state. A move is refused where the
-/// revision changes its source or its destination. A file staged with a change is left to the
+/// would restore it, unless `forward_changes` keeps the local state. A directory staged as added
+/// is refused, unless `forward_changes`, where the revision adds a file at its path. A move is
+/// refused where the revision changes its source or its destination. A file staged with a change is left to the
 /// realize, which refuses it as it refuses a modified file, or keeps it under `forward_changes`.
 ///
 /// `states` are the current revision's and the incoming revision's.
@@ -1299,6 +1300,18 @@ async fn refuse_staged_paths_the_revision_changes(
             .await
             .forward::<SyncError>("Failed to compare a staged path with the incoming revision")
     };
+    let incoming_changes = if staged_paths
+        .iter()
+        .any(|staged| matches!(staged.kind, StagedKind::Delete | StagedKind::Move { .. }))
+    {
+        state::staged_carry::incoming_changes(repository, state_current, state_target)
+            .await
+            .forward::<SyncError>(
+                "Failed to compare the staged directories with the incoming revision",
+            )?
+    } else {
+        Vec::new()
+    };
     for staged in staged_paths {
         let refused = match &staged.kind {
             StagedKind::Modify => {
@@ -1315,34 +1328,29 @@ async fn refuse_staged_paths_the_revision_changes(
                         || (staged_node_is_directory(repository, state_current, &staged.path)
                             .await?
                             && state::staged_carry::directory_changes_below(
-                                repository,
-                                state_current,
-                                state_target,
+                                &incoming_changes,
                                 &staged.path,
                                 true,
-                            )
-                            .await
-                            .forward::<SyncError>(
-                                "Failed to compare a staged directory with the incoming revision",
-                            )?))
+                            )))
             }
             StagedKind::Move { from } => {
                 incoming(from).await? != IncomingChange::None
                     || incoming(&staged.path).await? != IncomingChange::None
                     || (staged_node_is_directory(repository, state_current, from).await?
                         && state::staged_carry::directory_changes_below(
-                            repository,
-                            state_current,
-                            state_target,
+                            &incoming_changes,
                             from,
                             false,
-                        )
-                        .await
-                        .forward::<SyncError>(
-                            "Failed to compare a staged directory with the incoming revision",
-                        )?)
+                        ))
             }
-            StagedKind::AddDirectory => false,
+            StagedKind::AddDirectory => {
+                !forward_changes
+                    && incoming(&staged.path).await? == IncomingChange::Added
+                    && state::staged_carry::node_at(repository, state_target, &staged.path)
+                        .await
+                        .forward::<SyncError>("Failed to read an incoming node")?
+                        .is_some_and(|node| node.is_file())
+            }
             StagedKind::Unsupported => true,
         };
         if refused {

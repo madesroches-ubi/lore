@@ -2082,27 +2082,6 @@ def test_file_staged_as_unchanged_survives_a_sync_on_the_same_branch(new_lore_re
 
 
 @pytest.mark.smoke
-def test_sync_refuses_to_overwrite_a_file_staged_as_unchanged(new_lore_repo):
-    """An incoming change to a file staged as unchanged is refused, so the sync never overwrites
-    the file a user marked as being worked on, and the file stays staged."""
-    repo: Lore = new_lore_repo()
-    repo.write_commit_push("Base", {"mine.txt": "mine\n", "other.txt": "one\n"})
-    clone: Lore = repo.clone()
-    clone.stage("mine.txt", unchanged=True)
-
-    repo.write_commit_push("Edit mine", {"mine.txt": "incoming, longer\n"})
-
-    with pytest.raises(LocalChanges):
-        clone.sync()
-
-    with clone.open_file("mine.txt") as f:
-        assert f.read() == "mine\n", "the refused sync should leave the file as it was"
-    entries = parse_status_json(clone.status(json=True, offline=True))
-    mine = find_status_entry(entries, "mine.txt")
-    assert mine is not None and mine["flagStaged"] and mine["flagUnchanged"]
-
-
-@pytest.mark.smoke
 def test_sync_carries_a_staged_edit_and_refuses_an_incoming_change_to_it(new_lore_repo):
     """A file staged with an edit stays staged through a sync that does not change it, and an
     incoming change to it is refused as one to a modified file is."""
@@ -2239,65 +2218,3 @@ def test_sync_refuses_an_incoming_change_below_a_staged_directory_move(new_lore_
     _assert_staged(clone, "dst", "move", "src")
 
 
-@pytest.mark.smoke
-def test_sync_refuses_an_incoming_add_over_a_staged_add(new_lore_repo):
-    """A path the revision adds that is staged as added locally refuses the sync, and
-    `--forward-changes` keeps the local file staged."""
-    repo: Lore = new_lore_repo()
-    repo.write_commit_push("Base", {"other.txt": "one\n"})
-    clone: Lore = repo.clone()
-    clone.write_files({"new.txt": "mine\n"})
-    clone.stage("new.txt", offline=True)
-
-    repo.write_commit_push("Add new", {"new.txt": "incoming, longer\n"})
-    with pytest.raises(LocalChanges):
-        clone.sync()
-    with clone.open_file("new.txt") as f:
-        assert f.read() == "mine\n"
-    _assert_staged(clone, "new.txt", "add")
-
-    clone.sync(forward_changes=True)
-    with clone.open_file("new.txt") as f:
-        assert f.read() == "mine\n", "forwarded changes keep the local file"
-    entry = _staged_entry(clone, "new.txt")
-    assert entry is not None and entry["flagStaged"], "the local file stays staged"
-
-
-@pytest.mark.smoke
-def test_sync_refuses_an_incoming_edit_of_a_staged_delete(new_lore_repo):
-    """A file the revision edits that is staged as deleted refuses the sync, so realize does not
-    restore it, and `--forward-changes` keeps the staged delete."""
-    repo: Lore = new_lore_repo()
-    repo.write_commit_push("Base", {"gone.txt": "gone\n", "other.txt": "one\n"})
-    clone: Lore = repo.clone()
-    clone.remove_file("gone.txt")
-    clone.stage("gone.txt", offline=True)
-    _assert_staged(clone, "gone.txt", "delete")
-
-    repo.write_commit_push("Edit gone", {"gone.txt": "incoming, longer\n"})
-    with pytest.raises(LocalChanges):
-        clone.sync()
-    assert not clone.path_exists("gone.txt")
-    _assert_staged(clone, "gone.txt", "delete")
-
-    clone.sync(forward_changes=True)
-    assert not clone.path_exists("gone.txt"), "forwarded changes keep the file deleted"
-    _assert_staged(clone, "gone.txt", "delete")
-
-
-@pytest.mark.smoke
-def test_sync_refuses_an_incoming_change_to_a_staged_move_source(new_lore_repo):
-    """A file the revision edits at the source of a staged file move refuses the sync."""
-    repo: Lore = new_lore_repo()
-    repo.write_commit_push("Base", {"old.txt": "movable\n", "other.txt": "one\n"})
-    clone: Lore = repo.clone()
-    clone.move("old.txt", "new.txt")
-    clone.file_stage_move("old.txt", "new.txt", offline=True)
-
-    repo.write_commit_push("Edit source", {"old.txt": "incoming, longer\n"})
-    with pytest.raises(LocalChanges):
-        clone.sync()
-
-    with clone.open_file("new.txt") as f:
-        assert f.read() == "movable\n"
-    _assert_staged(clone, "new.txt", "move", "old.txt")
