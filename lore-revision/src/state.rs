@@ -7406,6 +7406,7 @@ pub async fn rebase_staged_anchor(
     )
     .await?;
 
+    let mut skipped: Vec<RelativePath> = Vec::new();
     let rebased_signature = match carry_staged {
         Some(token) if !staged_paths.is_empty() => {
             let state_current =
@@ -7417,7 +7418,7 @@ pub async fn rebase_staged_anchor(
                 }
                 None => State::deserialize(repository.clone(), new_current_signature).await?,
             };
-            let signature = staged_carry::restage_carried(
+            let (signature, left) = staged_carry::restage_carried(
                 &repository,
                 token,
                 operation,
@@ -7426,17 +7427,30 @@ pub async fn rebase_staged_anchor(
                 &staged_paths,
             )
             .await?;
+            skipped = left;
             (signature != new_current_signature).then_some(signature)
         }
         _ => rebased_signature,
     };
-    let Some(rebased_signature) = rebased_signature else {
-        return Ok(());
-    };
 
-    crate::instance::store_staged_anchor(&repository, rebased_signature)
+    if let Some(rebased_signature) = rebased_signature {
+        crate::instance::store_staged_anchor(&repository, rebased_signature)
+            .await
+            .forward::<StateError>("Failed to serialize staged anchor")?;
+    }
+
+    // A path that could not be staged again is tracked as dirty: the dirty carry left it out as a
+    // staged node, so nothing else would.
+    if !skipped.is_empty() {
+        crate::file::dirty::dirty_relative_paths_in_operation(
+            operation,
+            repository.clone(),
+            skipped,
+            None,
+        )
         .await
-        .forward::<StateError>("Failed to serialize staged anchor")?;
+        .forward::<StateError>("Failed to keep the paths left unstaged dirty")?;
+    }
 
     Ok(())
 }

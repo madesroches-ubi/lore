@@ -49,7 +49,7 @@ This changes the consequence [ADR-00027](00027-ignore-filter-applies-to-untracke
 - Good, because status, sync and commit read "carries no change" one way, so what status shows as unchanged is what a commit releases.
 - Good, because a staged file can mark work in progress without editing it, and across commits.
 - Bad, because a sync re-stages every staged path, a cost that grows with the staged set, and a status reads each staged file once to tell whether it carries a change.
-- Bad, because a path that can't be staged again after the working tree has moved is reported and left unstaged, since failing there would leave the tree on a revision with no anchor.
+- Bad, because a path that can't be staged again after the working tree has moved is reported and left unstaged, since failing there would leave the tree on a revision with no anchor. It stays marked dirty, so the working tree still reports it.
 - Bad, because a sync across branches still refuses a staged state, and a user has to commit, reset or unstage first.
 - Bad, because a merge that holds files staged as unchanged hides them from status until it is committed or aborted.
 

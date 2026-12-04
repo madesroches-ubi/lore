@@ -173,7 +173,9 @@ pub(crate) async fn node_at(
 /// of a path `state_current` holds no more is dropped, nothing being left to delete.
 ///
 /// A path that cannot be staged again is reported and skipped: the revision it stands against has
-/// been realized already, and a sync that failed here would leave the working tree on it.
+/// been realized already, and a sync that failed here would leave the working tree on it. The
+/// paths skipped are answered with the signature, for the caller to mark dirty, since the dirty
+/// carry leaves a staged node out and nothing else tracks them.
 pub(crate) async fn restage_carried(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -181,12 +183,13 @@ pub(crate) async fn restage_carried(
     state_current: &Arc<State>,
     state: &Arc<State>,
     carried: &[StagedPath],
-) -> Result<Hash, StateError> {
+) -> Result<(Hash, Vec<RelativePath>), StateError> {
     let current_revision = state_current.revision();
     let options = StageOptions {
         unchanged: true,
         ..Default::default()
     };
+    let mut skipped: Vec<RelativePath> = Vec::new();
 
     for staged in carried {
         let StagedKind::Move { from } = &staged.kind else {
@@ -205,6 +208,7 @@ pub(crate) async fn restage_carried(
                 "Failed to keep the move of {from} to {} staged: {err}",
                 staged.path
             );
+            skipped.push(staged.path.clone());
         }
     }
 
@@ -252,11 +256,13 @@ pub(crate) async fn restage_carried(
         .await
         {
             lore_warn!("Failed to keep {} staged: {err}", staged.path);
+            skipped.push(staged.path.clone());
         }
     }
 
     state.reparent_onto(current_revision);
-    state.serialize(repository.clone(), token).await
+    let signature = state.serialize(repository.clone(), token).await?;
+    Ok((signature, skipped))
 }
 
 /// Stages the files at `paths` again as unchanged, on top of the staged anchor the instance holds,
@@ -292,7 +298,7 @@ pub(crate) async fn restage_unchanged(
     if carried.is_empty() {
         return Ok(());
     }
-    let signature = restage_carried(
+    let (signature, _) = restage_carried(
         repository,
         token,
         operation,
