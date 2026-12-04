@@ -96,7 +96,7 @@ rotated files beyond `file_max_count` are removed.
 
 When `[telemetry]` is configured (see the [CLI configuration reference](../../reference/lore-cli-config.md#telemetry-table)), every Lore log event at or above `[telemetry.logs] level` is also exported as an OTLP log record, carrying the trace and span of the operation that logged it. The export is independent of `LoreLogConfig`. Library code adds no calls of its own: the macros reach the exporter through the same dispatch that feeds the file and the event callback.
 
-Library code starts spans and records metrics through `lore-telemetry` (`start_span`, `record_span`, `RoundTripStats`) and the process-owned providers, not through `tracing` or a global provider. A span or metric costs nothing in a process that configured no telemetry.
+Library code starts spans and records metrics through `lore-telemetry` (`OperationSpan::start`, `with_operation`, `record_span`, `RoundTripStats`) and the process-owned providers, not through `tracing` or a global provider. A span or metric costs nothing in a process that configured no telemetry.
 
 **Default log paths:**
 

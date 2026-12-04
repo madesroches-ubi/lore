@@ -26,7 +26,6 @@ pub fn install_tracer() -> InMemorySpanExporter {
 }
 
 /// Installs a logger provider that keeps every record it gets in memory.
-#[allow(dead_code)]
 pub fn install_logger() -> InMemoryLogExporter {
     let exporter = InMemoryLogExporter::default();
     let provider = SdkLoggerProvider::builder()
@@ -37,14 +36,12 @@ pub fn install_logger() -> InMemoryLogExporter {
 }
 
 /// What a [`Collector`] read of one request.
-#[allow(dead_code)]
 pub struct Request {
     pub path: String,
     pub body: Vec<u8>,
 }
 
 /// How a [`Collector`] treats the connections it accepts.
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub enum Answer {
     /// Reads each request and answers `200 OK`.
@@ -54,13 +51,11 @@ pub enum Answer {
 }
 
 /// A loopback listener that stands in for an OTLP/HTTP collector, on a thread of its own.
-#[allow(dead_code)]
 pub struct Collector {
     port: u16,
     requests: std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
 }
 
-#[allow(dead_code)]
 impl Collector {
     pub fn start(answer: Answer) -> Self {
         use std::io::Read;
