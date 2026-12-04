@@ -42,6 +42,7 @@ use crate::store::StoreError;
 use crate::store::StoreMatch;
 use crate::store::StoreMatchResult;
 use crate::store::query_one;
+use crate::transfer_span::Transfer;
 use crate::transfer_span::record_transfer_span;
 use crate::transfer_span::round_trip_stats;
 use crate::transfer_span::timed_download;
@@ -951,6 +952,7 @@ fn fetch_to_cache(
     permits: CacheGets,
     address: Address,
     replace: bool,
+    round_trips: Option<Arc<RoundTripStats>>,
 ) -> impl Future<Output = Fetch> {
     async move {
         let mut stored = false;
@@ -974,7 +976,6 @@ fn fetch_to_cache(
                 decompress: false,
                 ..read_options_from_repository(&repository)
             };
-            let round_trips = round_trip_stats();
             match lore_storage::read::fetch_single_flight(
                 repository.immutable_store(),
                 repository.id,
@@ -1365,6 +1366,7 @@ pub(crate) async fn cache_through(
                         permits.clone(),
                         address[index],
                         local == LocalCopy::Corrupt,
+                        round_trip_stats(started.as_ref()),
                     )
                 );
 
@@ -1451,8 +1453,8 @@ pub(crate) async fn cache_through(
     cached
 }
 
-/// Records the `fragments.download` span of a [`cache_through`] that started at `started`.
-fn record_download_span(started: Option<std::time::SystemTime>, cached: &Cached) {
+/// Records the `fragments.download` span of a [`cache_through`] that started as `started`.
+fn record_download_span(started: Option<Transfer>, cached: &Cached) {
     let count = |count: usize| i64::try_from(count).unwrap_or(i64::MAX);
     record_transfer_span(
         "fragments.download",

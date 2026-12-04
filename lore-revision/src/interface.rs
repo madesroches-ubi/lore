@@ -1105,11 +1105,6 @@ pub struct ExecutionContext {
     /// The span this call runs in, read from `globals.trace_parent` when the context is built.
     /// `None` for a call with no valid `trace_parent`.
     trace: Option<opentelemetry::trace::SpanContext>,
-    /// The remote round trips this call makes, which its transfer spans report.
-    ///
-    /// Allocated on first use, and only with telemetry enabled: a client that exports nothing
-    /// never holds the set.
-    round_trips: OnceLock<Arc<lore_telemetry::RoundTripStats>>,
 }
 
 impl ExecutionContext {
@@ -1275,17 +1270,6 @@ impl ExecutionContext {
         self.trace.as_ref()
     }
 
-    /// The statistics of this call's remote round trips. See the field.
-    pub fn round_trips(&self) -> &Arc<lore_telemetry::RoundTripStats> {
-        self.round_trips
-            .get_or_init(Arc::<lore_telemetry::RoundTripStats>::default)
-    }
-
-    /// The round trip statistics, `None` where nothing has recorded any.
-    pub fn round_trips_if_recorded(&self) -> Option<&Arc<lore_telemetry::RoundTripStats>> {
-        self.round_trips.get()
-    }
-
     /// The counters this call's push registers into. See the field.
     pub(crate) fn push_stats(&self) -> &Arc<crate::branch::push::PushStats> {
         self.push_stats
@@ -1325,7 +1309,6 @@ impl Default for ExecutionContext {
             environment: None,
             cancellation: None,
             trace: None,
-            round_trips: OnceLock::new(),
         }
     }
 }

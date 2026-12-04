@@ -228,7 +228,7 @@ Without a `[telemetry]` table the client exports nothing. With one, the `lore` c
 | `exporter.endpoint` | string | required | The collector. For `grpc` the endpoint itself; for `http/protobuf` the base URL, such as `http://collector:4318`, to which Lore appends `/v1/traces`, `/v1/metrics` and `/v1/logs`. |
 | `exporter.protocol` | `grpc` or `http/protobuf` | `grpc` | The OTLP transport. |
 | `exporter.queue_size` | integer | required | Records queued for export before new ones are dropped. |
-| `exporter.timeout` | integer | required | Seconds an export request may take. |
+| `exporter.timeout` | integer | required | Milliseconds an export request may take. |
 | `exporter.headers` | table of strings | none | Sent with every export request, as gRPC metadata or HTTP headers, for a collector that wants an API key. |
 | `traces.sample_rate` | number from 0 to 1 | `1.0` | The share of traces started by this process that are recorded. A command that arrives with a trace context follows its caller's decision. |
 | `metrics.export_interval_millis` | integer above 0 | `30000` | How often metrics export. A process that exits earlier exports them at shutdown. |
@@ -242,7 +242,7 @@ Without a `[telemetry]` table the client exports nothing. With one, the `lore` c
 endpoint = "http://collector:4318"
 protocol = "http/protobuf"
 queue_size = 2048
-timeout = 10
+timeout = 10000
 
 [telemetry.traces]
 sample_rate = 0.5

@@ -43,13 +43,3 @@ fn a_call_without_a_valid_trace_parent_has_no_span() {
         assert!(context.trace().is_none(), "{text:?}");
     }
 }
-
-/// The round trip statistics are allocated by the first call that records one, so a client that
-/// exports nothing never holds the set.
-#[test]
-fn the_round_trip_statistics_are_allocated_on_first_use() {
-    let context = ExecutionContext::new_client(Default::default(), EventDispatcher::new(None));
-    assert!(context.round_trips_if_recorded().is_none());
-    context.round_trips();
-    assert!(context.round_trips_if_recorded().is_some());
-}

@@ -66,6 +66,7 @@ use crate::state::Collection;
 use crate::state::LinkReference;
 use crate::state::State;
 use crate::store::StoreMatch;
+use crate::transfer_span::Transfer;
 use crate::transfer_span::record_transfer_span;
 use crate::transfer_span::round_trip_stats;
 use crate::transfer_span::transfer_started;
@@ -3188,9 +3189,9 @@ async fn mark_present_durable(repository: &Arc<RepositoryContext>, present: Vec<
     while tasks.join_next().await.is_some() {}
 }
 
-/// Records the `fragments.upload` span of an upload loop that started at `started` and uploaded
+/// Records the `fragments.upload` span of an upload loop that started as `started` and uploaded
 /// `uploaded`: the fragments and payload bytes it sent.
-fn record_upload_span(started: Option<std::time::SystemTime>, uploaded: Uploaded) {
+fn record_upload_span(started: Option<Transfer>, uploaded: Uploaded) {
     record_transfer_span(
         "fragments.upload",
         TransferDirection::Upload,
@@ -3240,7 +3241,7 @@ async fn push_fragments_within(
     } = fragments;
 
     progress.set_fragment_count(fragment_count);
-    let round_trips = round_trip_stats();
+    let round_trips = round_trip_stats(started.as_ref());
 
     let marking = {
         let repository = repository.clone();

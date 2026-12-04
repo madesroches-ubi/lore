@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use bytes::Bytes;
+use lore_base::types::Address;
+use lore_base::types::Context;
+use lore_base::types::Fragment;
 use lore_revision::immutable::*;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
@@ -148,4 +153,88 @@ async fn two_batches_report_only_their_own_round_trips() {
         number(&found[1], "lore.remote.round_trips") as usize,
         second.fragments
     );
+}
+
+/// Batches of one call that run at once each report only their own round trips, however they
+/// interleave: the shorter batch ends while the longer one has already made a round trip.
+#[tokio::test(start_paused = true)]
+async fn concurrent_batches_report_only_their_own_round_trips() {
+    let trace_id = "33333333333333333333333333333333";
+    let (short_source, short_address, _) = remote_copy(b"the short batch", 0x74, 0).await;
+    let (long_source, first_address, _) = remote_copy(b"the long batch", 0x75, 0).await;
+    let content: &'static [u8] = b"the long batch, second fragment";
+    let second_address = Address {
+        hash: lore_storage::hash::hash_slice(content),
+        context: Context::from([0x75; 16]),
+    };
+    long_source
+        .immutable_store()
+        .put(
+            long_source.id,
+            second_address,
+            Fragment {
+                flags: 0,
+                size_payload: content.len() as u32,
+                size_content: content.len() as u64,
+            },
+            Some(Bytes::from_static(content)),
+            false,
+        )
+        .await
+        .expect("the second fragment is stored");
+    let (short_session, _) = serving_session(
+        &short_source,
+        Serving {
+            delay: Some(Duration::from_millis(30)),
+            ..Serving::default()
+        },
+    )
+    .await;
+    let (long_session, _) = serving_session(
+        &long_source,
+        Serving {
+            delay: Some(FETCH_TIME),
+            ..Serving::default()
+        },
+    )
+    .await;
+    let cached = context_with_state(RemoteState::Offline).await;
+    // One permit makes the long batch fetch its fragments one after the other: its first round
+    // trip ends at 20ms, before the short batch ends at 30ms, and its second at 40ms.
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+
+    let (short, long) = under_globals(globals_in_trace(trace_id), || {
+        futures::future::join(
+            cache_through(
+                cached.clone(),
+                short_session,
+                None,
+                vec![short_address],
+                false,
+            ),
+            cache_through(
+                cached.clone(),
+                long_session,
+                Some(permits),
+                vec![first_address, second_address],
+                false,
+            ),
+        )
+    })
+    .await;
+
+    assert!(short.failure.is_none(), "{:?}", short.failure);
+    assert!(long.failure.is_none(), "{:?}", long.failure);
+    let found = download_spans(trace_id);
+    assert_eq!(found.len(), 2);
+    let report = |fragments: usize| {
+        found
+            .iter()
+            .find(|span| number(span, "lore.fragments") as usize == fragments)
+            .unwrap_or_else(|| panic!("a span of {fragments} fragments"))
+    };
+    assert_eq!(number(report(1), "lore.remote.round_trips"), 1.0);
+    assert_eq!(number(report(1), "lore.remote.duration.sum_ms"), 30.0);
+    assert_eq!(number(report(2), "lore.remote.round_trips"), 2.0);
+    assert_eq!(number(report(2), "lore.remote.duration.sum_ms"), 40.0);
 }

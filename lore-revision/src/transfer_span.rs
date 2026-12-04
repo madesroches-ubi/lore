@@ -21,17 +21,26 @@ use pin_project::pin_project;
 
 use crate::runtime::try_execution_context;
 
-/// The moment a transfer starts, `None` where telemetry is off.
-pub(crate) fn transfer_started() -> Option<SystemTime> {
-    lore_telemetry::enabled().then(SystemTime::now)
+/// A transfer that has started: the moment it did, and the statistics of its own round trips.
+///
+/// Each transfer counts its own round trips, so transfers running at once of one call never
+/// report each other's.
+pub(crate) struct Transfer {
+    started: SystemTime,
+    round_trips: Arc<RoundTripStats>,
 }
 
-/// The round trip statistics of the running call, `None` where telemetry is off or no call runs.
-pub(crate) fn round_trip_stats() -> Option<Arc<RoundTripStats>> {
-    if !lore_telemetry::enabled() {
-        return None;
-    }
-    try_execution_context().map(|execution| execution.round_trips().clone())
+/// Starts a transfer, `None` where telemetry is off.
+pub(crate) fn transfer_started() -> Option<Transfer> {
+    lore_telemetry::enabled().then(|| Transfer {
+        started: SystemTime::now(),
+        round_trips: Arc::default(),
+    })
+}
+
+/// The round trip statistics of `transfer`, `None` where telemetry is off.
+pub(crate) fn round_trip_stats(transfer: Option<&Transfer>) -> Option<Arc<RoundTripStats>> {
+    transfer.map(|transfer| transfer.round_trips.clone())
 }
 
 /// Runs `round_trip`, one remote round trip, and records how long it took in `stats` where there
@@ -82,17 +91,16 @@ impl<S: Borrow<RoundTripStats>, F: Future> Future for Timed<S, F> {
     }
 }
 
-/// Records the span `name`, a transfer in `direction` that started at `started`, as a child of the
-/// span of the running call. Takes the call's round trip statistics of `direction` into the
-/// span's attributes, with `attributes`. Records nothing where `started` is `None` or the call
-/// has no span.
+/// Records the span `name`, `transfer` in `direction`, as a child of the span of the running call.
+/// Takes the transfer's round trip statistics of `direction` into the span's attributes, with
+/// `attributes`. Records nothing where `transfer` is `None` or the call has no span.
 pub(crate) fn record_transfer_span(
     name: &'static str,
     direction: TransferDirection,
-    started: Option<SystemTime>,
+    transfer: Option<Transfer>,
     mut attributes: Vec<KeyValue>,
 ) {
-    let Some(started) = started else {
+    let Some(transfer) = transfer else {
         return;
     };
     let Some(execution) = try_execution_context() else {
@@ -101,11 +109,8 @@ pub(crate) fn record_transfer_span(
     let Some(trace) = execution.trace() else {
         return;
     };
-    let round_trips = execution
-        .round_trips_if_recorded()
-        .map_or_else(RoundTripSnapshot::default, |stats| stats.take(direction));
-    attributes.extend(round_trip_attributes(&round_trips));
-    lore_telemetry::record_span(name, trace, started, attributes);
+    attributes.extend(round_trip_attributes(&transfer.round_trips.take(direction)));
+    lore_telemetry::record_span(name, trace, transfer.started, attributes);
 }
 
 fn milliseconds(duration: Duration) -> f64 {

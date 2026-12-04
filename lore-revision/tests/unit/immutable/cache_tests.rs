@@ -795,6 +795,7 @@ async fn a_get_that_waited_for_its_permit_skips_a_fragment_stored_meanwhile() {
                 Some(permits.clone()),
                 address,
                 replace,
+                None,
             )
         }));
         assert!(
@@ -1165,7 +1166,14 @@ async fn a_cache_fetch_a_caching_read_follows_answers_that_its_flight_stored_the
         let followers = lore_storage::test_util::followers();
 
         let cache = under_execution_context(|| {
-            fetch_to_cache(cached.clone(), session.clone(), None, address, replace)
+            fetch_to_cache(
+                cached.clone(),
+                session.clone(),
+                None,
+                address,
+                replace,
+                None,
+            )
         });
         let read = async {
             until(|| remote.gets() == 1).await;

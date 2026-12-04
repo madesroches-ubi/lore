@@ -112,10 +112,11 @@ pub fn init(config: &ClientTelemetryConfig, process: Process) -> Result<(), Tele
     if state.is_some() {
         return Err(TelemetryInitError::AlreadyInitialized);
     }
-    debug_assert!(
-        !lore_telemetry::meter_requested(),
-        "telemetry is set up after an instrument was created, which stays unexported"
-    );
+    if lore_telemetry::meter_requested() {
+        lore_base::lore_warn!(
+            "Telemetry is set up after an instrument was created, which stays unexported"
+        );
+    }
 
     let resource = resource(config, &process);
     let tracer_provider = tracer_provider(config, &resource)?;
