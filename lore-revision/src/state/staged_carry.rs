@@ -175,7 +175,9 @@ pub(crate) async fn node_at(
 /// A path that cannot be staged again is reported and skipped: the revision it stands against has
 /// been realized already, and a sync that failed here would leave the working tree on it. The
 /// paths skipped are answered with the signature, for the caller to mark dirty, since the dirty
-/// carry leaves a staged node out and nothing else tracks them.
+/// carry leaves a staged node out and nothing else tracks them. A move that fails skips its source
+/// as well as its destination, the source being held by no staged node. A state left with nothing
+/// staged or dirty answers the revision of `state_current`, which no anchor is stored for.
 pub(crate) async fn restage_carried(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -208,11 +210,15 @@ pub(crate) async fn restage_carried(
                 "Failed to keep the move of {from} to {} staged: {err}",
                 staged.path
             );
+            skipped.push(from.clone());
             skipped.push(staged.path.clone());
         }
     }
 
     for staged in carried {
+        if matches!(staged.kind, StagedKind::Move { .. }) && skipped.contains(&staged.path) {
+            continue;
+        }
         let options = match staged.kind {
             StagedKind::Move { .. } | StagedKind::Modify | StagedKind::Add => options,
             StagedKind::AddDirectory => StageOptions {
@@ -260,6 +266,13 @@ pub(crate) async fn restage_carried(
         }
     }
 
+    if !state.is_merge_or_cherry_pick_or_revert()
+        && !state
+            .node_has_staged_or_dirty_children(repository.clone(), ROOT_NODE)
+            .await?
+    {
+        return Ok((current_revision, skipped));
+    }
     state.reparent_onto(current_revision);
     let signature = state.serialize(repository.clone(), token).await?;
     Ok((signature, skipped))
@@ -307,8 +320,13 @@ pub(crate) async fn restage_unchanged(
         &carried,
     )
     .await?;
-    if signature != current_revision && !crate::lore::execution_context().globals().dry_run() {
-        crate::instance::store_staged_anchor(repository, signature)
+    if !crate::lore::execution_context().globals().dry_run() {
+        let anchor = if signature == current_revision {
+            Hash::default()
+        } else {
+            signature
+        };
+        crate::instance::store_staged_anchor(repository, anchor)
             .await
             .forward::<StateError>("Failed to serialize staged anchor")?;
     }

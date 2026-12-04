@@ -11684,8 +11684,9 @@ pub(crate) async fn recorded_time_matches(
 /// answer for any other node nor be written from a match against one. Recording here is what
 /// spares the next scan the hash check this one just paid for. A time not older than the
 /// filesystem clock the operation read before reading the file is not recorded: a write after
-/// the read may share it ([`InstanceOperationImpl::clock_floor`]). Nothing is recorded through a
-/// provider that holds its state, which keeps the times its own diffs compare by.
+/// the read may share it ([`InstanceOperationImpl::clock_floor`]), which is read, and so stamps a
+/// probe file in the dot directory, only where the repository can record. Nothing is recorded
+/// through a provider that holds its state, which keeps the times its own diffs compare by.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
@@ -11715,6 +11716,7 @@ pub fn file_modified_against_node<'a>(
         if node_is_current
             && matches!(modification, FileModification::UnmodifiedByHash)
             && !operation.holds_state()
+            && repository.try_write_mutable_store().is_some()
             && file_mtime < operation.clock_floor(&repository).await
         {
             file_modified_time_store(repository, file_path, file_mtime).await;

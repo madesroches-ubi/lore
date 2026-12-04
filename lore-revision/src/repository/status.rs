@@ -433,8 +433,11 @@ pub struct StatusOptions {
     /// dirty in the repository. The filesystem is read only to tell the staged
     /// files that carry no change (flagged unchanged), so a status of a
     /// repository with nothing staged reads none. The read compares size,
-    /// modified time and, when those do not settle it, content, and records
-    /// the modified time of a match only where the run holds a write token.
+    /// modified time and, when those do not settle it, content, so a staged
+    /// file of the same size but another modified time is hashed on every run
+    /// until a run holding a write token records its modified time. Only such
+    /// a run stamps a probe file in the dot directory, to read the filesystem
+    /// clock.
     ///
     /// When `true`, the filesystem is walked under each requested path,
     /// every file is reconciled against the current revision, and dirty
