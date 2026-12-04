@@ -149,6 +149,42 @@ pub(crate) async fn incoming_change(
     })
 }
 
+/// Whether `target` changes anything below the directory `directory` against `current`, for a
+/// staged directory delete or move, whose files no staged path of their own stands for. A file
+/// the target deletes is no change when `ignore_deletes` is set, as the staged delete of the
+/// directory deletes it too. The directory itself counts as changed only when the target moves
+/// or deletes it, unless `ignore_deletes`.
+pub(crate) async fn directory_changes_below(
+    repository: &Arc<RepositoryContext>,
+    current: &Arc<State>,
+    target: &Arc<State>,
+    directory: &RelativePath,
+    ignore_deletes: bool,
+) -> Result<bool, StateError> {
+    let changes = super::diff_collect(
+        repository.clone(),
+        current.clone(),
+        repository.clone(),
+        target.clone(),
+        None,
+        FilterMode::CHANGES,
+    )
+    .await?;
+    Ok(changes.iter().any(|change| {
+        if ignore_deletes && change.action == FileAction::Delete {
+            return false;
+        }
+        if change.action == FileAction::Keep && change.resolved_side().flags.is_directory() {
+            return false;
+        }
+        let at_or_below = |path: &RelativePath| {
+            path.is_below_ignore_case(directory)
+                || (!ignore_deletes && path.as_lowercase_str() == directory.as_lowercase_str())
+        };
+        at_or_below(change.path()) || change.relocated_from().is_some_and(at_or_below)
+    }))
+}
+
 /// The node `state` holds at `path`, `None` where it holds none.
 pub(crate) async fn node_at(
     repository: &Arc<RepositoryContext>,
@@ -215,54 +251,75 @@ pub(crate) async fn restage_carried(
         }
     }
 
+    // Added directories are staged first, then the rest. Paths staged with the same options are
+    // staged in one call, which loads and serializes the layers once. Only a batch that fails is staged again one path at a time, to skip the paths
+    // that cannot be staged and keep the others.
+    let mut whole: Vec<&RelativePath> = Vec::new();
+    let mut without_children: Vec<&RelativePath> = Vec::new();
     for staged in carried {
         if matches!(staged.kind, StagedKind::Move { .. }) && skipped.contains(&staged.path) {
             continue;
         }
-        let options = match staged.kind {
-            StagedKind::Move { .. } | StagedKind::Modify | StagedKind::Add => options,
-            StagedKind::AddDirectory => StageOptions {
-                no_children: true,
-                ..options
-            },
+        match staged.kind {
+            StagedKind::Move { .. } | StagedKind::Modify | StagedKind::Add => {
+                whole.push(&staged.path);
+            }
+            StagedKind::AddDirectory => without_children.push(&staged.path),
             StagedKind::Delete => {
                 if node_at(repository, state_current, &staged.path)
                     .await?
-                    .is_none()
+                    .is_some()
                 {
-                    continue;
+                    whole.push(&staged.path);
                 }
-                options
             }
-            StagedKind::Unsupported => continue,
-        };
-        let place = |err: &dyn std::fmt::Display| {
-            StateError::internal(format!(
-                "Failed to place {} in the working tree: {err}",
-                staged.path
-            ))
-        };
-        let root = repository.require_path().map_err(|err| place(&err))?;
-        let path = staged
-            .path
-            .to_absolute_path(root)
-            .map_err(|err| place(&err))?;
-        let paths = LoreArray::from_vec(vec![LoreString::from(path.to_string_lossy().as_ref())]);
-        if let Err(err) = crate::file::stage::stage_carried(
-            repository.clone(),
-            token,
-            crate::file::stage::CarriedStage {
-                operation,
-                state_current: state_current.clone(),
-                state: state.clone(),
-            },
-            paths,
-            options,
+            StagedKind::Unsupported => {}
+        }
+    }
+    let root = repository.require_path().map_err(|err| {
+        StateError::internal(format!("Failed to place paths in the working tree: {err}"))
+    })?;
+    let stage_batch = async |batch: &[&RelativePath], options: StageOptions| {
+        let mut paths = Vec::with_capacity(batch.len());
+        for path in batch {
+            let absolute = path.to_absolute_path(root).map_err(|err| {
+                StateError::internal(format!("Failed to place {path} in the working tree: {err}"))
+            })?;
+            paths.push(LoreString::from(absolute.to_string_lossy().as_ref()));
+        }
+        Ok::<_, StateError>(
+            crate::file::stage::stage_carried(
+                repository.clone(),
+                token,
+                crate::file::stage::CarriedStage {
+                    operation,
+                    state_current: state_current.clone(),
+                    state: state.clone(),
+                },
+                LoreArray::from_vec(paths),
+                options,
+            )
+            .await,
         )
-        .await
-        {
-            lore_warn!("Failed to keep {} staged: {err}", staged.path);
-            skipped.push(staged.path.clone());
+    };
+    for (batch, options) in [
+        (
+            without_children,
+            StageOptions {
+                no_children: true,
+                ..options
+            },
+        ),
+        (whole, options),
+    ] {
+        if batch.is_empty() || stage_batch(&batch, options).await?.is_ok() {
+            continue;
+        }
+        for path in batch {
+            if let Err(err) = stage_batch(&[path], options).await? {
+                lore_warn!("Failed to keep {path} staged: {err}");
+                skipped.push(path.clone());
+            }
         }
     }
 

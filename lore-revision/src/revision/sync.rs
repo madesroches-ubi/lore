@@ -1258,6 +1258,20 @@ async fn staged_file_is_unchanged(
         .forward::<SyncError>("Failed to compare a staged file with the working tree")
 }
 
+/// Whether `state_current` holds a directory at `path`.
+async fn staged_node_is_directory(
+    repository: &Arc<RepositoryContext>,
+    state_current: &Arc<State>,
+    path: &RelativePath,
+) -> Result<bool, SyncError> {
+    Ok(
+        state::staged_carry::node_at(repository, state_current, path)
+            .await
+            .forward::<SyncError>("Failed to read a staged node")?
+            .is_some_and(|node| node.is_directory()),
+    )
+}
+
 /// Refuses a sync whose incoming revision changes a staged path, so that it never overwrites a
 /// local change, an edit included, before anything is realized.
 ///
@@ -1296,11 +1310,37 @@ async fn refuse_staged_paths_the_revision_changes(
                 !forward_changes && incoming(&staged.path).await? == IncomingChange::Added
             }
             StagedKind::Delete => {
-                !forward_changes && incoming(&staged.path).await? == IncomingChange::Modified
+                !forward_changes
+                    && (incoming(&staged.path).await? == IncomingChange::Modified
+                        || (staged_node_is_directory(repository, state_current, &staged.path)
+                            .await?
+                            && state::staged_carry::directory_changes_below(
+                                repository,
+                                state_current,
+                                state_target,
+                                &staged.path,
+                                true,
+                            )
+                            .await
+                            .forward::<SyncError>(
+                                "Failed to compare a staged directory with the incoming revision",
+                            )?))
             }
             StagedKind::Move { from } => {
                 incoming(from).await? != IncomingChange::None
                     || incoming(&staged.path).await? != IncomingChange::None
+                    || (staged_node_is_directory(repository, state_current, from).await?
+                        && state::staged_carry::directory_changes_below(
+                            repository,
+                            state_current,
+                            state_target,
+                            from,
+                            false,
+                        )
+                        .await
+                        .forward::<SyncError>(
+                            "Failed to compare a staged directory with the incoming revision",
+                        )?)
             }
             StagedKind::AddDirectory => false,
             StagedKind::Unsupported => true,

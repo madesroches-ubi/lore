@@ -915,7 +915,6 @@ async fn commit_staged_with_layers(
                 Err(err)
                     if err.is_nothing_staged()
                         && options.unchanged == CommitUnchanged::Release
-                        && !dry_run
                         && !dropped.is_empty() =>
                 {
                     release_unchanged(
@@ -926,6 +925,7 @@ async fn commit_staged_with_layers(
                         current_revision,
                         &modified_times,
                         &dropped,
+                        dry_run,
                     )
                     .await?;
                     released = true;
@@ -1152,6 +1152,8 @@ async fn commit_staged_with_layers(
 ///
 /// The attempt set its metadata hash on `state_staged`, which this puts back to `metadata_hash` so
 /// that the message and the keys of an attempt that made no revision do not seed the next commit's.
+///
+/// A `dry_run` reports the release and writes no anchor and no modified time.
 async fn release_unchanged(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1160,7 +1162,15 @@ async fn release_unchanged(
     current_revision: Hash,
     modified_times: &RecordedModifiedTimes,
     dropped: &DroppedUnchanged,
+    dry_run: bool,
 ) -> Result<(), CommitError> {
+    if dry_run {
+        lore_info!(
+            "No changes to commit; {} unchanged files released",
+            dropped.len()
+        );
+        return Ok(());
+    }
     let has_dirty = state_staged
         .node_has_dirty_children(repository.clone(), crate::node::ROOT_NODE)
         .await
@@ -2186,7 +2196,8 @@ async fn layer_commit_root(
 /// this one left out ([`Gone::left_out`]).
 ///
 /// `collected` takes the modified times the commit records, which the caller stores where it keeps
-/// the revision, and stores as well where the commit ends with nothing staged. `dropped`, given for
+/// the revision, and stores as well where a commit releases unchanged files and ends with nothing
+/// else staged. `dropped`, given for
 /// the commit of the instance's own tree, takes the paths of the staged files the commit finds
 /// carry no change and drops from the staged state.
 #[allow(clippy::too_many_arguments)]
