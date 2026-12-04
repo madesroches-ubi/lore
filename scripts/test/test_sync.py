@@ -2170,6 +2170,8 @@ def test_sync_carries_a_staged_directory_move(new_lore_repo):
     clone: Lore = repo.clone()
     clone.move("src", "dst")
     clone.file_stage_move("src", "dst", offline=True)
+    # A file created under the destination after the move was staged stays unstaged.
+    clone.write_files({"dst/new.txt": "new\n"})
 
     repo.write_commit_push("Edit other", {"other.txt": "two, longer\n"})
     clone.sync()
@@ -2178,6 +2180,8 @@ def test_sync_carries_a_staged_directory_move(new_lore_repo):
     with clone.open_file("dst/a.txt") as f:
         assert f.read() == "a\n"
     _assert_staged(clone, "dst", "move", "src")
+    entry = _staged_entry(clone, "dst/new.txt")
+    assert entry is None or not entry["flagStaged"], f"dst/new.txt should stay unstaged: {entry}"
 
 
 @pytest.mark.smoke

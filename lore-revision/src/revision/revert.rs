@@ -148,113 +148,124 @@ pub(crate) async fn revert(
             .await
             .forward::<MergeError>("deserializing current and staged state")?;
 
-    // Refuse on actually-staged nodes; tolerate dirty-only tracking by
-    // snapshotting it into a `merge_carry` blob so it can be replayed
-    // against the eventual revert commit (see `commit_impl`). Revert
-    // commits set `parent_other = 0` (the reverted source is recorded
-    // in `REVERTED_FROM` metadata, not the parent chain), so the carry
-    // mirrors that for `take_matching` to fire.
-    branch::merge::check_and_capture_dirty_for_merge(
-        repository.clone(),
-        state_staged.as_ref(),
-        Hash::default(),
-        state_current.revision(),
-    )
-    .await?;
-
     // Note: Reverting the current HEAD is valid (creates a commit that undoes it)
     // So we don't check for MergeSelf here
 
     // Check if a merge/cherry-pick/revert is already in progress
     validate_merge_in_progress(repository.clone()).await?;
 
-    let target_revision = state_current.revision();
-
-    // Get source revision info for the revision being reverted
-    let source_state = State::deserialize(repository.clone(), revision)
-        .await
-        .forward::<MergeError>("deserializing source state")?;
-    let source_revision_number = source_state.revision_number();
-    let source_revision = source_state.revision();
-    // For revert, we need the parent of the revision being reverted
-    let base_revision = source_state.parent_self();
-
-    lore_info!("Starting revert of revision {source_revision}");
-    event::LoreEvent::RevertStartBegin(LoreRevertStartBeginEventData {
-        branch: current_branch,
-        revision: source_revision,
-        revision_number: source_revision_number,
-    })
-    .send();
-
-    // Revert uses diff3(source, base, target) to apply the inverse (source->base)
-    let include_same = true;
-    let diff = revision::diff3_collect(
-        repository.clone(),
-        source_revision,
-        base_revision,
-        target_revision,
-        None,
-        include_same,
-    )
-    .await
-    .forward::<MergeError>("running diff3 for revert")?;
-
-    let ApplyDiffResults {
-        signature,
-        conflicts,
-        state_staged,
-        stats,
-    } = branch::merge::apply_diff(
-        repository.clone(),
-        token,
-        diff,
-        NodeMapping::root(repository.clone(), state_current.clone()),
-        MergeType::Revert,
-        false,
-        current_branch,
-        &crate::metadata::MetadataInherit::default(),
-    )
-    .await?;
-
-    let has_conflicts = state_staged.is_conflict();
-
-    event::LoreEvent::RevertStartEnd(LoreRevertStartEndEventData {
-        stats: LoreRevisionSyncProgressEventData::new(&stats),
-        signature,
-        has_conflicts: has_conflicts as u8,
-    })
-    .send();
-
-    if has_conflicts {
-        emit_conflict_events(
+    // The carry outlives this call only while a merge is left in progress for the
+    // eventual commit to replay it; a failure or a dry run leaves nothing for it.
+    let result: Result<Hash, MergeError> = async {
+        // Refuse on actually-staged nodes; tolerate dirty-only tracking by
+        // snapshotting it into a `merge_carry` blob so it can be replayed
+        // against the eventual revert commit (see `commit_impl`). Revert
+        // commits set `parent_other = 0` (the reverted source is recorded
+        // in `REVERTED_FROM` metadata, not the parent chain), so the carry
+        // mirrors that for `take_matching` to fire.
+        branch::merge::check_and_capture_dirty_for_merge(
             repository.clone(),
-            &state_staged,
-            &conflicts,
-            MergeType::Revert,
+            state_staged.as_ref(),
+            Hash::default(),
+            state_current.revision(),
         )
-        .await;
-    }
+        .await?;
 
-    let dry_run = execution_context().globals().dry_run();
-    let signature = if !has_conflicts && !dry_run && !options.no_commit {
-        let commit_options = CommitOptions {
-            message: options.message,
-            link_messages: std::collections::HashMap::new(),
-            link: None,
-            layer_messages: std::collections::HashMap::new(),
-            layer: None,
-            unchanged: crate::commit::CommitUnchanged::Release,
+        let target_revision = state_current.revision();
+
+        // Get source revision info for the revision being reverted
+        let source_state = State::deserialize(repository.clone(), revision)
+            .await
+            .forward::<MergeError>("deserializing source state")?;
+        let source_revision_number = source_state.revision_number();
+        let source_revision = source_state.revision();
+        // For revert, we need the parent of the revision being reverted
+        let base_revision = source_state.parent_self();
+
+        lore_info!("Starting revert of revision {source_revision}");
+        event::LoreEvent::RevertStartBegin(LoreRevertStartBeginEventData {
+            branch: current_branch,
+            revision: source_revision,
+            revision_number: source_revision_number,
+        })
+        .send();
+
+        // Revert uses diff3(source, base, target) to apply the inverse (source->base)
+        let include_same = true;
+        let diff = revision::diff3_collect(
+            repository.clone(),
+            source_revision,
+            base_revision,
+            target_revision,
+            None,
+            include_same,
+        )
+        .await
+        .forward::<MergeError>("running diff3 for revert")?;
+
+        let ApplyDiffResults {
+            signature,
+            conflicts,
+            state_staged,
+            stats,
+        } = branch::merge::apply_diff(
+            repository.clone(),
+            token,
+            diff,
+            NodeMapping::root(repository.clone(), state_current.clone()),
+            MergeType::Revert,
+            false,
+            current_branch,
+            &crate::metadata::MetadataInherit::default(),
+        )
+        .await?;
+
+        let has_conflicts = state_staged.is_conflict();
+
+        event::LoreEvent::RevertStartEnd(LoreRevertStartEndEventData {
+            stats: LoreRevisionSyncProgressEventData::new(&stats),
+            signature,
+            has_conflicts: has_conflicts as u8,
+        })
+        .send();
+
+        if has_conflicts {
+            emit_conflict_events(
+                repository.clone(),
+                &state_staged,
+                &conflicts,
+                MergeType::Revert,
+            )
+            .await;
+        }
+
+        let dry_run = execution_context().globals().dry_run();
+        let signature = if !has_conflicts && !dry_run && !options.no_commit {
+            let commit_options = CommitOptions {
+                message: options.message,
+                link_messages: std::collections::HashMap::new(),
+                link: None,
+                layer_messages: std::collections::HashMap::new(),
+                layer: None,
+                unchanged: crate::commit::CommitUnchanged::Release,
+            };
+
+            commit::commit_boxed(repository.clone(), token, commit_options)
+                .await
+                .forward::<MergeError>("committing revert")?
+        } else {
+            signature
         };
 
-        commit::commit_boxed(repository.clone(), token, commit_options)
+        Ok(signature)
+    }
+    .await;
+    if result.is_err() || execution_context().globals().dry_run() {
+        crate::merge_carry::delete(repository)
             .await
-            .forward::<MergeError>("committing revert")?
-    } else {
-        signature
-    };
-
-    Ok(signature)
+            .forward::<MergeError>("clearing merge tracking carry")?;
+    }
+    result
 }
 
 /// Boxed version of [`revert`] for cross-crate use.

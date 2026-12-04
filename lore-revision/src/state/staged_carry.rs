@@ -255,22 +255,25 @@ pub(crate) async fn restage_carried(
     // staged in one call, which loads and serializes the layers once. Only a batch that fails is staged again one path at a time, to skip the paths
     // that cannot be staged and keep the others.
     let mut whole: Vec<&RelativePath> = Vec::new();
+    // A move's destination and a delete are staged without `unchanged`, which would scan the
+    // directory in full and stage what lies there unstaged: a file on disk with no node, or a
+    // child added dirty only. Without it, a stage takes the dirty files only.
+    let mut dirty_only: Vec<&RelativePath> = Vec::new();
     let mut without_children: Vec<&RelativePath> = Vec::new();
     for staged in carried {
         if matches!(staged.kind, StagedKind::Move { .. }) && skipped.contains(&staged.path) {
             continue;
         }
         match staged.kind {
-            StagedKind::Move { .. } | StagedKind::Modify | StagedKind::Add => {
-                whole.push(&staged.path);
-            }
+            StagedKind::Move { .. } => dirty_only.push(&staged.path),
+            StagedKind::Modify | StagedKind::Add => whole.push(&staged.path),
             StagedKind::AddDirectory => without_children.push(&staged.path),
             StagedKind::Delete => {
                 if node_at(repository, state_current, &staged.path)
                     .await?
                     .is_some()
                 {
-                    whole.push(&staged.path);
+                    dirty_only.push(&staged.path);
                 }
             }
             StagedKind::Unsupported => {}
@@ -311,6 +314,13 @@ pub(crate) async fn restage_carried(
             },
         ),
         (whole, options),
+        (
+            dirty_only,
+            StageOptions {
+                unchanged: false,
+                ..options
+            },
+        ),
     ] {
         if batch.is_empty() || stage_batch(&batch, options).await?.is_ok() {
             continue;

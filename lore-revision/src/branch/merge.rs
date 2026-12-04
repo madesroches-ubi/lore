@@ -7083,11 +7083,16 @@ async fn merge_abort_ignore_links(
     merge_abort(repository.clone(), MergeType::BranchMerge).await?;
 
     if !resolved.is_empty() {
-        let (state_current, _, _) = State::deserialize_current_and_staged(repository.clone())
-            .await
-            .forward::<MergeError>("deserializing current and staged state")?;
+        // Build on the staged state the abort left, which holds the unchanged files it
+        // staged again from the merge carry, rather than on the current revision alone.
+        let (state_current, state_staged, _) =
+            State::deserialize_current_and_staged(repository.clone())
+                .await
+                .forward::<MergeError>("deserializing current and staged state")?;
+        let current_revision = state_current.revision();
+        let state_current = state_staged.unwrap_or(state_current);
 
-        state_current.reparent_onto(state_current.revision());
+        state_current.reparent_onto(current_revision);
 
         for r in &resolved {
             // Re-read the link reference from the post-abort state to find

@@ -730,9 +730,9 @@ async fn commit_with_metadata_in_operation(
         .await;
     }
 
-    commit_staged_with_layers(
+    Box::pin(commit_staged_with_layers(
         operation, repository, token, options, keys, values, formats, &reporting,
-    )
+    ))
     .await
 }
 
@@ -920,12 +920,14 @@ async fn commit_staged_with_layers(
                     release_unchanged(
                         &repository,
                         token,
-                        &state_staged,
-                        metadata_hash,
-                        current_revision,
-                        &modified_times,
-                        &dropped,
-                        dry_run,
+                        UnchangedRelease {
+                            state_staged: &state_staged,
+                            metadata_hash,
+                            current_revision,
+                            modified_times: &modified_times,
+                            dropped: &dropped,
+                            dry_run,
+                        },
                     )
                     .await?;
                     released = true;
@@ -1144,6 +1146,16 @@ async fn commit_staged_with_layers(
     Ok(signature)
 }
 
+/// What [`release_unchanged`] ends a commit with, beside the repository and its token.
+struct UnchangedRelease<'a> {
+    state_staged: &'a Arc<State>,
+    metadata_hash: Hash,
+    current_revision: Hash,
+    modified_times: &'a RecordedModifiedTimes,
+    dropped: &'a DroppedUnchanged,
+    dry_run: bool,
+}
+
 /// Ends a commit whose staged files all carry no change, which [`commit_staged_revision`]
 /// refused as having nothing staged, by dropping them from the staged state as
 /// [`finalize_commit`] does a commit that stages others: the dirty-only nodes that remain are kept
@@ -1157,13 +1169,16 @@ async fn commit_staged_with_layers(
 async fn release_unchanged(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
-    state_staged: &Arc<State>,
-    metadata_hash: Hash,
-    current_revision: Hash,
-    modified_times: &RecordedModifiedTimes,
-    dropped: &DroppedUnchanged,
-    dry_run: bool,
+    release: UnchangedRelease<'_>,
 ) -> Result<(), CommitError> {
+    let UnchangedRelease {
+        state_staged,
+        metadata_hash,
+        current_revision,
+        modified_times,
+        dropped,
+        dry_run,
+    } = release;
     if dry_run {
         lore_info!(
             "No changes to commit; {} unchanged files released",

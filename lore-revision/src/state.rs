@@ -7418,14 +7418,14 @@ pub async fn rebase_staged_anchor(
                 }
                 None => State::deserialize(repository.clone(), new_current_signature).await?,
             };
-            let (signature, left) = staged_carry::restage_carried(
+            let (signature, left) = Box::pin(staged_carry::restage_carried(
                 &repository,
                 token,
                 operation,
                 &state_current,
                 &state,
                 &staged_paths,
-            )
+            ))
             .await?;
             skipped = left;
             (signature != new_current_signature).then_some(signature)
