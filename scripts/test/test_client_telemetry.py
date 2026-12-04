@@ -65,7 +65,7 @@ def telemetry_table(port: int) -> str:
         f'endpoint = "http://127.0.0.1:{port}"\n'
         'protocol = "http/protobuf"\n'
         "queue_size = 512\n"
-        "timeout = 5\n"
+        "timeout = 5000\n"
         "[telemetry.metrics]\n"
         "export_interval_millis = 200\n"
     )
