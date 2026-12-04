@@ -303,10 +303,12 @@ pub(crate) fn start_operation(
         KeyValue::new("lore.operation", name),
         KeyValue::new("lore.version", LORE_LIBRARY_VERSION.as_str()),
     ];
-    let correlation_id = globals.correlation_id.as_bytes();
-    if let Ok(correlation_id) = std::str::from_utf8(correlation_id)
-        && !correlation_id.is_empty()
-    {
+    // Settle the correlation id here, so the span, the globals relayed to the service and the
+    // execution context built from them all carry the same one.
+    if globals.correlation_id.is_empty() {
+        globals.correlation_id = uuid::Uuid::new_v4().to_string().into();
+    }
+    if let Ok(correlation_id) = std::str::from_utf8(globals.correlation_id.as_bytes()) {
         attributes.push(KeyValue::new(
             "lore.correlation_id",
             correlation_id.to_owned(),

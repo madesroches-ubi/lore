@@ -168,6 +168,36 @@ async fn dispatch_command_names_the_span_after_the_variant() {
     assert_eq!(spans[0].parent_span_id.to_string(), PARENT_ID);
 }
 
+/// A call that names no correlation id gets one when its span starts, which the span and the
+/// globals the call carries on share.
+#[test]
+#[serial]
+fn the_operation_span_and_the_globals_share_a_generated_correlation_id() {
+    let exporter = telemetry_support::install_tracer();
+    let mut globals = LoreGlobalArgs::default();
+
+    let span = lore::telemetry::start_operation("service.status", SpanKind::Internal, &mut globals)
+        .expect("telemetry is on");
+    span.complete(0);
+
+    assert!(!globals.correlation_id.is_empty());
+    let spans = exporter.get_finished_spans().expect("the spans");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(
+        attribute(&spans[0], "lore.correlation_id"),
+        Some(opentelemetry::Value::from(
+            globals.correlation_id.to_string()
+        ))
+    );
+
+    let mut named = LoreGlobalArgs {
+        correlation_id: "given".into(),
+        ..Default::default()
+    };
+    let _ = lore::telemetry::start_operation("service.status", SpanKind::Internal, &mut named);
+    assert_eq!(named.correlation_id.to_string(), "given");
+}
+
 /// The service's span is a `Server` child of the span of the call that was relayed to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]

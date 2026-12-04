@@ -8,6 +8,9 @@ use bytes::Bytes;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
+use lore_revision::branch::push::PushProgress;
+use lore_revision::branch::push::PushQueryResult;
+use lore_revision::branch::push::PushStats;
 use lore_revision::immutable::*;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
@@ -237,4 +240,79 @@ async fn concurrent_batches_report_only_their_own_round_trips() {
     assert_eq!(number(report(1), "lore.remote.duration.sum_ms"), 30.0);
     assert_eq!(number(report(2), "lore.remote.round_trips"), 2.0);
     assert_eq!(number(report(2), "lore.remote.duration.sum_ms"), 40.0);
+}
+
+/// An upload span reports the fragments and payload bytes the pushes' puts sent, and the round
+/// trips of those puts, which the clock the puts run on decides.
+#[tokio::test(start_paused = true)]
+async fn an_upload_span_reports_the_fragments_bytes_and_round_trips_of_its_puts() {
+    let trace_id = "44444444444444444444444444444444";
+    let local = context_with_state(RemoteState::Offline).await;
+    let payloads: [(&[u8], u8); 2] = [(b"the first payload", 0x76), (b"the second payload!", 0x77)];
+    let mut absent = vec![];
+    for (content, seed) in payloads {
+        let address = Address {
+            hash: lore_storage::hash::hash_slice(content),
+            context: Context::from([seed; 16]),
+        };
+        local
+            .immutable_store()
+            .put(
+                local.id,
+                address,
+                Fragment {
+                    flags: 0,
+                    size_payload: content.len() as u32,
+                    size_content: content.len() as u64,
+                },
+                Some(Bytes::from_static(content)),
+                false,
+            )
+            .await
+            .expect("the payload is stored");
+        absent.push(address);
+    }
+    let (session, remote) = serving_session(
+        &local,
+        Serving {
+            delay: Some(FETCH_TIME),
+            accepts_puts: true,
+            ..Serving::default()
+        },
+    )
+    .await;
+
+    let pushed = under_globals(globals_in_trace(trace_id), || {
+        lore_revision::branch::push::push_fragments(
+            local.clone(),
+            session,
+            PushQueryResult {
+                absent,
+                ..PushQueryResult::default()
+            },
+            Arc::new(PushProgress::new(Arc::new(PushStats::new(false)))),
+        )
+    })
+    .await;
+
+    assert!(pushed.is_ok(), "{pushed:?}");
+    assert_eq!(remote.puts(), 2);
+    let found: Vec<SpanData> = spans()
+        .get_finished_spans()
+        .expect("the spans are readable")
+        .into_iter()
+        .filter(|span| {
+            span.name == "fragments.upload" && span.span_context.trace_id().to_string() == trace_id
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(number(&found[0], "lore.fragments"), 2.0);
+    assert_eq!(
+        number(&found[0], "lore.bytes"),
+        (payloads[0].0.len() + payloads[1].0.len()) as f64
+    );
+    assert_eq!(number(&found[0], "lore.remote.round_trips"), 2.0);
+    assert_eq!(number(&found[0], "lore.remote.duration.sum_ms"), 40.0);
+    assert_eq!(number(&found[0], "lore.remote.duration.min_ms"), 20.0);
+    assert_eq!(number(&found[0], "lore.remote.duration.max_ms"), 20.0);
 }

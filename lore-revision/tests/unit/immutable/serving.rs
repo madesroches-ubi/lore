@@ -36,7 +36,8 @@ use super::session_tests::under_execution_context;
 /// `NotSupported`, as a remote that does not support the request; whether it fails every get on
 /// the first session it started, as a server that lost its sessions; the gate it holds each get at
 /// until as many as the gate takes are in; the content whose first get it holds for a
-/// notification; the time each get takes to answer; and the refusal of the credentials it answers every get, verify and mutable load
+/// notification; the time each get and each put takes to answer; whether it accepts puts, which it
+/// only records; and the refusal of the credentials it answers every get, verify and mutable load
 /// with.
 #[derive(Default)]
 pub(crate) struct Serving {
@@ -50,6 +51,7 @@ pub(crate) struct Serving {
     pub(super) gate: Option<Arc<tokio::sync::Barrier>>,
     pub(super) hold: Option<(Hash, Arc<tokio::sync::Notify>)>,
     pub(super) delay: Option<std::time::Duration>,
+    pub(super) accepts_puts: bool,
     pub(super) refusal: Option<ProtocolError>,
 }
 
@@ -78,6 +80,7 @@ pub(crate) struct ServingStorage {
     source: Arc<RepositoryContext>,
     serving: Serving,
     asked: std::sync::Mutex<Vec<Address>>,
+    puts: std::sync::Mutex<Vec<Address>>,
     starts: AtomicU32,
     stops: AtomicU32,
     verifies: AtomicUsize,
@@ -154,10 +157,17 @@ impl lore_transport::Storage for ServingStorage {
     async fn put(
         &self,
         _session_id: u32,
-        _address: Address,
+        address: Address,
         _fragment: Fragment,
         _payload: Option<Bytes>,
     ) -> Result<(), ProtocolError> {
+        if self.serving.accepts_puts {
+            if let Some(delay) = self.serving.delay {
+                tokio::time::sleep(delay).await;
+            }
+            self.puts.lock().expect("puts").push(address);
+            return Ok(());
+        }
         Err(ProtocolError::internal("the serving remote takes no puts"))
     }
 
@@ -263,6 +273,11 @@ impl ServingStorage {
         self.asked.lock().expect("asked").len()
     }
 
+    /// How many puts the remote accepted.
+    pub(super) fn puts(&self) -> usize {
+        self.puts.lock().expect("puts").len()
+    }
+
     /// How many sessions were started on the remote.
     pub(super) fn starts(&self) -> u32 {
         self.starts.load(Ordering::SeqCst)
@@ -298,6 +313,7 @@ pub(crate) fn serving_remote(
         source: source.clone(),
         serving,
         asked: std::sync::Mutex::default(),
+        puts: std::sync::Mutex::default(),
         starts: AtomicU32::new(0),
         stops: AtomicU32::new(0),
         verifies: AtomicUsize::new(0),
