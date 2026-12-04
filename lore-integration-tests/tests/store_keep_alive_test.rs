@@ -42,6 +42,7 @@ mod store_keep_alive_tests {
                 // watcher, so the repository's dirty flags are never set. Without
                 // a scan, staging the `.` directory path would reconcile nothing.
                 scan: 1,
+                unchanged: 0,
             },
         )
     }
@@ -55,6 +56,7 @@ mod store_keep_alive_tests {
             layer: Default::default(),
             layer_paths: Default::default(),
             layer_messages: Default::default(),
+            unchanged: Default::default(),
         }
     }
 
