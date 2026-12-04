@@ -92,6 +92,12 @@ Every log file rotates at midnight UTC, and the CLI always writes one. The file 
 is renamed `{prefix}.log.YYYY-MM-DD`, after the UTC date it was written on, and the oldest
 rotated files beyond `file_max_count` are removed.
 
+### Export to OTLP
+
+When `[telemetry]` is configured (see the [CLI configuration reference](../../reference/lore-cli-config.md#telemetry-table)), every Lore log event at or above `[telemetry.logs] level` is also exported as an OTLP log record, carrying the trace and span of the operation that logged it. The export is independent of `LoreLogConfig`. Library code adds no calls of its own: the macros reach the exporter through the same dispatch that feeds the file and the event callback.
+
+Library code starts spans and records metrics through `lore-telemetry` (`start_span`, `record_span`, `RoundTripStats`) and the process-owned providers, not through `tracing` or a global provider. A span or metric costs nothing in a process that configured no telemetry.
+
 **Default log paths:**
 
 - macOS: `~/Library/Application Support/com.epicgames.lore/logs`
@@ -112,7 +118,7 @@ rotated files beyond `file_max_count` are removed.
 
 - **lore-base** — Defines the Lore logging macros that library code imports.
 - **lore-revision** — Logging that routes through the event dispatcher.
-- **lore** — `LoreLogConfig` and file rotation.
+- **lore** — `LoreLogConfig`, file rotation, and the client telemetry setup in `lore/src/telemetry.rs`.
 - **lore-notification** — Uses the macros from `lore-base`.
 
 ---
@@ -138,4 +144,6 @@ rotated files beyond `file_max_count` are removed.
 | --- | --- |
 | `lore-base/src/log/mod.rs` | `LoreLogLevel`, Lore macros |
 | `lore/src/log.rs` | `LoreLogConfig`, file rotation |
+| `lore/src/telemetry.rs` | Client telemetry providers, operation spans, log bridge |
+| `lore-telemetry/src/client.rs` | `[telemetry]` configuration |
 | `lore-server/src/grpc/tower/tracing.rs` | Request span creation |

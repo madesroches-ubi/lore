@@ -5,11 +5,17 @@
 // This crate provides lightweight telemetry utilities without tracing dependencies.
 // For server-side initialization (TelemetryInitializer, resource detectors, etc.), use urc-server.
 
+mod client;
 mod config;
 mod error;
+pub mod export;
 mod metrics;
 pub mod observe;
+mod providers;
+mod round_trip_stats;
+mod span;
 pub mod timer;
+pub mod trace_context;
 
 pub mod drop_record;
 pub mod drop_time;
@@ -18,6 +24,7 @@ pub mod tracing;
 
 use std::borrow::Cow;
 
+pub use client::*;
 pub use config::*;
 pub use error::*;
 pub use metrics::*;
@@ -26,7 +33,10 @@ use opentelemetry::metrics::Counter;
 use opentelemetry::metrics::Gauge;
 use opentelemetry::metrics::Histogram;
 use opentelemetry::metrics::Meter;
+pub use providers::*;
+pub use round_trip_stats::*;
 use smallvec::SmallVec;
+pub use span::*;
 pub use timer::*;
 
 // URC-specific constants

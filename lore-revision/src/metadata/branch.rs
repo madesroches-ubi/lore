@@ -207,7 +207,7 @@ async fn ensure_remote_blobs(
                     "loading metadata blob from local store for upload",
                 )?;
 
-        immutable::store_raw_remote_retry(storage.clone(), address, fragment, Some(payload))
+        immutable::store_raw_remote_retry(storage.clone(), address, fragment, Some(payload), None)
             .await
             .forward::<BranchMetadataError>("uploading metadata blob to server")?;
     }

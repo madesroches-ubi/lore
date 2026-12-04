@@ -165,6 +165,8 @@ pub(crate) fn lore_log_dispatch(level: LoreLogLevel, location: &str, message: &s
         ));
     }
 
+    crate::telemetry::emit_log(level, location, message, execution.as_deref());
+
     // Dispatch through execution context event dispatcher
     if let Some(execution) = execution {
         execution.dispatcher.send(LoreEvent::Log(LoreLogEventData {

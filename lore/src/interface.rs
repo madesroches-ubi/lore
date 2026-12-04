@@ -8397,6 +8397,47 @@ pub extern "C" fn lore_log_configure(config: &LoreLogConfig) -> i32 {
     log::configure(config)
 }
 
+/// Turns on telemetry for this process: spans, metrics and logs exported over OTLP.
+///
+/// `toml` is a whole TOML document, null-terminated, that holds a `[telemetry]` table in the form
+/// of the user-level `config.toml`. The host writes the `[telemetry]` header, and the document
+/// must hold a `[telemetry.exporter]` table, which names where the signals go. `service_name` is
+/// the `service.name` of what is exported, or null for `lore-capi`.
+///
+/// Call it after `lore_set_allocator` and `lore_set_thread_limit`, and before any call that
+/// operates on a repository: an instrument created earlier stays unexported. It reads no
+/// `config.toml`, and installs no global OpenTelemetry provider, so a host keeps its own SDK. A
+/// host that wants a call to continue its own trace sets `trace_parent` and `trace_state` in
+/// `lore_global_args_t`.
+///
+/// Where `logs.enabled` is true, the default, log lines of `logs.level` and above are exported. A
+/// host that never called `lore_log_configure` then receives its log lines as `LORE_EVENT_LOG`
+/// events on the callbacks of its calls, from `logs.level` up. A host that called
+/// `lore_log_configure` receives them from Debug up as before, and Trace messages too where
+/// `logs.level` is `trace`.
+///
+/// Returns 0 on success. Returns `LORE_ERROR_CODE_INVALID_ARGUMENTS` for a null `toml`, text that
+/// is not TOML, a document with no `[telemetry]` table, invalid fields in it, or an exporter that
+/// can't be built, and leaves the call available: the reason goes to the log file if
+/// `lore_log_configure` enabled one. Returns `LORE_ERROR_CODE_ALREADY_EXISTS` after a successful
+/// call. Call `lore_shutdown` to flush what is not yet exported.
+///
+/// # Safety
+///
+/// `toml` and `service_name` are null or point to null-terminated strings that stay valid for the
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lore_telemetry_configure(
+    toml: *const std::ffi::c_char,
+    service_name: *const std::ffi::c_char,
+) -> i32 {
+    let text = |pointer: *const std::ffi::c_char| {
+        // SAFETY: the caller passes null or a null-terminated string.
+        (!pointer.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(pointer) }.to_bytes())
+    };
+    crate::telemetry::configure_host(text(toml), text(service_name))
+}
+
 /// Shut the library down, stopping its worker threads and releasing the
 /// resources it holds. Call this once, when no further calls will be made and
 /// every call made has completed. The library makes a best effort to cancel

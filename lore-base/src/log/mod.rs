@@ -6,6 +6,7 @@ use core::fmt;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
 
+use serde::Deserialize;
 use serde::Serialize;
 
 /// Severity level of a log message.
@@ -20,6 +21,7 @@ use serde::Serialize;
     PartialEq,
     PartialOrd,
     Serialize,
+    Deserialize,
     bitcode::Encode,
     bitcode::Decode,
     lore_macro::WireSchema,
@@ -95,6 +97,11 @@ static LOG_LEVEL: AtomicU32 = AtomicU32::new(LoreLogLevel::None.discriminant());
 
 pub fn set_log_callback(callback: Option<LoreLogCallback>) {
     *LOG_CALLBACK.write() = callback;
+}
+
+/// The registered log callback, if any.
+pub fn log_callback() -> Option<LoreLogCallback> {
+    *LOG_CALLBACK.read()
 }
 
 pub fn set_log_level(level: LoreLogLevel) {

@@ -19,6 +19,7 @@ use lore_base::retry::Retry;
 use lore_base::types::BranchMetadata;
 use lore_error_set::prelude::*;
 use lore_storage::CopyOutcome;
+use lore_telemetry::TransferDirection;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
 use lore_transport::BranchRecord;
@@ -27,6 +28,7 @@ use lore_transport::ProtocolError;
 use lore_transport::Revision;
 use lore_transport::StorageSession;
 use lore_transport::quic::storage_service::QueryStatus;
+use opentelemetry::KeyValue;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
@@ -64,6 +66,9 @@ use crate::state::Collection;
 use crate::state::LinkReference;
 use crate::state::State;
 use crate::store::StoreMatch;
+use crate::transfer_span::record_transfer_span;
+use crate::transfer_span::round_trip_stats;
+use crate::transfer_span::transfer_started;
 use crate::util::request_tracker::StoreRequestTracker;
 use crate::util::serde::u8_as_bool;
 
@@ -507,6 +512,13 @@ impl PushStats {
     }
 }
 
+/// Fragments and payload bytes uploaded to the peer.
+#[derive(Clone, Copy)]
+struct Uploaded {
+    fragments: u64,
+    bytes: u64,
+}
+
 /// One revision's share of the push, for the per-revision progress event.
 ///
 /// What the revision registers is counted here and added to the push-wide
@@ -517,6 +529,7 @@ pub(crate) struct PushProgress {
     registered: AtomicU64,
     bytes_queued: AtomicU64,
     put_bytes: AtomicU64,
+    put_count: AtomicU64,
     stats: Arc<PushStats>,
 }
 
@@ -529,6 +542,7 @@ impl PushProgress {
             registered: AtomicU64::new(0),
             bytes_queued: AtomicU64::new(0),
             put_bytes: AtomicU64::new(0),
+            put_count: AtomicU64::new(0),
             stats,
         }
     }
@@ -554,7 +568,25 @@ impl PushProgress {
     fn put(&self, payload_bytes: u64) {
         self.registered.fetch_add(1, Ordering::Relaxed);
         self.put_bytes.fetch_add(payload_bytes, Ordering::Relaxed);
+        self.put_count.fetch_add(1, Ordering::Relaxed);
         self.stats.put();
+    }
+
+    /// The fragments and payload bytes uploaded so far.
+    fn uploaded(&self) -> Uploaded {
+        Uploaded {
+            fragments: self.put_count.load(Ordering::Relaxed),
+            bytes: self.put_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// What was uploaded since `before`, an earlier [`Self::uploaded`].
+    fn uploaded_since(&self, before: Uploaded) -> Uploaded {
+        let now = self.uploaded();
+        Uploaded {
+            fragments: now.fragments.saturating_sub(before.fragments),
+            bytes: now.bytes.saturating_sub(before.bytes),
+        }
     }
 
     /// Fragments this revision has registered with the peer, by copy or upload.
@@ -3156,6 +3188,26 @@ async fn mark_present_durable(repository: &Arc<RepositoryContext>, present: Vec<
     while tasks.join_next().await.is_some() {}
 }
 
+/// Records the `fragments.upload` span of an upload loop that started at `started` and uploaded
+/// `uploaded`: the fragments and payload bytes it sent.
+fn record_upload_span(started: Option<std::time::SystemTime>, uploaded: Uploaded) {
+    record_transfer_span(
+        "fragments.upload",
+        TransferDirection::Upload,
+        started,
+        vec![
+            KeyValue::new(
+                "lore.fragments",
+                i64::try_from(uploaded.fragments).unwrap_or(i64::MAX),
+            ),
+            KeyValue::new(
+                "lore.bytes",
+                i64::try_from(uploaded.bytes).unwrap_or(i64::MAX),
+            ),
+        ],
+    );
+}
+
 /// Register every fragment the peer is missing, transferring a payload only where it has no
 /// association to duplicate. Addresses the peer already holds are marked durable alongside.
 #[lore_macro::test_pub]
@@ -3178,6 +3230,8 @@ async fn push_fragments_within(
     progress: Arc<PushProgress>,
     slots: Arc<Semaphore>,
 ) -> Result<(), PushError> {
+    let started = transfer_started();
+    let uploaded_before = progress.uploaded();
     let fragment_count = fragments.len();
     let PushQueryResult {
         absent,
@@ -3186,6 +3240,7 @@ async fn push_fragments_within(
     } = fragments;
 
     progress.set_fragment_count(fragment_count);
+    let round_trips = round_trip_stats();
 
     let marking = {
         let repository = repository.clone();
@@ -3214,6 +3269,7 @@ async fn push_fragments_within(
         let repository = repository.clone();
         let storage = storage.clone();
         let progress = progress.clone();
+        let round_trips = round_trips.clone();
         lore_spawn!(tasks, async move {
             let _slot = slot;
             if duplicable
@@ -3233,17 +3289,24 @@ async fn push_fragments_within(
             let payload_size = payload.len() as u64;
             progress.payload_queued(payload_size);
 
-            immutable::store_raw_remote_retry(storage.clone(), address, fragment, Some(payload))
-                .await
-                .map_err(|err| {
-                    if err.is_disconnected() || err.is_slow_down() || is_refusal(&err) {
-                        err.forward("putting fragment to remote")
-                    } else {
-                        PushError::internal_with_context(err, "putting fragment to remote")
-                    }
-                })?;
+            immutable::store_raw_remote_retry(
+                storage.clone(),
+                address,
+                fragment,
+                Some(payload),
+                round_trips.as_deref(),
+            )
+            .await
+            .map_err(|err| {
+                if err.is_disconnected() || err.is_slow_down() || is_refusal(&err) {
+                    err.forward("putting fragment to remote")
+                } else {
+                    PushError::internal_with_context(err, "putting fragment to remote")
+                }
+            })?;
 
             progress.put(payload_size);
+            lore_storage::client_metrics::count_remote_put(payload_size);
 
             mark_durable(&repository, address, fragment).await;
 
@@ -3269,6 +3332,7 @@ async fn push_fragments_within(
     }
 
     let _ = marking.await;
+    record_upload_span(started, progress.uploaded_since(uploaded_before));
 
     if let Some(err) = failure {
         return Err(err);

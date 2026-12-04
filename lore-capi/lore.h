@@ -10,11 +10,15 @@
 //   2. Optional. Configure logging with lore_log_configure. You can call this
 //      at any time.
 //
-//   3. Run operations. Each operation takes a lore_global_args_t value, an
+//   3. Optional. Turn on telemetry export with lore_telemetry_configure, after
+//      the calls of step 1 and before any operation. Without it nothing is
+//      exported.
+//
+//   4. Run operations. Each operation takes a lore_global_args_t value, an
 //      operation-specific arguments value, and a lore_event_callback_config_t.
 //      The library reports progress and results as events to the callback.
 //
-//   4. Call lore_shutdown when you are done with the library.
+//   5. Call lore_shutdown when you are done with the library.
 //
 // Return values
 //
@@ -4796,8 +4800,8 @@ typedef struct lore_event_t {
 //
 // Zero every byte of it, padding included, before setting the fields a call
 // uses, as every structure passed to the library: a field left zero selects
-// its default, and a field a release adds in its padding is left unset by
-// code built against an earlier header.
+// its default. A release that appends fields grows the structure, so a caller
+// recompiles against the header of the release it links.
 typedef struct lore_global_args_t {
   // Repository path
   struct lore_string_t repository_path;
@@ -4919,6 +4923,12 @@ typedef struct lore_global_args_t {
   // instance still flushes after completing, where that call changed the modified times the
   // instance records. Any non-zero value fails rather than waits.
   uint8_t no_block;
+  // The W3C `traceparent` of the span this call is a child of, or empty for a call that starts
+  // a trace. A value that doesn't parse is ignored. A call that records telemetry replaces it
+  // with the `traceparent` of its own span, which the work of the call reads.
+  struct lore_string_t trace_parent;
+  // The W3C `tracestate` that goes with `trace_parent`.
+  struct lore_string_t trace_state;
 } lore_global_args_t;
 
 // Arguments for resolving user IDs to display names via the remote user service.
@@ -14083,6 +14093,37 @@ void lore_notification_unsubscribe_async(const struct lore_global_args_t *global
 // Returns 0 when the configuration was applied and a non-zero value when it
 // was not.
 int32_t lore_log_configure(const struct lore_log_config_t *config);
+
+// Turns on telemetry for this process: spans, metrics and logs exported over OTLP.
+//
+// `toml` is a whole TOML document, null-terminated, that holds a `[telemetry]` table in the form
+// of the user-level `config.toml`. The host writes the `[telemetry]` header, and the document
+// must hold a `[telemetry.exporter]` table, which names where the signals go. `service_name` is
+// the `service.name` of what is exported, or null for `lore-capi`.
+//
+// Call it after `lore_set_allocator` and `lore_set_thread_limit`, and before any call that
+// operates on a repository: an instrument created earlier stays unexported. It reads no
+// `config.toml`, and installs no global OpenTelemetry provider, so a host keeps its own SDK. A
+// host that wants a call to continue its own trace sets `trace_parent` and `trace_state` in
+// `lore_global_args_t`.
+//
+// Where `logs.enabled` is true, the default, log lines of `logs.level` and above are exported. A
+// host that never called `lore_log_configure` then receives its log lines as `LORE_EVENT_LOG`
+// events on the callbacks of its calls, from `logs.level` up. A host that called
+// `lore_log_configure` receives them from Debug up as before, and Trace messages too where
+// `logs.level` is `trace`.
+//
+// Returns 0 on success. Returns `LORE_ERROR_CODE_INVALID_ARGUMENTS` for a null `toml`, text that
+// is not TOML, a document with no `[telemetry]` table, invalid fields in it, or an exporter that
+// can't be built, and leaves the call available: the reason goes to the log file if
+// `lore_log_configure` enabled one. Returns `LORE_ERROR_CODE_ALREADY_EXISTS` after a successful
+// call. Call `lore_shutdown` to flush what is not yet exported.
+//
+// # Safety
+//
+// `toml` and `service_name` are null or point to null-terminated strings that stay valid for the
+// call.
+int32_t lore_telemetry_configure(const char *toml, const char *service_name);
 
 // Shut the library down, stopping its worker threads and releasing the
 // resources it holds. Call this once, when no further calls will be made and

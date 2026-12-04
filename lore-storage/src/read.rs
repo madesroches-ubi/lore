@@ -113,6 +113,32 @@ pub fn remote_fetch_bytes() -> u64 {
     REMOTE_FETCH_BYTES.load(Ordering::Relaxed)
 }
 
+/// Process-wide count of fragments fetched from a remote, added to beside [`REMOTE_FETCH_BYTES`],
+/// once per fetch attempt as the bytes are.
+pub static REMOTE_FETCH_FRAGMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide count of fragment reads served by a remote, added to beside
+/// [`REMOTE_FETCH_FRAGMENTS`].
+pub static REMOTE_FRAGMENT_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide count of fragment reads served by a local store, kept only while telemetry is
+/// enabled. Counts the loads that hit locally and the local hits of a bulk download.
+pub static LOCAL_FRAGMENT_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one fetch from a remote of a payload of `bytes` bytes.
+fn count_remote_fetch(bytes: usize) {
+    REMOTE_FETCH_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+    REMOTE_FETCH_FRAGMENTS.fetch_add(1, Ordering::Relaxed);
+    REMOTE_FRAGMENT_READS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts `count` fragment reads served by a local store, where telemetry is enabled.
+pub fn count_local_reads(count: u64) {
+    if lore_telemetry::enabled() {
+        LOCAL_FRAGMENT_READS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 /// RAII guard around [`REMOTE_FETCH_INFLIGHT`] so the counter can't leak on panic or early return.
 struct RemoteFetchGuard;
 impl RemoteFetchGuard {
@@ -533,7 +559,7 @@ async fn fetch_payload(
     priority: bool,
 ) -> Result<(Fragment, Bytes), StorageError> {
     let (mut fragment, buffer) = remote_get_retry(session, address, priority).await?;
-    REMOTE_FETCH_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+    count_remote_fetch(buffer.len());
     fragment.flags |= FragmentFlags::PayloadStoredDurable;
     Ok((fragment, buffer))
 }
@@ -682,7 +708,10 @@ pub fn load_fragment(
         // The failure is consumed here rather than kept, so the future does not carry it across the
         // fetch.
         let (session, local_replace) = match (remote, probed) {
-            (_, Ok((fragment, payload))) => return Ok((fragment, payload)),
+            (_, Ok((fragment, payload))) => {
+                count_local_reads(1);
+                return Ok((fragment, payload));
+            }
             (_, Err(LocalFailure::Fatal(err))) => return Err(err),
             (None, Err(failure)) => {
                 return Err(failure.error_without_remote(address, options.strict_local));
@@ -2343,7 +2372,7 @@ fn resolve_root(
         let (resolved, address, fragment, buffer) = loop {
             let (resolved, mut fragment, buffer) =
                 remote_get_resolved_retry(session.as_ref(), key, context, flags).await?;
-            REMOTE_FETCH_BYTES.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+            count_remote_fetch(buffer.len());
 
             if resolved.is_zero() {
                 return Err(StorageError::from(crate::errors::AddressNotFound::from(

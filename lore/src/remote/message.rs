@@ -484,7 +484,15 @@ impl MessageToServer {
                 if !self.globals.repository_path.is_empty() {
                     crate::call::resolve_repository_path(&mut self.globals);
                 }
-                Either::Left(self.command.invoke_local(self.globals, callback))
+                let span = crate::telemetry::start_operation(
+                    self.command.operation_name(),
+                    opentelemetry::trace::SpanKind::Server,
+                    &mut self.globals,
+                );
+                Either::Left(lore_telemetry::with_operation(
+                    span,
+                    self.command.invoke_local(self.globals, callback),
+                ))
             }
             Err(error) => Either::Right(crate::call_delegation::reject_call(
                 self.globals,

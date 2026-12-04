@@ -22,6 +22,7 @@ mod sandbox_tests;
 mod service;
 mod shared_store;
 mod storage;
+mod telemetry;
 #[path = "../test_util.rs"]
 mod test_util;
 

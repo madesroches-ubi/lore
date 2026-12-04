@@ -7,6 +7,9 @@ use lore_error_set::prelude::*;
 use lore_telemetry::ExporterConfig;
 use lore_telemetry::ExporterProtocol;
 use lore_telemetry::TelemetryError;
+use lore_telemetry::export::LOGS_PATH;
+use lore_telemetry::export::NetHttpClient;
+use lore_telemetry::export::signal_endpoint;
 use opentelemetry_otlp::LogExporter;
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_otlp::WithHttpConfig;
@@ -15,12 +18,9 @@ use opentelemetry_sdk::logs::BatchLogProcessor;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use tokio::runtime::Handle;
 
-use super::LOGS_PATH;
-use super::http_client::NetHttpClient;
 use super::on_net_runtime;
 use super::resource::resource;
 use super::resource_provider::ResourceDetectorProvider;
-use super::signal_endpoint;
 
 /// Builds the OTLP log exporter. A gRPC exporter is built on the net runtime, and an HTTP
 /// exporter's client sends its requests there.

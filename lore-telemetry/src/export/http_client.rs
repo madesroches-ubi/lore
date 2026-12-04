@@ -7,11 +7,12 @@ use bytes::Bytes;
 use http::Request;
 use http::Response;
 use lore_error_set::prelude::*;
-use lore_telemetry::TelemetryError;
 use opentelemetry::Context;
 use opentelemetry::context::FutureExt;
 use opentelemetry_http::HttpClient;
 use opentelemetry_http::HttpError;
+
+use crate::TelemetryError;
 
 /// An OTLP/HTTP client whose requests run on the net runtime.
 ///

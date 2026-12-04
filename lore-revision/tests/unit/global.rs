@@ -189,6 +189,87 @@ fn the_auth_store_is_secure_or_fallback() {
     }
 }
 
+/// The `[auth]` settings of the configuration at `file`, an error where the file or its `[auth]`
+/// table can't be read.
+fn auth_of(file: &Path) -> Result<AuthSettings, GlobalConfigError> {
+    load_cli_settings_from(file)?.auth
+}
+
+/// The `[telemetry]` settings of the configuration `text`, written to a file of its own.
+#[allow(clippy::disallowed_methods)] // A test fixture in its own temporary directory.
+fn telemetry_of(text: &str) -> (CliSettings, TempDir) {
+    let config_dir = TempDir::new("telemetry-");
+    let file = config_dir.child("config.toml");
+    std::fs::write(&file, text).expect("the config must be writable");
+    (
+        load_cli_settings_from(&file).expect("the file is TOML"),
+        config_dir,
+    )
+}
+
+const GOOD_TELEMETRY: &str =
+    "[telemetry.exporter]\nendpoint = \"http://c:4318\"\nqueue_size = 1\ntimeout = 1\n";
+
+/// A configuration with no `[telemetry]` table has no telemetry.
+#[test]
+fn a_config_without_a_telemetry_table_has_none() {
+    let (settings, _dir) = telemetry_of("[auth]\nstore = \"secure\"\n");
+    assert!(matches!(settings.telemetry, Ok(None)));
+    assert!(settings.auth.is_ok());
+}
+
+/// A `[telemetry]` table that parses is the telemetry settings.
+#[test]
+fn a_telemetry_table_is_read() {
+    let (settings, _dir) = telemetry_of(GOOD_TELEMETRY);
+    let config = settings
+        .telemetry
+        .expect("the table parses")
+        .expect("there is a table");
+    assert_eq!(config.exporter.exporter.endpoint, "http://c:4318");
+}
+
+/// A bad `[telemetry]` table leaves the `[auth]` settings alone, so the command still runs, and a
+/// bad `[auth]` is still an error beside a good `[telemetry]`.
+#[test]
+fn a_bad_telemetry_table_leaves_the_auth_settings_alone() {
+    let (settings, _dir) = telemetry_of("[auth]\nstore = \"secure\"\n[telemetry]\nbogus = 1\n");
+    assert!(settings.auth.is_ok());
+    assert!(settings.telemetry.is_err());
+
+    let (settings, _dir) = telemetry_of(&format!("[auth]\nstore = \"file\"\n{GOOD_TELEMETRY}"));
+    assert!(settings.auth.is_err());
+    assert!(matches!(settings.telemetry, Ok(Some(_))));
+}
+
+/// `GlobalConfig` does not read `[telemetry]`, so a bad one can't fail what loads the
+/// configuration, such as a clone or a create. The table survives a load and a save.
+#[tokio::test]
+async fn a_bad_telemetry_table_does_not_fail_the_global_config() {
+    let (_dir, path) = config_file("[telemetry]\nbogus = 1\n");
+
+    let (config, lock) = GlobalConfig::load_locked_from_path(&path)
+        .await
+        .expect("a bad [telemetry] table does not fail the load");
+    config
+        .save_at_path(lock, &path)
+        .await
+        .expect("the config must save");
+    assert_eq!(
+        saved_table(&path)["telemetry"]["bogus"].as_integer(),
+        Some(1)
+    );
+}
+
+/// The shared parse of a whole document, as the C API reads one.
+#[test]
+fn a_telemetry_document_parses_as_the_file_does() {
+    assert!(matches!(telemetry_from_toml(GOOD_TELEMETRY), Ok(Some(_))));
+    assert!(matches!(telemetry_from_toml("[auth]\n"), Ok(None)));
+    assert!(telemetry_from_toml("[telemetry\n").is_err());
+    assert!(telemetry_from_toml("[telemetry]\n").is_err());
+}
+
 /// A relative `[auth] path` is relative to the configuration file's directory, whatever the
 /// current directory, and an absolute one is kept.
 #[test]
@@ -198,7 +279,7 @@ fn a_relative_auth_path_resolves_against_the_config_directory() {
     let file = config_dir.child("config.toml");
     std::fs::write(&file, "[auth]\npath = \"tokens\"\n").expect("the config must be writable");
 
-    let settings = load_auth_settings_from(&file).expect("the config must load");
+    let settings = auth_of(&file).expect("the config must load");
     assert_eq!(settings.path, Some(config_dir.child("tokens")));
 
     let absolute = config_dir.child("elsewhere");
@@ -220,12 +301,12 @@ fn a_config_file_that_does_not_parse_is_reported() {
     let config_dir = TempDir::new("auth-parse-");
     let file = config_dir.child("config.toml");
     assert_eq!(
-        load_auth_settings_from(&file).expect("a missing file must load"),
+        auth_of(&file).expect("a missing file must load"),
         AuthSettings::default()
     );
 
     std::fs::write(&file, "[auth]\nstore = \"file\"\n").expect("the config must be writable");
-    assert!(load_auth_settings_from(&file).is_err());
+    assert!(auth_of(&file).is_err());
 }
 
 /// Either store is carried in `LORE_AUTH_STORE`, so that a call relayed to the service carries
@@ -261,14 +342,14 @@ fn the_auth_settings_read_only_the_auth_table() {
     )
     .expect("the config must be writable");
     assert_eq!(
-        load_auth_settings_from(&file)
+        auth_of(&file)
             .expect("another table's value doesn't stop the auth settings")
             .store,
         Some(AuthStore::Fallback)
     );
 
     std::fs::write(&file, "[auth\n").expect("the config must be writable");
-    assert!(load_auth_settings_from(&file).is_err());
+    assert!(load_cli_settings_from(&file).is_err());
 }
 
 /// `LORE_AUTH_STORE` names a store or is blank or unset; any other value is refused rather than

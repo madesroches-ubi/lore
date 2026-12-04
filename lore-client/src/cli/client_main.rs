@@ -76,14 +76,30 @@ pub fn client_main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    match lore::load_auth_settings() {
+    let settings = match lore::load_cli_settings() {
+        Ok(settings) => settings,
+        Err(err) => {
+            crate::eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match settings.auth {
         // SAFETY: no thread has been started yet.
-        Ok(settings) => unsafe { apply_auth_settings(&settings) },
+        Ok(auth) => unsafe { apply_auth_settings(&auth) },
         Err(err) => {
             crate::eprintln!("Error: {err}");
             return ExitCode::FAILURE;
         }
     }
+    // A telemetry table that doesn't parse turns telemetry off and nothing else, so it is
+    // reported on stderr, which keeps `--json` output clean.
+    let telemetry = match settings.telemetry {
+        Ok(telemetry) => telemetry,
+        Err(err) => {
+            crate::eprintln!("warning: telemetry is off: {err}");
+            None
+        }
+    };
 
     let log_config = match logging::log_config_from_args(&cli) {
         Ok(config) => config,
@@ -130,6 +146,20 @@ pub fn client_main() -> ExitCode {
         // sizing for its connections then finds it built.
         lore::size_threads_for_relaying();
         lore::size_threads_for_connections(globals.max_connections);
+    }
+
+    // After the sizing above: building the exporters builds the net runtime, whose size is fixed
+    // from then on. Before the first command, so that every instrument is created once the
+    // providers are installed.
+    if let Some(telemetry) = &telemetry {
+        let process = if runs_the_service(cli_command) {
+            lore::telemetry::Process::Service
+        } else {
+            lore::telemetry::Process::Cli
+        };
+        if let Err(err) = lore::telemetry::init(telemetry, process) {
+            crate::eprintln!("warning: telemetry is off: {err}");
+        }
     }
 
     // This executable runs the service with `service run`, so a command only the service may

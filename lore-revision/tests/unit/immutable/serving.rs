@@ -36,7 +36,7 @@ use super::session_tests::under_execution_context;
 /// `NotSupported`, as a remote that does not support the request; whether it fails every get on
 /// the first session it started, as a server that lost its sessions; the gate it holds each get at
 /// until as many as the gate takes are in; the content whose first get it holds for a
-/// notification; and the refusal of the credentials it answers every get, verify and mutable load
+/// notification; the time each get takes to answer; and the refusal of the credentials it answers every get, verify and mutable load
 /// with.
 #[derive(Default)]
 pub(crate) struct Serving {
@@ -49,6 +49,7 @@ pub(crate) struct Serving {
     pub(super) forgets_first_session: bool,
     pub(super) gate: Option<Arc<tokio::sync::Barrier>>,
     pub(super) hold: Option<(Hash, Arc<tokio::sync::Notify>)>,
+    pub(super) delay: Option<std::time::Duration>,
     pub(super) refusal: Option<ProtocolError>,
 }
 
@@ -141,6 +142,9 @@ impl lore_transport::Storage for ServingStorage {
         self.peak.fetch_max(in_flight, Ordering::SeqCst);
         if let Some(gate) = &self.serving.gate {
             gate.wait().await;
+        }
+        if let Some(delay) = self.serving.delay {
+            tokio::time::sleep(delay).await;
         }
         let served = self.serve(*address).await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);

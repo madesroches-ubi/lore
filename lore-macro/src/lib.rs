@@ -3,6 +3,7 @@
 mod lore_args;
 mod lore_command;
 mod lore_instrument;
+mod operation_name;
 mod position_bitcode;
 mod test_pub;
 mod validate_text;

@@ -94,6 +94,7 @@ lore-io = { workspace = true, features = ["test-util"] }
 lore-revision = { workspace = true, features = ["test-util"] }
 lore-storage = { workspace = true, features = ["test-util"] }
 lore-transport = { workspace = true, features = ["test-util"] }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
 # `start_paused` for the tests that drive a polling loop on a virtual clock.

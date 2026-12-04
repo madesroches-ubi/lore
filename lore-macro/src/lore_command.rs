@@ -7,6 +7,8 @@ use syn::DeriveInput;
 use syn::Fields;
 use syn::Variant;
 
+use crate::operation_name;
+
 pub fn get_lore_command_impl(input: &DeriveInput) -> TokenStream {
     let name = &input.ident;
 
@@ -19,6 +21,8 @@ pub fn get_lore_command_impl(input: &DeriveInput) -> TokenStream {
     let mut run_match = quote! {};
     let mut validate_match = quote! {};
     let mut conversions = quote! {};
+    let mut operation_match = quote! {};
+    let mut operations = quote! {};
     for variant in variants.iter() {
         let ident = &variant.ident;
         let args_type = match &variant.fields {
@@ -43,6 +47,15 @@ pub fn get_lore_command_impl(input: &DeriveInput) -> TokenStream {
             #validate_match
             #name::#ident(args) => ::lore_base::text::ValidateText::validate_text(args),
         };
+        let operation = operation_name::from_identifier(&ident.to_string());
+        operation_match = quote! {
+            #operation_match
+            #name::#ident(_) => #operation,
+        };
+        operations = quote! {
+            #operations
+            (#operation, <#args_type as crate::args::LoreArgs>::OPERATION),
+        };
         conversions = quote! {
             #conversions
             impl From<#args_type> for #name {
@@ -65,6 +78,19 @@ pub fn get_lore_command_impl(input: &DeriveInput) -> TokenStream {
                 match self {
                     #inside_match
                 }
+            }
+
+            /// The name of this command's operation span, such as `branch.push`, from its variant.
+            pub fn operation_name(&self) -> &'static str {
+                match self {
+                    #operation_match
+                }
+            }
+
+            /// Every command's operation name from its variant, beside the name its arguments
+            /// carry as `LoreArgs::OPERATION`. The two agree.
+            pub fn operation_names() -> &'static [(&'static str, &'static str)] {
+                &[#operations]
             }
 
             /// Runs this command's handler to completion on the calling thread, which must be
