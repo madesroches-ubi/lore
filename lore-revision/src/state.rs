@@ -13,6 +13,7 @@ pub mod node;
 pub(crate) mod os_diff;
 #[cfg(feature = "test-util")]
 pub mod os_diff;
+pub(crate) mod staged_carry;
 #[cfg(not(feature = "test-util"))]
 mod stream;
 #[cfg(feature = "test-util")]
@@ -7357,6 +7358,10 @@ impl State {
 ///   each dirty path against the new current via [`crate::file::dirty::dirty`],
 ///   comparing files where `realized`. Only dirty nodes carry over; the prior
 ///   staged merkle tree is discarded.
+/// - `carry_staged` holds a token: the staged paths carry over as well, staged again against the
+///   new current ([`staged_carry::restage_carried`]) on top of the dirty ones, which the dirty
+///   carry then takes apart from the staged nodes. The staged tree itself is still discarded, so
+///   a change a stage cannot re-create is not carried.
 ///
 /// Wraps [`rebase_staged_state_in`] with the instance anchor I/O.
 pub async fn rebase_staged_anchor(
@@ -7365,6 +7370,7 @@ pub async fn rebase_staged_anchor(
     new_current_signature: Hash,
     force: bool,
     realized: bool,
+    carry_staged: Option<&RepositoryWriteToken>,
 ) -> Result<(), StateError> {
     let Some(old_staged_signature) = crate::instance::load_staged_revision(&repository)
         .await
@@ -7380,17 +7386,51 @@ pub async fn rebase_staged_anchor(
 
     let _ = crate::instance::delete_staged_anchor(&repository).await;
 
-    let Some(rebased_signature) = rebase_staged_state_in(
+    let staged_paths = match carry_staged {
+        Some(_) => {
+            let old_staged = State::deserialize(repository.clone(), old_staged_signature).await?;
+            staged_carry::collect_staged_paths(&repository, &old_staged).await?
+        }
+        None => Vec::new(),
+    };
+
+    let rebased_signature = rebase_staged_state_in(
         operation,
         repository.clone(),
         old_staged_signature,
         new_current_signature,
         force,
         realized,
+        carry_staged.is_some(),
         None,
     )
-    .await?
-    else {
+    .await?;
+
+    let rebased_signature = match carry_staged {
+        Some(token) if !staged_paths.is_empty() => {
+            let state_current =
+                State::deserialize(repository.clone(), new_current_signature).await?;
+            let state = match rebased_signature {
+                Some(signature) => {
+                    State::deserialize_staged(repository.clone(), signature, new_current_signature)
+                        .await?
+                }
+                None => State::deserialize(repository.clone(), new_current_signature).await?,
+            };
+            let signature = staged_carry::restage_carried(
+                &repository,
+                token,
+                operation,
+                &state_current,
+                &state,
+                &staged_paths,
+            )
+            .await?;
+            (signature != new_current_signature).then_some(signature)
+        }
+        _ => rebased_signature,
+    };
+    let Some(rebased_signature) = rebased_signature else {
         return Ok(());
     };
 
@@ -7436,6 +7476,7 @@ pub async fn rebase_staged_state(
             new_current_signature,
             force,
             true,
+            false,
             None,
         )
         .await
@@ -7446,9 +7487,13 @@ pub async fn rebase_staged_state(
 /// [`rebase_staged_state`] reading the working tree through `operation`, for the tree of the
 /// layer `layer` places, or the repository's own where `None`.
 ///
+/// `skip_staged` leaves the staged nodes out of the paths carried, for a caller that stages them
+/// again itself ([`staged_carry::restage_carried`]).
+///
 /// `realized` states that the working tree holds the new current revision and the modified times
 /// recorded on the way are stored. A dirty path the working tree then agrees with is dropped:
 /// its marker was left by a change the sync or switch overwrote.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn rebase_staged_state_in(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -7456,6 +7501,7 @@ pub(crate) async fn rebase_staged_state_in(
     new_current_signature: Hash,
     force: bool,
     realized: bool,
+    skip_staged: bool,
     layer: Option<LayerPaths<'_>>,
 ) -> Result<Option<Hash>, StateError> {
     let old_staged_state = State::deserialize(repository.clone(), old_staged_signature).await?;
@@ -7474,10 +7520,7 @@ pub(crate) async fn rebase_staged_state_in(
         crate::node::ROOT_NODE,
         &mut RelativePathBuf::new(),
         &mut dirty_paths,
-        DirtyWalkOptions {
-            skip_staged: false,
-            force,
-        },
+        DirtyWalkOptions { skip_staged, force },
     )
     .await?;
 
@@ -11665,6 +11708,45 @@ pub fn file_modified_against_node<'a>(
 
         Ok(modification)
     }
+}
+
+/// Whether the file at `path` holds what `current_node`, the node the current revision holds
+/// there, holds: its mode stands and its content matches, which is read as
+/// [`file_modified_against_node`] reads it. A path that is no file, or that cannot be read, is no
+/// unchanged file.
+///
+/// What status reports as unchanged, and what a sync and a commit drop or carry as such, is
+/// decided here.
+pub async fn file_unchanged_against_current(
+    repository: &Arc<RepositoryContext>,
+    current_node: &Node,
+    path: &RelativePath,
+    operation: &InstanceOperationImpl,
+) -> Result<bool, StateError> {
+    if !current_node.is_file() {
+        return Ok(false);
+    }
+    let Ok(info) = operation.file_info(path).await else {
+        return Ok(false);
+    };
+    if !info.is_file() || info.mode_differs_from(current_node.mode) {
+        return Ok(false);
+    }
+    let modification = file_modified_against_node(
+        repository.clone(),
+        current_node,
+        info.mtime(),
+        info.size(),
+        path,
+        true,
+        operation,
+        &lore_storage::ContentHashes::default(),
+    )
+    .await?;
+    Ok(matches!(
+        modification,
+        FileModification::UnmodifiedByMtime | FileModification::UnmodifiedByHash
+    ))
 }
 
 /// Modified times collected by an operation, to be recorded once it has completed.

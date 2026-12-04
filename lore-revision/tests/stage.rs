@@ -100,6 +100,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -111,6 +112,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let committed_signature =
                     commit::commit_boxed(repository.clone(), &write_token, options)
@@ -148,6 +150,7 @@ mod tests {
                                 file_id: None,
                                 no_children: false,
                                 scan: true,
+                                unchanged: false,
                             },
                         ),
                     )
@@ -173,6 +176,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -255,6 +259,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -333,6 +338,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -388,6 +394,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -411,6 +418,128 @@ mod tests {
 
                 let node = block.node(block.node(0).child().unwrap() as usize);
                 assert!(node.is_staged_delete());
+            }))
+            .await
+            .expect("Test task failed");
+    }
+
+    /// A committed file with no change stays out of a stage until the stage asks for unchanged
+    /// files; then it is staged as a modification, a commit releases it and makes no revision, and
+    /// a commit that keeps it stages it again on the same revision.
+    #[tokio::test]
+    async fn stage_unchanged_stages_a_file_with_no_change() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+        let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+        #[allow(clippy::disallowed_methods)]
+        runtime()
+            .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                let tempdir = generate_tempdir();
+                let path = tempdir.to_path_buf();
+                std::fs::create_dir_all(path.as_path()).expect("Create directory failed");
+                let default_branch_id = Context::from(uuid::Uuid::now_v7());
+                let write_token = repository::RepositoryWriteToken::acquire(path.as_path()).await;
+                let created_repo = repository::create_local(
+                    path.as_path(),
+                    &write_token,
+                    repository_id,
+                    default_branch_id,
+                    branch::DEFAULT_DEFAULT_NAME.to_string(),
+                    repository::RepositoryConfig::default(),
+                    false,
+                )
+                .await
+                .expect("Failed to initialize repository");
+                let repository = Arc::new(
+                    RepositoryContext::new(
+                        default_repository_creation_args(
+                            immutable_store.clone(),
+                            mutable_store.clone(),
+                        )
+                        .with_path(&path)
+                        .with_id(repository_id)
+                        .with_instance_id(created_repo.instance_id),
+                    )
+                    .with_write_token(write_token.share()),
+                );
+                lore_revision::instance::store_current_anchor_branch(
+                    &repository,
+                    default_branch_id,
+                )
+                .await
+                .expect("Failed to store anchor branch");
+
+                let file_path = path.as_path().join("test.file");
+                std::fs::write(file_path.as_path(), [0, 1, 2, 3, 4]).expect("Failed to write");
+                let options = |unchanged| StageOptions {
+                    case_change: stage::StageCaseChange::Error,
+                    node_flags: NodeFlags::NoFlags,
+                    file_id: None,
+                    no_children: false,
+                    scan: true,
+                    unchanged,
+                };
+                let paths = || LoreArray::from_vec(vec![LoreString::from(&file_path)]);
+
+                file::stage::stage(repository.clone(), &write_token, paths(), options(false))
+                    .await
+                    .expect("Failed to stage file");
+                let committed = commit::commit_boxed(
+                    repository.clone(),
+                    &write_token,
+                    CommitOptions::new("Initial".to_string()),
+                )
+                .await
+                .expect("Failed to commit test file");
+
+                // Without the option nothing is staged for the file.
+                let plain =
+                    file::stage::stage(repository.clone(), &write_token, paths(), options(false))
+                        .await;
+                let plain_staged = match plain {
+                    Ok(signature) if signature != committed => {
+                        let state = state::State::deserialize(repository.clone(), signature)
+                            .await
+                            .expect("Failed to deserialize staged state");
+                        let block = state
+                            .block(repository.clone(), 0)
+                            .await
+                            .expect("Failed to deserialize block");
+                        block
+                            .node(0)
+                            .child()
+                            .is_some_and(|child| block.node(child as usize).is_staged())
+                    }
+                    _ => false,
+                };
+                assert!(!plain_staged, "a file with no change is not staged");
+
+                // With it the file is staged as a modification.
+                let signature =
+                    file::stage::stage(repository.clone(), &write_token, paths(), options(true))
+                        .await
+                        .expect("Failed to stage file as unchanged");
+                let state = state::State::deserialize(repository.clone(), signature)
+                    .await
+                    .expect("Failed to deserialize staged state");
+                let block = state
+                    .block(repository.clone(), 0)
+                    .await
+                    .expect("Failed to deserialize block");
+                let child = block.node(0).child().expect("a staged child");
+                assert!(block.node(child as usize).is_staged());
+                assert!(!block.node(child as usize).is_staged_delete());
+
+                // A commit that releases it makes no revision and ends cleanly.
+                let released = commit::commit_boxed(
+                    repository.clone(),
+                    &write_token,
+                    CommitOptions::new("Nothing".to_string()),
+                )
+                .await
+                .expect("A commit of unchanged files alone ends cleanly");
+                assert_eq!(released, committed);
             }))
             .await
             .expect("Test task failed");
@@ -464,6 +593,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -511,6 +641,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -589,6 +720,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -643,6 +775,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -731,6 +864,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -788,6 +922,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -877,6 +1012,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -930,6 +1066,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -1058,6 +1195,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -1085,6 +1223,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: false,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -1985,6 +2124,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2019,6 +2159,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan,
+                        unchanged: false,
                     },
                 )
                 .await;
@@ -2368,6 +2509,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2380,6 +2522,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let signature = commit::commit_boxed(repository.clone(), &write_token, options)
                     .await
@@ -2441,6 +2584,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2458,6 +2602,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2492,6 +2637,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let signature = commit::commit_boxed(repository.clone(), &write_token, options)
                     .await
@@ -2638,6 +2784,7 @@ mod tests {
             file_id: None,
             no_children: false,
             scan: true,
+            unchanged: false,
         };
         Box::pin(file::stage::stage(
             repository.clone(),
@@ -2656,6 +2803,7 @@ mod tests {
                 link: None,
                 layer_messages: std::collections::HashMap::new(),
                 layer: None,
+                unchanged: lore_revision::commit::CommitUnchanged::Release,
             },
         )
         .await
@@ -2689,6 +2837,7 @@ mod tests {
             file_id: None,
             no_children: false,
             scan: false,
+            unchanged: false,
         };
         let signature = match delivery {
             TargetDelivery::Together => Box::pin(file::stage::stage(
@@ -3204,6 +3353,7 @@ mod tests {
                             file_id: None,
                             no_children: false,
                             scan: true,
+                            unchanged: false,
                         },
                     )
                     .await
@@ -3220,6 +3370,7 @@ mod tests {
                             link: None,
                             layer_messages: std::collections::HashMap::new(),
                             layer: None,
+                            unchanged: lore_revision::commit::CommitUnchanged::Release,
                         },
                     )
                     .await

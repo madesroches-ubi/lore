@@ -510,6 +510,19 @@ pub struct CommitOptions {
     pub layer_messages: HashMap<String, String>,
     /// If set, commit only changes in this layer path
     pub layer: Option<String>,
+    /// What the commit does with the main repository's staged files that carry no change
+    pub unchanged: CommitUnchanged,
+}
+
+/// What a commit does with the staged files that carry no change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitUnchanged {
+    /// Drop the files from the staged state and report their paths. A commit that stages
+    /// nothing else ends cleanly.
+    #[default]
+    Release,
+    /// Leave the files staged against the new revision.
+    Keep,
 }
 
 impl CommitOptions {
@@ -728,6 +741,10 @@ async fn commit_with_metadata_in_operation(
 /// A staged revision with nothing to commit while a layer has changes, such as one holding only
 /// dirty nodes, stays staged as it is, and the layers commit.
 ///
+/// Files staged as unchanged are dropped and reported where [`CommitUnchanged::Release`] is
+/// set, and a commit of nothing else ends cleanly. [`CommitUnchanged::Keep`] stages them again on
+/// the new revision.
+///
 /// Its own future: inline, what it holds across its awaits would be reserved in the states of
 /// [`commit_with_metadata_in_operation`] that commit a link or a layer alone.
 #[allow(clippy::too_many_arguments)]
@@ -860,6 +877,8 @@ async fn commit_staged_with_layers(
     let mut left = LeftToMark::default();
 
     let mut signature = current_revision;
+    let dropped = Arc::new(DroppedUnchanged::default());
+    let mut released = false;
     if current_revision != staged_revision {
         lore_debug!(
             "Committing revision, current revision {}, staged revision {}",
@@ -868,7 +887,11 @@ async fn commit_staged_with_layers(
         );
         'parent: {
             let link_commits = Arc::default();
-            let (committed, modified_times) = match commit_staged_revision(
+            let modified_times = Arc::new(RecordedModifiedTimes::below(
+                operation.clock_floor(&repository).await,
+            ));
+            let metadata_hash = state_staged.metadata_hash();
+            let committed = match commit_staged_revision(
                 operation,
                 repository.clone(),
                 token.share(),
@@ -884,10 +907,30 @@ async fn commit_staged_with_layers(
                 left_out,
                 Some(&mut left),
                 &link_commits,
+                (modified_times.clone(), Some(dropped.clone())),
             )
             .await
             {
                 Ok(committed) => committed,
+                Err(err)
+                    if err.is_nothing_staged()
+                        && options.unchanged == CommitUnchanged::Release
+                        && !dry_run
+                        && !dropped.is_empty() =>
+                {
+                    release_unchanged(
+                        &repository,
+                        token,
+                        &state_staged,
+                        metadata_hash,
+                        current_revision,
+                        &modified_times,
+                        &dropped,
+                    )
+                    .await?;
+                    released = true;
+                    break 'parent;
+                }
                 Err(err) if layer_staged && err.is_nothing_staged() => break 'parent,
                 Err(err) => return Err(err),
             };
@@ -919,7 +962,7 @@ async fn commit_staged_with_layers(
 
     let (dirty_paths, carried) = dirty.carried(pruned, left);
     if !dry_run
-        && signature != current_revision
+        && (signature != current_revision || released)
         && (!dirty_paths.is_empty() || !carried.is_empty())
         && let Err(error) = crate::file::dirty::dirty_relative_paths_in_operation(
             operation,
@@ -942,14 +985,28 @@ async fn commit_staged_with_layers(
         && let Err(error) = apply_merge_carry(
             operation,
             &repository,
+            token,
             merge_parent_self,
             merge_parent_other,
         )
         .await
     {
         lore_warn!(
-            "Committed revision {signature}, but marking the merge's dirty changes failed, so \
-             they stay unmarked until `lore status --scan` finds them: {error}"
+            "Committed revision {signature}, but restoring the tracking of the merge failed, so \
+             it stays unmarked until `lore status --scan` finds it: {error}"
+        );
+    }
+
+    if !dry_run
+        && signature != current_revision
+        && options.unchanged == CommitUnchanged::Keep
+        && !dropped.is_empty()
+        && let Err(error) =
+            state::staged_carry::restage_unchanged(&repository, token, operation, dropped.take())
+                .await
+    {
+        lore_warn!(
+            "Committed revision {signature}, but keeping its unchanged files staged failed: {error}"
         );
     }
 
@@ -987,6 +1044,9 @@ async fn commit_staged_with_layers(
         )
         .await?;
         let link_commits = Arc::default();
+        let layer_modified_times = Arc::new(RecordedModifiedTimes::below(
+            operation.clock_floor(&layer_repository).await,
+        ));
         let layer_result = commit_staged_revision(
             operation,
             layer_repository.clone(),
@@ -1003,10 +1063,11 @@ async fn commit_staged_with_layers(
             Vec::new(),
             None,
             &link_commits,
+            (layer_modified_times.clone(), None),
         )
         .await;
 
-        let (layer_signature, layer_modified_times) = match layer_result {
+        let layer_signature = match layer_result {
             Ok(committed) => committed,
             Err(err) if err.is_nothing_staged() => {
                 // The parent revision is already committed at this point, so a
@@ -1081,6 +1142,50 @@ async fn commit_staged_with_layers(
     }
 
     Ok(signature)
+}
+
+/// Ends a commit whose staged files all carry no change, which [`commit_staged_revision`]
+/// refused as having nothing staged, by dropping them from the staged state as
+/// [`finalize_commit`] does a commit that stages others: the dirty-only nodes that remain are kept
+/// in a staged anchor on the current revision, and there is no anchor to keep otherwise. Stores the
+/// modified times the attempt recorded and reports the files released.
+///
+/// The attempt set its metadata hash on `state_staged`, which this puts back to `metadata_hash` so
+/// that the message and the keys of an attempt that made no revision do not seed the next commit's.
+async fn release_unchanged(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state_staged: &Arc<State>,
+    metadata_hash: Hash,
+    current_revision: Hash,
+    modified_times: &RecordedModifiedTimes,
+    dropped: &DroppedUnchanged,
+) -> Result<(), CommitError> {
+    let has_dirty = state_staged
+        .node_has_dirty_children(repository.clone(), crate::node::ROOT_NODE)
+        .await
+        .forward::<CommitError>("Failed deserializing state node block")?;
+    if has_dirty {
+        state_staged.set_metadata_hash(metadata_hash);
+        state_staged.reparent_onto(current_revision);
+        state_staged.mark_dirty();
+        let staged_signature =
+            state_staged
+                .serialize(repository.clone(), token)
+                .await
+                .forward::<CommitError>("Failed to serialize staged revision state")?;
+        crate::instance::store_staged_anchor(repository, staged_signature)
+            .await
+            .forward::<CommitError>("Failed to serialize staged anchor")?;
+    } else {
+        let _ = crate::instance::delete_staged_anchor(repository).await;
+    }
+    modified_times.store(repository.clone()).await;
+    lore_info!(
+        "No changes to commit; {} unchanged files released",
+        dropped.len()
+    );
+    Ok(())
 }
 
 /// Boxed version of [`commit_with_metadata`] for cross-crate use.
@@ -1193,7 +1298,10 @@ async fn commit_layer_only(
     )
     .await?;
     let link_commits = Arc::default();
-    let (layer_signature, layer_modified_times) = commit_staged_revision(
+    let layer_modified_times = Arc::new(RecordedModifiedTimes::below(
+        operation.clock_floor(&layer_state.repository).await,
+    ));
+    let layer_signature = commit_staged_revision(
         operation,
         layer_state.repository.clone(),
         token.share(),
@@ -1209,6 +1317,7 @@ async fn commit_layer_only(
         Vec::new(),
         None,
         &link_commits,
+        (layer_modified_times.clone(), None),
     )
     .await?;
 
@@ -1504,7 +1613,10 @@ async fn commit_link_only_moving(
         link_state_staged.revision()
     );
 
-    let (link_signature, link_modified_times) = commit_staged_revision(
+    let link_modified_times = Arc::new(RecordedModifiedTimes::below(
+        operation.clock_floor(&link_repository).await,
+    ));
+    let link_signature = commit_staged_revision(
         operation,
         link_repository.clone(),
         token.share(),
@@ -1520,6 +1632,7 @@ async fn commit_link_only_moving(
         Vec::new(),
         None,
         link_commits,
+        (link_modified_times.clone(), None),
     )
     .await?;
 
@@ -1593,7 +1706,10 @@ async fn commit_link_only_moving(
 
         let child_previous =
             latest_to_replace(&child_repository, level.branch, &child_state, &level.mount).await?;
-        let (child_signature, child_modified_times) = commit_staged_revision(
+        let child_modified_times = Arc::new(RecordedModifiedTimes::below(
+            operation.clock_floor(&child_repository).await,
+        ));
+        let child_signature = commit_staged_revision(
             operation,
             child_repository.clone(),
             token.share(),
@@ -1609,6 +1725,7 @@ async fn commit_link_only_moving(
             Vec::new(),
             None,
             link_commits,
+            (child_modified_times.clone(), None),
         )
         .await?;
 
@@ -1663,7 +1780,12 @@ async fn commit_link_only_moving(
     // Only a commit that ends a merge restores its carry, so that is boxed rather than held by
     // every link's commit.
     if ended {
-        Box::pin(branch::merge::drop_merge_carry(&repository)).await;
+        Box::pin(branch::merge::drop_merge_carry_in_operation(
+            operation,
+            &repository,
+            &token,
+        ))
+        .await;
     }
 
     Ok(link_signature)
@@ -2062,6 +2184,11 @@ async fn layer_commit_root(
 /// parent. `missing` says what the commit makes of a staged path the working tree no longer holds
 /// ([`MissingPaths`]), and `left_out` names the directories whose dirty-only moves a prune before
 /// this one left out ([`Gone::left_out`]).
+///
+/// `collected` takes the modified times the commit records, which the caller stores where it keeps
+/// the revision, and stores as well where the commit ends with nothing staged. `dropped`, given for
+/// the commit of the instance's own tree, takes the paths of the staged files the commit finds
+/// carry no change and drops from the staged state.
 #[allow(clippy::too_many_arguments)]
 async fn commit_staged_revision(
     operation: &Arc<InstanceOperationImpl>,
@@ -2079,7 +2206,8 @@ async fn commit_staged_revision(
     left_out: Vec<NodeID>,
     left: Option<&mut LeftToMark>,
     link_commits: &Arc<LinkCommits>,
-) -> Result<(Hash, Arc<RecordedModifiedTimes>), CommitError> {
+    (collected, dropped): (Arc<RecordedModifiedTimes>, Option<Arc<DroppedUnchanged>>),
+) -> Result<Hash, CommitError> {
     let context = execution_context();
     let globals = context.globals();
 
@@ -2116,6 +2244,7 @@ async fn commit_staged_revision(
         Arc::new(Gone {
             added: left.is_some().then(parking_lot::Mutex::default),
             replaced: left.is_some().then(Arc::default),
+            unchanged: dropped,
             ..Gone::left_out(left_out, &pruned)
         })
     });
@@ -2133,10 +2262,7 @@ async fn commit_staged_revision(
     let work_tracker = tracker.clone();
     let operation = operation.clone();
     let walk_link_commits = link_commits.clone();
-    let work_result: Result<(Hash, Arc<RecordedModifiedTimes>), CommitError> = async move {
-        let collected = Arc::new(RecordedModifiedTimes::below(
-            operation.clock_floor(&repository).await,
-        ));
+    let work_result: Result<Hash, CommitError> = async move {
         // For each file in repository, create fragments if they don't already
         // exist. Also rehash directories affected by change and generate new
         // root hash.
@@ -2225,7 +2351,7 @@ async fn commit_staged_revision(
             .await
             .forward::<CommitError>("Failed to serialize revision state")?;
 
-        Ok((signature, collected))
+        Ok(signature)
     }
     .await;
     if let (Some(left), Some(carried)) = (left, carried) {
@@ -2488,6 +2614,7 @@ async fn complete_commit_cut_short(
             intent,
             false,
             true,
+            false,
             None,
         )
         .await
@@ -4572,6 +4699,35 @@ pub(crate) struct Gone {
     /// own tree to mark nothing again at ([`LeftToMark::replaced`]): shared with the walks of the
     /// links below, `None` for a walk whose tree another commit marks again.
     replaced: Option<Arc<parking_lot::Mutex<Vec<RelativePath>>>>,
+    /// Takes the path of each staged file [`commit_file`] finds carries no change and drops from
+    /// the staged state; `None` for a walk that reports no such file.
+    unchanged: Option<Arc<DroppedUnchanged>>,
+}
+
+/// The paths of the staged files a commit found carry no change, which it dropped from the staged
+/// state: the content and the mode of each are the current revision's.
+#[derive(Default)]
+pub(crate) struct DroppedUnchanged {
+    paths: parking_lot::Mutex<Vec<RelativePath>>,
+}
+
+impl DroppedUnchanged {
+    fn push(&self, path: RelativePath) {
+        self.paths.lock().push(path);
+    }
+
+    /// The paths collected so far, which the collector no longer holds.
+    fn take(&self) -> Vec<RelativePath> {
+        std::mem::take(&mut *self.paths.lock())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths.lock().is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.paths.lock().len()
+    }
 }
 
 /// What a commit of the instance's own tree leaves to the dirty marks it makes again past it,
@@ -6306,6 +6462,7 @@ async fn commit_execute(
     let mut commit_failure = None;
     let mut found = Vec::new();
     let missing = MissingPaths::of(gone.as_deref());
+    let unchanged = gone.as_ref().and_then(|gone| gone.unchanged.clone());
 
     while let Some(file_to_commit) = file_rx.recv().await {
         lore_spawn!(
@@ -6321,6 +6478,7 @@ async fn commit_execute(
                 stats.clone(),
                 tracker.clone(),
                 modified_times.clone(),
+                unchanged.clone(),
             ))
         );
 
@@ -6446,6 +6604,7 @@ fn commit_file(
     stats: Arc<CommitStats>,
     tracker: Arc<lore_storage::write_tracker::WriteTracker>,
     modified_times: Arc<RecordedModifiedTimes>,
+    unchanged: Option<Arc<DroppedUnchanged>>,
 ) -> impl Future<Output = Result<Option<(NodeID, RelativePath)>, CommitError>> {
     async move {
         let block_index = NodeBlock::index(node_id);
@@ -6585,6 +6744,9 @@ fn commit_file(
         } else if node.is_staged() {
             lore_trace!("Reset staged flag on node {} {}", node_id, relative_path);
             state.node_clear_own(&block, node_id, OwnFlags::Change);
+            if let Some(unchanged) = &unchanged {
+                unchanged.push(relative_path.clone());
+            }
         }
 
         if let Some(modified_time) = modified_time {
@@ -8150,11 +8312,13 @@ pub async fn prepare_commit_metadata(
     Ok(Arc::new(metadata))
 }
 
-/// Marks the paths a merge's dirty-tracking carry holds dirty, where its parents are
-/// `merge_parent_self` and `merge_parent_other`; the carry is cleared either way.
+/// Restores the tracking a merge's carry holds, where its parents are `merge_parent_self` and
+/// `merge_parent_other`: the dirty paths are marked dirty and the paths staged as unchanged staged
+/// again; the carry is cleared either way.
 async fn apply_merge_carry(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     merge_parent_self: Hash,
     merge_parent_other: Hash,
 ) -> Result<(), CommitError> {
@@ -8164,18 +8328,13 @@ async fn apply_merge_carry(
         merge_parent_other,
     )
     .await
-    .forward::<CommitError>("Failed reading merge dirty-tracking carry")?;
-    if let Some(paths) = carry
-        && !paths.is_empty()
+    .forward::<CommitError>("Failed reading merge tracking carry")?;
+    if let Some(carried) = carry
+        && !carried.is_empty()
     {
-        crate::file::dirty::dirty_relative_paths_in_operation(
-            operation,
-            repository.clone(),
-            paths,
-            None,
-        )
-        .await
-        .forward::<CommitError>("Failed to apply merge dirty-tracking carry")?;
+        branch::merge::restore_carried_tracking(operation, repository, token, carried)
+            .await
+            .forward::<CommitError>("Failed to apply merge tracking carry")?;
     }
     Ok(())
 }

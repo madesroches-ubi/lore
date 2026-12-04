@@ -794,9 +794,15 @@ Also see: view filter, lazy fetch.
 
 ### Stage
 
-To mark a file or directory for inclusion in the next committed revision (`lore stage`). Staging records the path, not its content, which is read when committing. Staging a directory includes only the files in it already marked dirty.
+To mark a file or directory for inclusion in the next committed revision (`lore stage`). Staging records the path, not its content, which is read when committing. Staging a directory includes only the files in it already marked dirty, or with `--unchanged`, every file in it, which stages the files that have no change as well.
 
-Compare to: unstage.
+Compare to: unstage, staged unchanged.
+
+### Staged unchanged
+
+A staged modification of a file whose content and mode are the current revision's (`lore stage --unchanged`), which `lore status` lists as `M <path> (unchanged)`. It marks a file as being worked on without a change to commit. It stays staged through `lore sync` on the same branch and through `lore commit --unchanged keep`, and `lore commit --unchanged release`, the default, drops it.
+
+Also see: stage, commit.
 
 ### Staged revision
 

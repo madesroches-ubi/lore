@@ -232,6 +232,7 @@ mod tests {
             paths,
             case_change: 0,
             scan: 1,
+            unchanged: 0,
         };
         let result = lore::file::stage(globals.clone(), args, None).await;
         assert_eq!(result, 0, "Failed to stage file");

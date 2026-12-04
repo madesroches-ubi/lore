@@ -7864,17 +7864,17 @@ def _node_addr_in_dump(dump: str, name: str) -> str | None:
 
 
 # ===========================================================================
-# sync REFUSES on a staged state (add / modify / delete x flat / nested)
+# sync on a staged state (add / modify / delete x flat / nested)
+#
+# A sync on the same branch keeps the staged state. It refuses only where the
+# revision it moves to changes a staged path.
 # ===========================================================================
 
 
 @pytest.mark.smoke
-def test_sync_refuses_staged_add_flat(new_lore_repo):
-    """Sync to an earlier revision refuses while a flat add is staged: it raises
-    "Unable to sync when there is a staged state", the stage survives, and the
-    working tree stays on the current revision's content."""
-    from error_types import LoreException
-
+def test_sync_keeps_staged_add_flat(new_lore_repo):
+    """Sync to an earlier revision keeps a flat add staged and moves the
+    working tree to the revision's content."""
     repo: Lore = new_lore_repo()
     commit_base(repo, {"file.txt": "v1\n"})
     rev_v1 = repo.revision_history(offline=True)[0].signature
@@ -7888,10 +7888,7 @@ def test_sync_refuses_staged_add_flat(new_lore_repo):
         f.write("staged add\n")
     repo.stage("staged.txt", offline=True)
 
-    with pytest.raises(
-        LoreException, match="Unable to sync when there is a staged state"
-    ):
-        repo.sync(rev_v1, offline=True)
+    repo.sync(rev_v1, offline=True)
 
     after = get_status_files(repo)
     assert_entry(
@@ -7901,22 +7898,17 @@ def test_sync_refuses_staged_add_flat(new_lore_repo):
         dirty=True,
         staged=True,
         node_type="file",
-        msg="staged add must survive a refused sync",
+        msg="staged add must survive the sync",
     )
-    assert_file_set(
-        after, ["staged.txt"], msg="only the staged add is pending after refusal"
-    )
+    assert_file_set(after, ["staged.txt"], msg="only the staged add is pending")
     with repo.open_file("file.txt", "r") as f:
-        assert f.read() == "v2 longer content\n", (
-            "refused sync must not move the working tree"
-        )
+        assert f.read() == "v1\n", "the sync moves the working tree"
 
 
 @pytest.mark.smoke
 def test_sync_refuses_staged_modify_flat(new_lore_repo):
-    """Sync to an earlier revision refuses while a flat modify is staged: it
-    raises "Unable to sync when there is a staged state", the staged modify
-    survives, and the working tree stays at the current revision."""
+    """Sync to an earlier revision refuses while a staged edit sits on a file
+    the revision changes: the staged modify and its content survive."""
     from error_types import LoreException
 
     repo: Lore = new_lore_repo()
@@ -7932,9 +7924,7 @@ def test_sync_refuses_staged_modify_flat(new_lore_repo):
         f.write("staged edit longer\n")
     repo.stage("mod.txt", offline=True)
 
-    with pytest.raises(
-        LoreException, match="Unable to sync when there is a staged state"
-    ):
+    with pytest.raises(LoreException):
         repo.sync(rev_v1, offline=True)
 
     after = get_status_files(repo)
@@ -7957,12 +7947,9 @@ def test_sync_refuses_staged_modify_flat(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_sync_refuses_staged_delete_flat(new_lore_repo):
-    """Sync to an earlier revision refuses while a flat delete is staged: it
-    raises "Unable to sync when there is a staged state", the staged delete
-    survives, and the deleted file stays removed."""
-    from error_types import LoreException
-
+def test_sync_keeps_staged_delete_flat(new_lore_repo):
+    """Sync to an earlier revision keeps a flat delete staged, and the deleted
+    file stays removed."""
     repo: Lore = new_lore_repo()
     commit_base(repo, {"gone.txt": "v1\n", "keep.txt": "keep\n"})
     rev_v1 = repo.revision_history(offline=True)[0].signature
@@ -7976,10 +7963,7 @@ def test_sync_refuses_staged_delete_flat(new_lore_repo):
     repo.dirty("gone.txt", offline=True)
     repo.stage("gone.txt", offline=True)
 
-    with pytest.raises(
-        LoreException, match="Unable to sync when there is a staged state"
-    ):
-        repo.sync(rev_v1, offline=True)
+    repo.sync(rev_v1, offline=True)
 
     after = get_status_files(repo)
     assert_entry(
@@ -7989,23 +7973,18 @@ def test_sync_refuses_staged_delete_flat(new_lore_repo):
         dirty=True,
         staged=True,
         node_type="file",
-        msg="staged delete must survive a refused sync",
+        msg="staged delete must survive the sync",
     )
-    assert_file_set(
-        after, ["gone.txt"], msg="only the staged delete is pending after refusal"
-    )
+    assert_file_set(after, ["gone.txt"], msg="only the staged delete is pending")
     assert not os.path.exists(repo._fix_path("gone.txt")), (
         "staged-deleted file stays removed"
     )
 
 
 @pytest.mark.smoke
-def test_sync_refuses_staged_add_nested(new_lore_repo):
-    """Sync to an earlier revision refuses while a nested add is staged: it
-    raises "Unable to sync when there is a staged state", the staged nested add
-    survives, and the working tree stays at the current revision."""
-    from error_types import LoreException
-
+def test_sync_keeps_staged_add_nested(new_lore_repo):
+    """Sync to an earlier revision keeps a nested add staged and moves the
+    working tree."""
     repo: Lore = new_lore_repo()
     commit_base(repo, {"file.txt": "v1\n"})
     rev_v1 = repo.revision_history(offline=True)[0].signature
@@ -8020,10 +7999,7 @@ def test_sync_refuses_staged_add_nested(new_lore_repo):
         f.write("nested staged add\n")
     repo.stage("nested/sub/leaf.txt", offline=True)
 
-    with pytest.raises(
-        LoreException, match="Unable to sync when there is a staged state"
-    ):
-        repo.sync(rev_v1, offline=True)
+    repo.sync(rev_v1, offline=True)
 
     after = get_status_files(repo)
     assert_entry(
@@ -8033,30 +8009,27 @@ def test_sync_refuses_staged_add_nested(new_lore_repo):
         dirty=True,
         staged=True,
         node_type="file",
-        msg="nested staged add must survive a refused sync",
+        msg="nested staged add must survive the sync",
     )
     assert_file_set(
         after, ["nested/sub/leaf.txt"], msg="only the nested staged add is pending"
     )
     with repo.open_file("file.txt", "r") as f:
-        assert f.read() == "v2 longer content\n", (
-            "refused sync must not move the working tree"
-        )
+        assert f.read() == "v1\n", "the sync moves the working tree"
 
 
 @pytest.mark.smoke
 def test_sync_refuses_staged_modify_nested(new_lore_repo):
-    """Sync to an earlier revision refuses while a nested modify is staged: it
-    raises "Unable to sync when there is a staged state", the staged nested
-    modify survives, and its edited content stays on disk."""
+    """Sync to an earlier revision refuses while a nested staged edit sits on a
+    file the revision changes: the staged modify and its content survive."""
     from error_types import LoreException
 
     repo: Lore = new_lore_repo()
     commit_base(repo, {"a/b/deep.txt": "v1\n", "top.txt": "top\n"})
     rev_v1 = repo.revision_history(offline=True)[0].signature
 
-    with repo.open_file("top.txt", "w+") as f:
-        f.write("top v2 longer\n")
+    with repo.open_file("a/b/deep.txt", "w+") as f:
+        f.write("deep v2 longer\n")
     repo.stage(scan=True, offline=True)
     repo.commit("v2", offline=True)
 
@@ -8064,9 +8037,7 @@ def test_sync_refuses_staged_modify_nested(new_lore_repo):
         f.write("deep staged edit longer\n")
     repo.stage("a/b/deep.txt", offline=True)
 
-    with pytest.raises(
-        LoreException, match="Unable to sync when there is a staged state"
-    ):
+    with pytest.raises(LoreException):
         repo.sync(rev_v1, offline=True)
 
     after = get_status_files(repo)
@@ -8089,12 +8060,9 @@ def test_sync_refuses_staged_modify_nested(new_lore_repo):
 
 
 @pytest.mark.smoke
-def test_sync_refuses_staged_delete_nested(new_lore_repo):
-    """Sync to an earlier revision refuses while a nested delete is staged: it
-    raises "Unable to sync when there is a staged state", the staged nested
-    delete survives, and the deleted leaf stays removed."""
-    from error_types import LoreException
-
+def test_sync_keeps_staged_delete_nested(new_lore_repo):
+    """Sync to an earlier revision keeps a nested delete staged, and the
+    deleted leaf stays removed."""
     repo: Lore = new_lore_repo()
     commit_base(repo, {"a/b/gone.txt": "v1\n", "top.txt": "top\n"})
     rev_v1 = repo.revision_history(offline=True)[0].signature
@@ -8108,10 +8076,7 @@ def test_sync_refuses_staged_delete_nested(new_lore_repo):
     repo.dirty("a/b/gone.txt", offline=True)
     repo.stage("a/b/gone.txt", offline=True)
 
-    with pytest.raises(
-        LoreException, match="Unable to sync when there is a staged state"
-    ):
-        repo.sync(rev_v1, offline=True)
+    repo.sync(rev_v1, offline=True)
 
     after = get_status_files(repo)
     assert_entry(
@@ -8121,7 +8086,7 @@ def test_sync_refuses_staged_delete_nested(new_lore_repo):
         dirty=True,
         staged=True,
         node_type="file",
-        msg="nested staged delete must survive a refused sync",
+        msg="nested staged delete must survive the sync",
     )
     assert_file_set(
         after, ["a/b/gone.txt"], msg="only the nested staged delete is pending"

@@ -961,7 +961,9 @@ async fn a_commit_completes_where_marking_a_merges_dirty_changes_fails() {
             instance.repository.clone(),
             first.revision(),
             Hash::default(),
-            &[relative_path("new.txt")],
+            &[lore_revision::merge_carry::CarriedPath::dirty(
+                relative_path("new.txt"),
+            )],
         )
         .await
         .expect("the carry is stored");
@@ -983,6 +985,59 @@ async fn a_commit_completes_where_marking_a_merges_dirty_changes_fails() {
             .await
             .expect("the carry reads");
         assert!(carry.is_none(), "the carry is left");
+    })
+    .await;
+}
+
+/// A merge's carry keeps the kind of each path it holds: the dirty ones are marked dirty again and
+/// the staged unchanged ones staged again, and matching the merge's parents hands both back and
+/// clears the carry.
+#[tokio::test]
+async fn a_merge_carry_keeps_the_kind_of_each_path() {
+    use lore_revision::merge_carry::CarriedPath;
+    use lore_revision::merge_carry::CarryKind;
+
+    with_instance(|instance| async move {
+        let first = committed(&instance, &["a.txt", "b.txt"]).await;
+        let other = Hash::from([7u8; 32]);
+        lore_revision::merge_carry::store(
+            instance.repository.clone(),
+            first.revision(),
+            other,
+            &[
+                CarriedPath::dirty(relative_path("a.txt")),
+                CarriedPath::staged_unchanged(relative_path("b.txt")),
+            ],
+        )
+        .await
+        .expect("the carry is stored");
+
+        let held = lore_revision::merge_carry::load(instance.repository.clone())
+            .await
+            .expect("the carry reads")
+            .expect("the carry is held");
+        assert_eq!(held.paths.len(), 2);
+        assert_eq!(held.paths[0].kind, CarryKind::Dirty);
+        assert_eq!(held.paths[1].kind, CarryKind::StagedUnchanged);
+
+        let taken = lore_revision::merge_carry::take_matching(
+            instance.repository.clone(),
+            other,
+            first.revision(),
+        )
+        .await
+        .expect("the carry is taken")
+        .expect("the parents match");
+        let (dirty, staged) = lore_revision::merge_carry::split_by_kind(taken);
+        assert_eq!(dirty, vec![relative_path("a.txt")]);
+        assert_eq!(staged, vec![relative_path("b.txt")]);
+        assert!(
+            lore_revision::merge_carry::load(instance.repository.clone())
+                .await
+                .expect("the carry reads")
+                .is_none(),
+            "taking the carry clears it"
+        );
     })
     .await;
 }

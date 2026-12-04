@@ -162,6 +162,7 @@ mod tests {
                     file_id: None,
                     no_children: false,
                     scan: true,
+                    unchanged: false,
                 },
             )
             .await

@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: 2026 Epic Games, Inc.
+// SPDX-License-Identifier: MIT
+//! What a staged state carries across a change of the current revision: the staged paths it
+//! holds, how each stands against the revision a sync moves to, and their staging again on top of
+//! that revision.
+
+use std::sync::Arc;
+
+use lore_base::lore_warn;
+use lore_error_set::prelude::*;
+
+use super::Node;
+use super::State;
+use super::StateError;
+use crate::change::FileAction;
+use crate::filter::FilterMode;
+use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::interface::LoreArray;
+use crate::interface::LoreString;
+use crate::lore::Hash;
+use crate::node::ROOT_NODE;
+use crate::repository::RepositoryContext;
+use crate::repository::RepositoryWriteToken;
+use crate::stage::StageOptions;
+use crate::util::path::RelativePath;
+
+/// What a staged state holds at a path.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum StagedKind {
+    /// A modification of a file, of its content, its mode, or neither.
+    Modify,
+    /// A file added, or copied from another path.
+    Add,
+    /// A directory added, whose files are staged apart.
+    AddDirectory,
+    /// A file or a directory deleted.
+    Delete,
+    /// A file or a directory moved from the path `from`.
+    Move { from: RelativePath },
+    /// A change a carry does not re-create: a link, a merge, a conflict.
+    Unsupported,
+}
+
+/// A change a staged state holds at `path`, which a carry stages again.
+#[derive(Clone, Debug)]
+pub(crate) struct StagedPath {
+    pub path: RelativePath,
+    pub kind: StagedKind,
+}
+
+/// The staged changes `staged` holds against its first parent, the revision it is staged on,
+/// ordered by path so that a directory comes before what is below it.
+///
+/// A path below a deleted or moved directory is left out: the change to the directory carries it.
+/// A directory that only holds staged files carries nothing of its own.
+pub(crate) async fn collect_staged_paths(
+    repository: &Arc<RepositoryContext>,
+    staged: &Arc<State>,
+) -> Result<Vec<StagedPath>, StateError> {
+    let current = State::deserialize(repository.clone(), staged.parent_self()).await?;
+    let changes = super::diff_collect(
+        repository.clone(),
+        current,
+        repository.clone(),
+        staged.clone(),
+        None,
+        FilterMode::CHANGES,
+    )
+    .await?;
+
+    let mut carried: Vec<StagedPath> = Vec::new();
+    let mut covered: Vec<RelativePath> = Vec::new();
+    for change in changes.iter().filter(|change| change.flags.is_stage()) {
+        let path = change.path().clone();
+        if covered
+            .iter()
+            .any(|directory| path.is_below_ignore_case(directory))
+        {
+            continue;
+        }
+        let side = change.resolved_side();
+        let directory = side.flags.is_directory();
+        let kind = if side.is_link()
+            || change.from.is_link()
+            || change.flags.is_merge()
+            || change.flags.is_conflict()
+        {
+            StagedKind::Unsupported
+        } else {
+            match change.action {
+                FileAction::Keep if directory => continue,
+                FileAction::Keep => StagedKind::Modify,
+                FileAction::Add | FileAction::Copy if directory => StagedKind::AddDirectory,
+                FileAction::Add | FileAction::Copy => StagedKind::Add,
+                FileAction::Delete => StagedKind::Delete,
+                FileAction::Move => match change.move_source() {
+                    Some(from) => StagedKind::Move { from: from.clone() },
+                    None => StagedKind::Unsupported,
+                },
+                FileAction::Graft => StagedKind::Unsupported,
+            }
+        };
+        if directory && matches!(kind, StagedKind::Delete | StagedKind::Move { .. }) {
+            covered.push(path.clone());
+        }
+        carried.push(StagedPath { path, kind });
+    }
+    Ok(carried)
+}
+
+/// How the revision a sync moves to holds a path the current revision holds, or holds not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IncomingChange {
+    /// The two revisions hold the same at the path, or nothing at it.
+    None,
+    /// The target revision holds a node there, the current revision none.
+    Added,
+    /// The target revision holds no node there, the current revision one.
+    Deleted,
+    /// Both hold a node there, with another content or another mode.
+    Modified,
+}
+
+/// How `target` holds `path` against `current`, for a path that names a file.
+pub(crate) async fn incoming_change(
+    repository: &Arc<RepositoryContext>,
+    current: &Arc<State>,
+    target: &Arc<State>,
+    path: &RelativePath,
+) -> Result<IncomingChange, StateError> {
+    let held = node_at(repository, current, path).await?;
+    let incoming = node_at(repository, target, path).await?;
+    Ok(match (held, incoming) {
+        (None, None) => IncomingChange::None,
+        (None, Some(_)) => IncomingChange::Added,
+        (Some(_), None) => IncomingChange::Deleted,
+        (Some(held), Some(incoming)) => {
+            if held.is_directory() && incoming.is_directory() {
+                IncomingChange::None
+            } else if held.is_file() != incoming.is_file()
+                || held.address.hash != incoming.address.hash
+                || crate::util::fs::mode_changed(held.mode, incoming.mode)
+            {
+                IncomingChange::Modified
+            } else {
+                IncomingChange::None
+            }
+        }
+    })
+}
+
+/// The node `state` holds at `path`, `None` where it holds none.
+pub(crate) async fn node_at(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    path: &RelativePath,
+) -> Result<Option<Node>, StateError> {
+    let Some(held) = state
+        .locate_held_node_below_if_present(repository.clone(), ROOT_NODE, path.as_str())
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(held.read().await?))
+}
+
+/// Stages `carried` again into `state`, the state staged on `state_current`, and answers the
+/// signature of the staged state. Neither stores an anchor, which the caller does once.
+///
+/// A move is staged first, since a stage takes paths alone, and its destination is staged after
+/// it. A file staged as unchanged stays staged as such: every path is staged with the unchanged
+/// option, which leaves a file with a change as the stage of a changed file does. A staged delete
+/// of a path `state_current` holds no more is dropped, nothing being left to delete.
+///
+/// A path that cannot be staged again is reported and skipped: the revision it stands against has
+/// been realized already, and a sync that failed here would leave the working tree on it.
+pub(crate) async fn restage_carried(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    operation: &Arc<InstanceOperationImpl>,
+    state_current: &Arc<State>,
+    state: &Arc<State>,
+    carried: &[StagedPath],
+) -> Result<Hash, StateError> {
+    let current_revision = state_current.revision();
+    let options = StageOptions {
+        unchanged: true,
+        ..Default::default()
+    };
+
+    for staged in carried {
+        let StagedKind::Move { from } = &staged.kind else {
+            continue;
+        };
+        if let Err(err) = crate::file::stage::stage_move_into(
+            repository,
+            (current_revision, state),
+            Some(operation),
+            (from, &staged.path),
+            options,
+        )
+        .await
+        {
+            lore_warn!(
+                "Failed to keep the move of {from} to {} staged: {err}",
+                staged.path
+            );
+        }
+    }
+
+    for staged in carried {
+        let options = match staged.kind {
+            StagedKind::Move { .. } | StagedKind::Modify | StagedKind::Add => options,
+            StagedKind::AddDirectory => StageOptions {
+                no_children: true,
+                ..options
+            },
+            StagedKind::Delete => {
+                if node_at(repository, state_current, &staged.path)
+                    .await?
+                    .is_none()
+                {
+                    continue;
+                }
+                options
+            }
+            StagedKind::Unsupported => continue,
+        };
+        let place = |err: &dyn std::fmt::Display| {
+            StateError::internal(format!(
+                "Failed to place {} in the working tree: {err}",
+                staged.path
+            ))
+        };
+        let root = repository.require_path().map_err(|err| place(&err))?;
+        let path = staged
+            .path
+            .to_absolute_path(root)
+            .map_err(|err| place(&err))?;
+        let paths = LoreArray::from_vec(vec![LoreString::from(path.to_string_lossy().as_ref())]);
+        if let Err(err) = crate::file::stage::stage_carried(
+            repository.clone(),
+            token,
+            crate::file::stage::CarriedStage {
+                operation,
+                state_current: state_current.clone(),
+                state: state.clone(),
+            },
+            paths,
+            options,
+        )
+        .await
+        {
+            lore_warn!("Failed to keep {} staged: {err}", staged.path);
+        }
+    }
+
+    state.reparent_onto(current_revision);
+    state.serialize(repository.clone(), token).await
+}
+
+/// Stages the files at `paths` again as unchanged, on top of the staged anchor the instance holds,
+/// and stores the anchor. A path the current revision holds no file at is left out, there being
+/// nothing to stage unchanged.
+///
+/// For a commit that leaves unchanged files staged, and a merge that carried them.
+pub(crate) async fn restage_unchanged(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    operation: &Arc<InstanceOperationImpl>,
+    paths: Vec<RelativePath>,
+) -> Result<(), StateError> {
+    let (state_current, state_staged, _branch) =
+        State::deserialize_current_and_staged(repository.clone()).await?;
+    let current_revision = state_current.revision();
+    let state = match state_staged {
+        Some(state) => state,
+        None => State::deserialize(repository.clone(), current_revision).await?,
+    };
+    let mut carried = Vec::with_capacity(paths.len());
+    for path in paths {
+        if node_at(repository, &state_current, &path)
+            .await?
+            .is_some_and(|node| node.is_file())
+        {
+            carried.push(StagedPath {
+                path,
+                kind: StagedKind::Modify,
+            });
+        }
+    }
+    if carried.is_empty() {
+        return Ok(());
+    }
+    let signature = restage_carried(
+        repository,
+        token,
+        operation,
+        &state_current,
+        &state,
+        &carried,
+    )
+    .await?;
+    if signature != current_revision && !crate::lore::execution_context().globals().dry_run() {
+        crate::instance::store_staged_anchor(repository, signature)
+            .await
+            .forward::<StateError>("Failed to serialize staged anchor")?;
+    }
+    Ok(())
+}

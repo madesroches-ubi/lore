@@ -2388,6 +2388,7 @@ class Lore:
         case: str | None = None,
         targets: str | None = None,
         scan: bool = False,
+        unchanged: bool = False,
         relative_paths: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
@@ -2397,7 +2398,8 @@ class Lore:
             + paths
             + (["--case", case] if case else [])
             + (["--targets", targets] if targets else [])
-            + (["--scan"] if scan else []),
+            + (["--scan"] if scan else [])
+            + (["--unchanged"] if unchanged else []),
             **kwargs,
         )
 
@@ -2583,6 +2585,7 @@ class Lore:
         link_messages: dict[str, str] | None = None,
         layer: str | None = None,
         layer_messages: dict[str, str] | None = None,
+        unchanged: str | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         if message is None:
@@ -2597,6 +2600,7 @@ class Lore:
             + (["--link", link] if link else [])
             + _link_message_args(link_messages)
             + (["--layer", layer] if layer else [])
+            + (["--unchanged", unchanged] if unchanged else [])
             + layer_args,
             **kwargs,
         )

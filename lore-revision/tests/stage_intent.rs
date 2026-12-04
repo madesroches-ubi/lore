@@ -216,6 +216,7 @@ mod tests {
                 link: None,
                 layer_messages: std::collections::HashMap::new(),
                 layer: None,
+                unchanged: lore_revision::commit::CommitUnchanged::Release,
             },
         )
         .await
@@ -1142,6 +1143,7 @@ mod tests {
                         link: None,
                         layer_messages: std::collections::HashMap::new(),
                         layer: None,
+                        unchanged: lore_revision::commit::CommitUnchanged::Release,
                     },
                 )
                 .await
@@ -1206,6 +1208,7 @@ mod tests {
                 link: None,
                 layer_messages: std::collections::HashMap::new(),
                 layer: None,
+                unchanged: lore_revision::commit::CommitUnchanged::Release,
             },
         )
         .await

@@ -325,8 +325,13 @@ pub struct StageOptions {
     /// directories currently marked dirty in the repository state. When
     /// `true`, directory paths are walked recursively on the filesystem and
     /// every file is reconciled, ignoring the dirty flags. A forced stage walks
-    /// them whatever this holds.
+    /// them whatever this holds, and so does a stage that stages unchanged
+    /// files.
     pub scan: bool,
+    /// Stage a file whose content and mode match its node, as a modification
+    /// that carries no change. A directory is never staged this way, and the
+    /// view and ignore filters still apply.
+    pub unchanged: bool,
 }
 
 /// Process links that need reserialization after staging operations
@@ -5552,6 +5557,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
 
         if maybe_content_modified
             || force
+            || (options.unchanged && !info.is_dir())
             || options.node_flags.contains(NodeFlags::StagedMerge)
             || node.is_staged_merge_unresolved()
         {
@@ -7164,6 +7170,7 @@ async fn stage_from_parent_revision_in_operation(
                 file_id: Some(node_staged.address.context),
                 no_children: false,
                 scan: true,
+                unchanged: false,
             };
 
             // Check if conflict files exist before any work is done, so we can
@@ -7823,6 +7830,7 @@ async fn stage_link_groups(
                 file_id: Some(node_staged.address.context),
                 no_children: false,
                 scan: true,
+                unchanged: false,
             };
 
             // Mirror `stage_from_parent_revision`: realize the chosen

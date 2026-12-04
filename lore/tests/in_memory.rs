@@ -78,6 +78,7 @@ mod tests {
             paths: LoreArray::from_vec(vec![LoreString::from(&file_path)]),
             case_change: 0,
             scan: 1,
+            unchanged: 0,
         };
         let result = lore::file::stage(globals.clone(), args, None).await;
         assert_eq!(result, 0, "Failed to stage file");
@@ -171,6 +172,7 @@ mod tests {
             paths: LoreArray::from_vec(vec![LoreString::from(&file_path)]),
             case_change: 0,
             scan: 1,
+            unchanged: 0,
         };
         let result = lore::file::stage(globals.clone(), args, None).await;
         assert_eq!(result, 0, "Failed to stage file");
@@ -257,6 +259,7 @@ mod tests {
             paths: LoreArray::from_vec(file_paths),
             case_change: 0,
             scan: 1,
+            unchanged: 0,
         };
         let result = lore::file::stage(globals.clone(), args, None).await;
         assert_eq!(result, 0, "Failed to stage files");

@@ -1,22 +1,25 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 //
-//! Carry blob for forwarding dirty-only tracking across a `branch merge`.
+//! Carry blob for forwarding dirty-only tracking and staged unchanged files across a `branch
+//! merge`.
 //!
-//! `merge start` refuses to run when the staged state holds actually-staged
-//! nodes, but tolerates dirty-only tracking. To preserve that tracking the
-//! caller snapshots the dirty paths and stashes them — together with the two
-//! revisions about to be merged — under a dedicated mutable-store key. The
-//! merge then proceeds with a pruned staged state (so its merkle tree is
-//! clean, same invariant as `commit`).
+//! `merge start` refuses to run when the staged state holds staged nodes that
+//! carry a change, but tolerates dirty-only tracking and files staged as
+//! unchanged. To preserve them the caller snapshots their paths and stashes
+//! them — together with the two revisions about to be merged — under a
+//! dedicated mutable-store key, each path with the [`CarryKind`] that says how
+//! it is restored. The merge then proceeds with a pruned staged state (so its
+//! merkle tree is clean, same invariant as `commit`).
 //!
 //! Whenever a commit completes, [`take_matching`] consults the carry. If the
 //! revisions stored in the blob match the committed state's parents, the
-//! paths are returned to be replayed via `file::dirty::dirty_relative_paths`
-//! against the freshly committed revision — rebuilding the dirty tracking on
-//! top of the merge. The carry is always cleared on commit; `merge abort`
-//! also clears it. `merge restart` does nothing — the carry persists across
-//! restarts because the merge parents haven't changed.
+//! paths are returned to be replayed against the freshly committed revision:
+//! dirty ones via `file::dirty::dirty_relative_paths`, staged unchanged ones
+//! staged again as unchanged — rebuilding the tracking on top of the merge.
+//! The carry is always cleared on commit; `merge abort` restores the same
+//! tracking and also clears it. `merge restart` does nothing — the carry
+//! persists across restarts because the merge parents haven't changed.
 
 use std::sync::Arc;
 
@@ -44,7 +47,72 @@ const MERGE_DIRTY_TRACKING: &str = "merge-dirty-tracking";
 
 /// Magic + version on the immutable blob.
 const BLOB_MAGIC: u32 = u32::from_le_bytes(*b"MDTB");
-const BLOB_VERSION: u32 = 1;
+const BLOB_VERSION: u32 = 2;
+
+/// The version of a blob that holds paths alone, every one of them dirty.
+const BLOB_VERSION_DIRTY_ONLY: u32 = 1;
+
+/// How a carried path is restored once the merge is committed or aborted.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CarryKind {
+    /// Marked dirty again.
+    Dirty,
+    /// Staged again as a file that carries no change.
+    StagedUnchanged,
+}
+
+impl CarryKind {
+    fn to_byte(self) -> u8 {
+        match self {
+            CarryKind::Dirty => 0,
+            CarryKind::StagedUnchanged => 1,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(CarryKind::Dirty),
+            1 => Some(CarryKind::StagedUnchanged),
+            _ => None,
+        }
+    }
+}
+
+/// A path a merge carries, and how it is restored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarriedPath {
+    pub path: RelativePath,
+    pub kind: CarryKind,
+}
+
+impl CarriedPath {
+    pub fn dirty(path: RelativePath) -> Self {
+        Self {
+            path,
+            kind: CarryKind::Dirty,
+        }
+    }
+
+    pub fn staged_unchanged(path: RelativePath) -> Self {
+        Self {
+            path,
+            kind: CarryKind::StagedUnchanged,
+        }
+    }
+}
+
+/// The paths of `carried` to mark dirty, and those to stage again as unchanged.
+pub fn split_by_kind(carried: Vec<CarriedPath>) -> (Vec<RelativePath>, Vec<RelativePath>) {
+    let mut dirty = Vec::new();
+    let mut staged = Vec::new();
+    for CarriedPath { path, kind } in carried {
+        match kind {
+            CarryKind::Dirty => dirty.push(path),
+            CarryKind::StagedUnchanged => staged.push(path),
+        }
+    }
+    (dirty, staged)
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, IntoBytes, FromBytes, Immutable)]
@@ -62,7 +130,7 @@ struct BlobHeader {
 pub struct MergeCarry {
     pub parent_self: Hash,
     pub parent_other: Hash,
-    pub paths: Vec<RelativePath>,
+    pub paths: Vec<CarriedPath>,
 }
 
 fn carry_key(repository: &RepositoryContext) -> (Hash, KeyType) {
@@ -76,7 +144,7 @@ pub async fn store(
     repository: Arc<RepositoryContext>,
     parent_self: Hash,
     parent_other: Hash,
-    paths: &[RelativePath],
+    paths: &[CarriedPath],
 ) -> Result<(), UnhandledError> {
     let header = BlobHeader {
         magic: BLOB_MAGIC,
@@ -87,13 +155,14 @@ pub async fn store(
         reserved: 0,
     };
 
-    let path_bytes_total: usize = paths.iter().map(|p| 4 + p.as_str().len()).sum();
+    let path_bytes_total: usize = paths.iter().map(|p| 5 + p.path.as_str().len()).sum();
     let mut bytes = Vec::with_capacity(size_of::<BlobHeader>() + path_bytes_total);
     bytes.extend_from_slice(header.as_bytes());
-    for path in paths {
-        let s = path.as_str();
+    for carried in paths {
+        let s = carried.path.as_str();
         let len = s.len() as u32;
         bytes.extend_from_slice(len.as_bytes());
+        bytes.push(carried.kind.to_byte());
         bytes.extend_from_slice(s.as_bytes());
     }
 
@@ -118,7 +187,7 @@ pub async fn store(
         .forward_any::<UnhandledError>("Failed to store merge dirty-tracking key")?;
 
     lore_debug!(
-        "Stored merge dirty-tracking carry: {} paths, parents {} / {}",
+        "Stored merge tracking carry: {} paths, parents {} / {}",
         paths.len(),
         parent_self,
         parent_other,
@@ -165,12 +234,17 @@ pub async fn load(
     let Ok(header) = BlobHeader::read_from_bytes(&raw[..header_size]) else {
         return Ok(None);
     };
-    if header.magic != BLOB_MAGIC || header.version != BLOB_VERSION {
+    let has_kinds = match header.version {
+        BLOB_VERSION => true,
+        BLOB_VERSION_DIRTY_ONLY => false,
+        _ => return Ok(None),
+    };
+    if header.magic != BLOB_MAGIC {
         return Ok(None);
     }
 
     let mut cursor = header_size;
-    let mut paths: Vec<RelativePath> = Vec::with_capacity(header.path_count as usize);
+    let mut paths: Vec<CarriedPath> = Vec::with_capacity(header.path_count as usize);
     for _ in 0..header.path_count {
         if cursor + 4 > raw.len() {
             return Ok(None);
@@ -179,14 +253,23 @@ pub async fn load(
         len_bytes.copy_from_slice(&raw[cursor..cursor + 4]);
         let len = u32::from_le_bytes(len_bytes) as usize;
         cursor += 4;
+        let kind = if has_kinds {
+            let Some(kind) = raw.get(cursor).copied().and_then(CarryKind::from_byte) else {
+                return Ok(None);
+            };
+            cursor += 1;
+            kind
+        } else {
+            CarryKind::Dirty
+        };
         if cursor + len > raw.len() {
             return Ok(None);
         }
         let Ok(s) = std::str::from_utf8(&raw[cursor..cursor + len]) else {
             return Ok(None);
         };
-        if let Ok(rp) = RelativePath::new_from_initial_path(s) {
-            paths.push(rp);
+        if let Ok(path) = RelativePath::new_from_initial_path(s) {
+            paths.push(CarriedPath { path, kind });
         }
         cursor += len;
     }
@@ -219,7 +302,7 @@ pub async fn take_matching(
     repository: Arc<RepositoryContext>,
     new_parent_self: Hash,
     new_parent_other: Hash,
-) -> Result<Option<Vec<RelativePath>>, UnhandledError> {
+) -> Result<Option<Vec<CarriedPath>>, UnhandledError> {
     let Some(carry) = load(repository.clone()).await? else {
         return Ok(None);
     };
@@ -231,7 +314,7 @@ pub async fn take_matching(
         (want[0] == have[0] && want[1] == have[1]) || (want[0] == have[1] && want[1] == have[0]);
     if !matches {
         lore_debug!(
-            "Merge dirty-tracking carry parents {} / {} do not match commit parents {} / {} — discarding",
+            "Merge tracking carry parents {} / {} do not match commit parents {} / {} — discarding",
             carry.parent_self,
             carry.parent_other,
             new_parent_self,

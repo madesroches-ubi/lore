@@ -244,6 +244,7 @@ pub(crate) async fn revert(
             link: None,
             layer_messages: std::collections::HashMap::new(),
             layer: None,
+            unchanged: crate::commit::CommitUnchanged::Release,
         };
 
         commit::commit_boxed(repository.clone(), token, commit_options)

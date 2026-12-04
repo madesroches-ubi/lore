@@ -40,6 +40,7 @@ use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_error;
 use crate::lore_info;
 use crate::lore_trace;
 use crate::progress::DiscoveryStats;
@@ -596,10 +597,13 @@ pub(crate) async fn sync(
     let force = execution_context().globals().force();
     let mut location = LoreBranchLocation::Local;
 
-    // Reject a sync that would discard an actually-staged change; dirty-only
-    // tracking is carried forward by rebase_staged_anchor below. --force and
-    // --reset intentionally discard the staged state instead.
-    if !force
+    // The staged state a sync on the current branch carries along, which it carries as
+    // `rebase_staged_anchor` does below, dirty-only tracking included. A sync that changes the view
+    // refuses it, since realizing the view deletes a file leaving it that is not modified, which a
+    // file staged as unchanged is not, and the carry drops the paths the new view excludes: the
+    // staged work would be lost without a word. --force and --reset intentionally discard the
+    // staged state instead.
+    let staged_state = if !force
         && !options.reset
         && let Some(staged_revision) = crate::instance::load_staged_revision(&repository)
             .await
@@ -616,12 +620,16 @@ pub(crate) async fn sync(
             .await
             .forward::<SyncError>("Failed to check staged nodes")?
         {
-            return Err(InvalidArguments {
-                reason: "Unable to sync when there is a staged state".into(),
+            if view_change {
+                return Err(staged_state_refused());
             }
-            .into());
+            Some(state_staged)
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
 
     // Resolved before anything is read for a branch, since a specifier binding
     // the revision to a branch names the branch being synced to.
@@ -863,6 +871,37 @@ pub(crate) async fn sync(
         .filter(|branch| !branch.is_zero())
         .is_some_and(|branch| branch != anchor_branch);
 
+    // A staged state stays staged on the branch it is staged on only: a lock is held per branch,
+    // and a merge result belongs to the merge it is the result of. Decided here, where the
+    // revision and its branch are known, before anything of the sync is carried out.
+    let staged_paths = match &staged_state {
+        Some(state_staged) => {
+            if state_staged.is_merge_or_cherry_pick_or_revert()
+                || sync_leaves_branch(
+                    &repository,
+                    requested_branch,
+                    &state_target,
+                    anchor_branch,
+                    revision,
+                )
+                .await
+            {
+                return Err(staged_state_refused());
+            }
+            let staged_paths = state::staged_carry::collect_staged_paths(&repository, state_staged)
+                .await
+                .forward::<SyncError>("Failed to collect the staged paths")?;
+            if staged_paths
+                .iter()
+                .any(|staged| staged.kind == state::staged_carry::StagedKind::Unsupported)
+            {
+                return Err(staged_state_refused());
+            }
+            Some(staged_paths)
+        }
+        None => None,
+    };
+
     // A view change has work to do at a standing revision, which is the shape of it a user asks
     // for most: the tree is materialized from the same revision through a different view.
     if revision == current_revision && !force && !options.reset && !moves_branch && !view_change {
@@ -925,6 +964,16 @@ pub(crate) async fn sync(
                 .into());
             }
 
+            if let Some(staged_paths) = &staged_paths {
+                refuse_staged_for_diverged_merge(
+                    &repository,
+                    staged_paths,
+                    (&state_current, &state_target),
+                    current_branch,
+                )
+                .await?;
+            }
+
             lore_info!("Remote and local branch have diverged, performing merge",);
             let merge_options = merge::MergeStartOptions {
                 message: String::new(),
@@ -972,6 +1021,16 @@ pub(crate) async fn sync(
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
     with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
+        if let Some(staged_paths) = &staged_paths {
+            refuse_staged_paths_the_revision_changes(
+                &repository,
+                &operation,
+                (&state_current, &state_target),
+                staged_paths,
+                options.forward_changes,
+            )
+            .await?;
+        }
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
             let _ = cache_state.cache_fragments(cache_repository, false).await;
@@ -1007,35 +1066,17 @@ pub(crate) async fn sync(
         if !execution_context().globals().dry_run() {
             // If the target revision is taken on a different branch, update the
             // current branch. This allows sync to transparently switch branches.
-            let synced_branch = match requested_branch.filter(|branch| !branch.is_zero()) {
-                Some(branch) => branch,
-                None => state_synced
-                    .revision_metadata(repository.clone())
-                    .await
-                    .ok()
-                    .map(|m| m.branch)
-                    .filter(|b| !b.is_zero())
-                    .unwrap_or(anchor_branch),
-            };
-            if synced_branch != anchor_branch {
-                // The revision the current branch was created at belongs to the
-                // branch it was created from, and the current branch holds it too,
-                // so it is no reason on its own to leave. Naming that branch resolves
-                // the revision onto it instead, which never reaches here.
-                let is_branch_point = branch::metadata(repository.clone(), anchor_branch)
-                    .await
-                    .ok()
-                    .map(|m| branch::stack(&m))
-                    .is_some_and(|stack| stack.first().is_some_and(|bp| bp.revision == revision));
-                if !is_branch_point {
-                    // Warn if another instance has the target branch checked out
-                    crate::instance::warn_branch_multiple_instance(&repository, synced_branch)
-                        .await;
+            let synced_branch =
+                synced_branch_of(&repository, requested_branch, &state_synced, anchor_branch).await;
+            if synced_branch != anchor_branch
+                && !is_branch_point(&repository, anchor_branch, revision).await
+            {
+                // Warn if another instance has the target branch checked out
+                crate::instance::warn_branch_multiple_instance(&repository, synced_branch).await;
 
-                    crate::instance::store_current_anchor_branch(&repository, synced_branch)
-                        .await
-                        .forward::<SyncError>("Failed to serialize current revision anchor")?;
-                }
+                crate::instance::store_current_anchor_branch(&repository, synced_branch)
+                    .await
+                    .forward::<SyncError>("Failed to serialize current revision anchor")?;
             }
             crate::instance::store_current_anchor(&repository, revision)
                 .await
@@ -1049,6 +1090,7 @@ pub(crate) async fn sync(
                 revision,
                 force && !view_change,
                 true,
+                (!force && !options.reset).then_some(token),
             )
             .await
             .forward::<SyncError>("Failed to rebase staged anchor")?;
@@ -1082,6 +1124,195 @@ pub(crate) async fn sync(
     })
     .send();
 
+    Ok(())
+}
+
+/// The branch a sync to `state_synced` leaves the instance on: the branch the revision was asked
+/// for on, else the branch the revision was taken on, else the one the instance is on.
+async fn synced_branch_of(
+    repository: &Arc<RepositoryContext>,
+    requested_branch: Option<BranchId>,
+    state_synced: &Arc<State>,
+    anchor_branch: BranchId,
+) -> BranchId {
+    match requested_branch.filter(|branch| !branch.is_zero()) {
+        Some(branch) => branch,
+        None => state_synced
+            .revision_metadata(repository.clone())
+            .await
+            .ok()
+            .map(|m| m.branch)
+            .filter(|b| !b.is_zero())
+            .unwrap_or(anchor_branch),
+    }
+}
+
+/// Whether `revision` is the one the branch `anchor_branch` was created at. It belongs to the
+/// branch it was created from, and the current branch holds it too, so it is no reason on its own
+/// to leave. Naming that branch resolves the revision onto it instead, which never reaches a sync
+/// that leaves.
+async fn is_branch_point(
+    repository: &Arc<RepositoryContext>,
+    anchor_branch: BranchId,
+    revision: Hash,
+) -> bool {
+    branch::metadata(repository.clone(), anchor_branch)
+        .await
+        .ok()
+        .map(|m| branch::stack(&m))
+        .is_some_and(|stack| stack.first().is_some_and(|bp| bp.revision == revision))
+}
+
+/// Whether a sync to `state_target` leaves the branch the instance is on, `anchor_branch`, for
+/// another.
+async fn sync_leaves_branch(
+    repository: &Arc<RepositoryContext>,
+    requested_branch: Option<BranchId>,
+    state_target: &Arc<State>,
+    anchor_branch: BranchId,
+    revision: Hash,
+) -> bool {
+    synced_branch_of(repository, requested_branch, state_target, anchor_branch).await
+        != anchor_branch
+        && !is_branch_point(repository, anchor_branch, revision).await
+}
+
+/// The refusal of a sync that cannot carry the staged state it finds.
+fn staged_state_refused() -> SyncError {
+    InvalidArguments {
+        reason: "Unable to sync when there is a staged state".into(),
+    }
+    .into()
+}
+
+/// Refuses a sync of diverged history, which merges the incoming revision into the working tree,
+/// where a staged node is not a file staged as unchanged, or where the incoming side changes the
+/// path of one. A merge carries files staged as unchanged only, and the merge of a path the
+/// incoming side changes would leave the staged state describing a file no longer there.
+///
+/// `states` are the current revision's and the incoming revision's.
+async fn refuse_staged_for_diverged_merge(
+    repository: &Arc<RepositoryContext>,
+    staged_paths: &[state::staged_carry::StagedPath],
+    states: (&Arc<State>, &Arc<State>),
+    current_branch: BranchId,
+) -> Result<(), SyncError> {
+    let (state_current, state_target) = states;
+    if staged_paths
+        .iter()
+        .any(|staged| staged.kind != state::staged_carry::StagedKind::Modify)
+    {
+        return Err(staged_state_refused());
+    }
+    let base = branch::resolve_diff3_base(
+        repository.clone(),
+        current_branch,
+        state_target.revision(),
+        current_branch,
+        state_current.revision(),
+    )
+    .await
+    .forward::<SyncError>("Failed to resolve the merge base")?;
+    let state_base = State::deserialize(repository.clone(), base)
+        .await
+        .forward::<SyncError>("Failed to deserialize the merge base")?;
+    with_operation::<_, SyncError, _>(repository.file_system(), async |operation| {
+        for staged in staged_paths {
+            if !staged_file_is_unchanged(repository, &operation, state_current, &staged.path)
+                .await?
+                || state::staged_carry::incoming_change(
+                    repository,
+                    &state_base,
+                    state_target,
+                    &staged.path,
+                )
+                .await
+                .forward::<SyncError>(
+                    "Failed to compare a staged path with the incoming revision",
+                )? != state::staged_carry::IncomingChange::None
+            {
+                return Err(staged_state_refused());
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Whether the file at `path` is staged as unchanged: it holds what the current revision,
+/// `state_current`, holds there.
+async fn staged_file_is_unchanged(
+    repository: &Arc<RepositoryContext>,
+    operation: &Arc<InstanceOperationImpl>,
+    state_current: &Arc<State>,
+    path: &RelativePath,
+) -> Result<bool, SyncError> {
+    let Some(node) = state::staged_carry::node_at(repository, state_current, path)
+        .await
+        .forward::<SyncError>("Failed to read a staged node")?
+    else {
+        return Ok(false);
+    };
+    state::file_unchanged_against_current(repository, &node, path, operation)
+        .await
+        .forward::<SyncError>("Failed to compare a staged file with the working tree")
+}
+
+/// Refuses a sync whose incoming revision changes a staged path, so that it never overwrites a
+/// local change, an edit included, before anything is realized.
+///
+/// A file staged as unchanged is refused where the revision changes or deletes it, since realizing
+/// would overwrite it with no word, as it would delete it. A file staged as added is refused where
+/// the revision adds it too, and one staged as deleted where the revision changes it, as realizing
+/// would restore it, unless `forward_changes` keeps the local state. A move is refused where the
+/// revision changes its source or its destination. A file staged with a change is left to the
+/// realize, which refuses it as it refuses a modified file, or keeps it under `forward_changes`.
+///
+/// `states` are the current revision's and the incoming revision's.
+async fn refuse_staged_paths_the_revision_changes(
+    repository: &Arc<RepositoryContext>,
+    operation: &Arc<InstanceOperationImpl>,
+    states: (&Arc<State>, &Arc<State>),
+    staged_paths: &[state::staged_carry::StagedPath],
+    forward_changes: bool,
+) -> Result<(), SyncError> {
+    use state::staged_carry::IncomingChange;
+    use state::staged_carry::StagedKind;
+
+    let (state_current, state_target) = states;
+    let incoming = async |path: &RelativePath| {
+        state::staged_carry::incoming_change(repository, state_current, state_target, path)
+            .await
+            .forward::<SyncError>("Failed to compare a staged path with the incoming revision")
+    };
+    for staged in staged_paths {
+        let refused = match &staged.kind {
+            StagedKind::Modify => {
+                incoming(&staged.path).await? != IncomingChange::None
+                    && staged_file_is_unchanged(repository, operation, state_current, &staged.path)
+                        .await?
+            }
+            StagedKind::Add => {
+                !forward_changes && incoming(&staged.path).await? == IncomingChange::Added
+            }
+            StagedKind::Delete => {
+                !forward_changes && incoming(&staged.path).await? == IncomingChange::Modified
+            }
+            StagedKind::Move { from } => {
+                incoming(from).await? != IncomingChange::None
+                    || incoming(&staged.path).await? != IncomingChange::None
+            }
+            StagedKind::AddDirectory => false,
+            StagedKind::Unsupported => true,
+        };
+        if refused {
+            lore_error!(
+                "The incoming revision changes {}, which is staged",
+                staged.path
+            );
+            return Err(LocalModifications.into());
+        }
+    }
     Ok(())
 }
 
@@ -1350,6 +1581,7 @@ async fn sync_layers(
                     layer_revision,
                     execution_context().globals().force() && !view_moved,
                     true,
+                    false,
                     Some(state::LayerPaths {
                         source: &source_path,
                         mount: &mount_path,

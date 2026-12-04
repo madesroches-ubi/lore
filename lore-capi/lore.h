@@ -418,6 +418,14 @@ typedef enum lore_shared_store_mode_t {
   LORE_SHARED_STORE_MODE_DISABLED = 2,
 } lore_shared_store_mode_t;
 
+// What a commit does with the staged files that carry no change.
+typedef enum lore_commit_unchanged_t {
+  // Drop the files from the staged state, and report their paths
+  LORE_COMMIT_UNCHANGED_RELEASE = 0,
+  // Leave the files staged against the new revision
+  LORE_COMMIT_UNCHANGED_KEEP = 1,
+} lore_commit_unchanged_t;
+
 // Kind of value a stored key refers to.
 typedef enum lore_key_type_t {
   // Key has no specific type.
@@ -2387,6 +2395,8 @@ typedef struct lore_repository_status_file_event_data_t {
   uint8_t flag_conflict_theirs;
   // Non-zero when the file differs from the recorded state.
   uint8_t flag_dirty;
+  // Non-zero when the change is a staged modification of a file that carries no change.
+  uint8_t flag_unchanged;
   // Previous path of the file when it was moved or copied. Empty otherwise.
   struct lore_string_t from_path;
 } lore_repository_status_file_event_data_t;
@@ -5403,6 +5413,10 @@ typedef struct lore_file_stage_args_t {
   // Walk directory paths recursively on the filesystem, as the global `force` argument also
   // does (no effect on file paths)
   uint8_t scan;
+  // Stage a file that has no change as a modification with no change, which stays staged
+  // through a sync and a commit that keeps it. A directory path walks as with `scan`, and
+  // the ignore file and the view still apply
+  uint8_t unchanged;
 } lore_file_stage_args_t;
 
 // Arguments for staging one or more files as merge resolutions.
@@ -5874,6 +5888,9 @@ typedef struct lore_revision_commit_args_t {
   struct lore_string_array_t layer_paths;
   // Array of messages corresponding to each layer path (parallel array with `layer_paths`)
   struct lore_string_array_t layer_messages;
+  // What to do with the staged files that carry no change: 0 = release them, 1 = keep them
+  // staged against the new revision
+  enum lore_commit_unchanged_t unchanged;
 } lore_revision_commit_args_t;
 
 // Arguments for amending the most recent revision's commit message.
