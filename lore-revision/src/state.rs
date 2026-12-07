@@ -7386,9 +7386,8 @@ pub async fn rebase_staged_anchor(
 
     let _ = crate::instance::delete_staged_anchor(&repository).await;
 
-    // The old staged state is put back when a step fails after the delete, so a failed rebase
-    // leaves the staged work it could not carry rather than none of it.
-    let mut anchor_stored = false;
+    // A failed rebase leaves no staged anchor: the old one was built on the revision the working
+    // tree has just left, so putting it back would show the incoming changes as reverted.
     let carried = async {
         let staged_paths = match carry_staged {
             Some(_) => {
@@ -7404,9 +7403,11 @@ pub async fn rebase_staged_anchor(
             repository.clone(),
             old_staged_signature,
             new_current_signature,
-            force,
+            DirtyWalkOptions {
+                skip_staged: carry_staged.is_some(),
+                force,
+            },
             realized,
-            carry_staged.is_some(),
             None,
         )
         .await?;
@@ -7446,7 +7447,6 @@ pub async fn rebase_staged_anchor(
             crate::instance::store_staged_anchor(&repository, rebased_signature)
                 .await
                 .forward::<StateError>("Failed to serialize staged anchor")?;
-            anchor_stored = true;
         }
 
         // A path that could not be staged again is tracked as dirty: the dirty carry left it out as a
@@ -7465,8 +7465,10 @@ pub async fn rebase_staged_anchor(
         Ok::<(), StateError>(())
     }
     .await;
-    if carried.is_err() && !anchor_stored {
-        let _ = crate::instance::store_staged_anchor(&repository, old_staged_signature).await;
+    if let Err(err) = &carried {
+        lore_warn!(
+            "Dropped the staged state, which could not be rebased onto the new revision: {err}"
+        );
     }
     carried
 }
@@ -7484,7 +7486,7 @@ pub(crate) struct LayerPaths<'a> {
 /// Returns the signature of the rebased state, leaving persistence to the
 /// caller, or `None` when nothing needs staging on top of the new current.
 ///
-/// `force` carries forward dirty paths `repository`'s filter excludes, for a
+/// `walk.force` carries forward dirty paths `repository`'s filter excludes, for a
 /// caller whose filter is the one those paths were recorded under. An operation
 /// that changes the view is not such a caller: its filter is the one the working
 /// tree is left materialized under, so a path it excludes names a file the tree
@@ -7504,9 +7506,11 @@ pub async fn rebase_staged_state(
             repository.clone(),
             old_staged_signature,
             new_current_signature,
-            force,
+            DirtyWalkOptions {
+                skip_staged: false,
+                force,
+            },
             true,
-            false,
             None,
         )
         .await
@@ -7517,21 +7521,19 @@ pub async fn rebase_staged_state(
 /// [`rebase_staged_state`] reading the working tree through `operation`, for the tree of the
 /// layer `layer` places, or the repository's own where `None`.
 ///
-/// `skip_staged` leaves the staged nodes out of the paths carried, for a caller that stages them
+/// `walk.skip_staged` leaves the staged nodes out of the paths carried, for a caller that stages them
 /// again itself ([`staged_carry::restage_carried`]).
 ///
 /// `realized` states that the working tree holds the new current revision and the modified times
 /// recorded on the way are stored. A dirty path the working tree then agrees with is dropped:
 /// its marker was left by a change the sync or switch overwrote.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn rebase_staged_state_in(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     old_staged_signature: Hash,
     new_current_signature: Hash,
-    force: bool,
+    walk: DirtyWalkOptions,
     realized: bool,
-    skip_staged: bool,
     layer: Option<LayerPaths<'_>>,
 ) -> Result<Option<Hash>, StateError> {
     let old_staged_state = State::deserialize(repository.clone(), old_staged_signature).await?;
@@ -7550,7 +7552,7 @@ pub(crate) async fn rebase_staged_state_in(
         crate::node::ROOT_NODE,
         &mut RelativePathBuf::new(),
         &mut dirty_paths,
-        DirtyWalkOptions { skip_staged, force },
+        walk,
     )
     .await?;
 
@@ -7747,11 +7749,11 @@ impl ParkedName {
 /// A struct rather than two parameters, so a caller cannot transpose them.
 #[lore_macro::test_pub]
 #[derive(Clone, Copy, Default)]
-struct DirtyWalkOptions {
+pub(crate) struct DirtyWalkOptions {
     /// Record no path for a node that is also staged.
-    skip_staged: bool,
+    pub(crate) skip_staged: bool,
     /// Record paths the view/ignore filter excludes.
-    force: bool,
+    pub(crate) force: bool,
 }
 
 impl DirtyWalkOptions {

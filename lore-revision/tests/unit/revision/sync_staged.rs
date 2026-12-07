@@ -6,14 +6,24 @@
 //! and which it carries over to the revision it syncs to. Also what a commit does with the staged
 //! files that carry no change.
 
+use std::sync::Arc;
+
+use lore_base::runtime::LORE_CONTEXT;
+use lore_base::types::Hash;
+use lore_revision::branch;
+use lore_revision::branch::BranchLatestStatus;
 use lore_revision::commit::CommitOptions;
 use lore_revision::commit::CommitUnchanged;
 use lore_revision::file;
 use lore_revision::filter::FilterMode;
+use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
+use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
 use lore_revision::node::Node;
 use lore_revision::node::ROOT_NODE;
+use lore_revision::relay::EventDispatcher;
+use lore_revision::repository::RepositoryContext;
 use lore_revision::revision::sync;
 use lore_revision::revision::sync::SyncOptions;
 use lore_revision::stage::StageOptions;
@@ -32,6 +42,10 @@ use super::instance::stage;
 use super::instance::sync_to;
 use super::instance::working_tree;
 use super::instance::write;
+use crate::helper::RepositoryContextCreationArgsExt;
+use crate::helper::default_repository_creation_args;
+use crate::helper::test_holding_context;
+use crate::paged_remote::PagedRemote;
 
 /// The files every fixture starts from.
 const TREE: [&str; 3] = ["a.txt", "b.txt", "dir/c.txt"];
@@ -581,6 +595,250 @@ async fn a_sync_that_cannot_stage_a_carried_move_again_leaves_it_unstaged_and_di
             assert!(!is_staged(&instance, "moved.txt").await);
             assert!(!has_staged_nodes(&instance).await);
             assert!(is_dirty(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// Stages the file at `path`, which holds what the revision holds, as unchanged through
+/// `repository`.
+async fn stage_unchanged_through(
+    repository: Arc<RepositoryContext>,
+    instance: &Instance,
+    path: &str,
+) {
+    file::stage::stage(
+        repository,
+        &instance.write_token,
+        LoreArray::from_vec(vec![LoreString::from(instance.path.join(path).as_path())]),
+        StageOptions {
+            scan: true,
+            unchanged: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to stage the file as unchanged");
+}
+
+/// A stage of unchanged files over a provider that holds its state stages them, as one over the OS
+/// provider does: the file the diff leaves out is the one the stage takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_of_unchanged_files_over_a_holding_provider_stages_them() {
+    run(
+        "a_stage_of_unchanged_files_over_a_holding_provider_stages_them",
+        &TREE,
+        |instance| async move {
+            let (holding, _) = test_holding_context(&instance.repository);
+            stage_unchanged_through(holding, &instance, "a.txt").await;
+
+            assert!(is_staged(&instance, "a.txt").await);
+            assert!(!is_staged(&instance, "b.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A sync over a provider that holds its state refuses, before it realizes anything, a file staged
+/// as unchanged that the revision changes. The realize of such a provider needs a state-holding
+/// operation the test seam does not give, so the carry is covered over the OS provider alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_over_a_holding_provider_refuses_a_staged_unchanged_file_the_revision_changes() {
+    run(
+        "a_sync_over_a_holding_provider_refuses_a_staged_unchanged_file_the_revision_changes",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("a.txt", "v2")], "Edit").await;
+            let (holding, _) = test_holding_context(&instance.repository);
+            stage_unchanged_through(holding.clone(), &instance, "a.txt").await;
+
+            let refused = sync::sync_boxed(
+                holding,
+                &instance.write_token,
+                SyncOptions {
+                    revision: Some(first.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, second);
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// `instance`'s repository, whose main branch the remote it holds answers as at `latest`.
+fn with_remote_at(instance: &Instance, latest: Hash) -> Arc<RepositoryContext> {
+    let repository = &instance.repository;
+    let path = repository.require_path().expect("A repository on disk");
+    let connection = lore_transport::Connection::detached_revision(
+        Vec::new(),
+        Ok(()),
+        repository.id,
+        Arc::new(PagedRemote::new(instance.main, latest)),
+    );
+    Arc::new(
+        RepositoryContext::new(
+            default_repository_creation_args(
+                repository.immutable_store(),
+                repository.mutable_store.clone(),
+            )
+            .with_path(path)
+            .with_id(repository.id)
+            .with_instance_id(repository.instance_id)
+            .with_filter(repository.filter.clone())
+            .with_remote(Ok(connection)),
+        )
+        .with_write_token(
+            repository
+                .try_write_token()
+                .expect("A repository opened for writing")
+                .share(),
+        ),
+    )
+}
+
+/// Commits `remote` and then, from the first revision again, `local`, both on the main branch,
+/// and answers the repository whose remote holds the first as the latest: a sync of it merges them.
+async fn diverged_from(
+    instance: &Instance,
+    remote: &[Edit],
+    local: &[Edit],
+) -> Arc<RepositoryContext> {
+    let first = current(instance).await;
+    let latest = commit_edits(instance, remote, "Remote").await;
+    sync_to(instance, first).await.expect("Failed to sync");
+    branch::store_latest(
+        instance.repository.clone(),
+        instance.main,
+        latest,
+        first,
+        BranchLatestStatus::Divergent,
+    )
+    .await
+    .expect("Failed to take the latest back to the first revision");
+    commit_edits(instance, local, "Local").await;
+    with_remote_at(instance, latest)
+}
+
+/// Syncs `repository` with the remote's latest, as a sync given no revision does, online: the
+/// merge of diverged history reads the remote's latest.
+async fn sync_latest(
+    repository: Arc<RepositoryContext>,
+    instance: &Instance,
+) -> Result<(), sync::SyncError> {
+    let execution = Arc::new(ExecutionContext::new_client(
+        LoreGlobalArgs::default(),
+        EventDispatcher::no_dispatch(),
+    ));
+    execution.set_user_id("operator@example.com").await;
+    LORE_CONTEXT
+        .scope(
+            execution,
+            sync::sync_boxed(repository, &instance.write_token, SyncOptions::default()),
+        )
+        .await
+}
+
+/// A sync of diverged history is not refused for a file staged as unchanged that the remote leaves
+/// alone: the merge it runs commits, and the commit releases the file, which carries no change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diverged_sync_carries_a_staged_unchanged_file_the_remote_leaves_alone() {
+    run(
+        "a_diverged_sync_carries_a_staged_unchanged_file_the_remote_leaves_alone",
+        &TREE,
+        |instance| async move {
+            let repository = diverged_from(
+                &instance,
+                &[Edit::Write("b.txt", "remote")],
+                &[Edit::Write("dir/c.txt", "local")],
+            )
+            .await;
+            stage_unchanged(&instance, "a.txt").await;
+            let local = current(&instance).await;
+
+            sync_latest(repository, &instance)
+                .await
+                .expect("The diverged sync carries the staged file");
+
+            assert_ne!(current(&instance).await, local, "the merge committed");
+            assert_eq!(
+                std::fs::read_to_string(instance.path.join("b.txt")).expect("b.txt"),
+                "remote"
+            );
+            assert!(!has_staged_nodes(&instance).await);
+        },
+    )
+    .await;
+}
+
+/// A sync of diverged history is refused, before it merges, where the remote changes a file staged
+/// as unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diverged_sync_refuses_a_staged_unchanged_file_the_remote_changes() {
+    run(
+        "a_diverged_sync_refuses_a_staged_unchanged_file_the_remote_changes",
+        &TREE,
+        |instance| async move {
+            let repository = diverged_from(
+                &instance,
+                &[Edit::Write("a.txt", "remote")],
+                &[Edit::Write("dir/c.txt", "local")],
+            )
+            .await;
+            stage_unchanged(&instance, "a.txt").await;
+            let local = current(&instance).await;
+            let before = working_tree(&instance.path);
+
+            let refused = sync_latest(repository, &instance).await;
+
+            assert!(
+                matches!(refused, Err(sync::SyncError::InvalidArguments(_))),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, local);
+            assert_eq!(working_tree(&instance.path), before);
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A sync of diverged history is refused where any staged node is not a file staged as unchanged,
+/// as a staged modification is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_diverged_sync_refuses_a_staged_modification() {
+    run(
+        "a_diverged_sync_refuses_a_staged_modification",
+        &TREE,
+        |instance| async move {
+            let repository = diverged_from(
+                &instance,
+                &[Edit::Write("b.txt", "remote")],
+                &[Edit::Write("dir/c.txt", "local")],
+            )
+            .await;
+            write(&instance, "a.txt", "edited");
+            stage(&instance, &instance.path.join("a.txt")).await;
+            let local = current(&instance).await;
+
+            let refused = sync_latest(repository, &instance).await;
+
+            assert!(
+                matches!(refused, Err(sync::SyncError::InvalidArguments(_))),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, local);
+            assert!(is_staged(&instance, "a.txt").await);
         },
     )
     .await;

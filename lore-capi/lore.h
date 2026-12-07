@@ -420,7 +420,7 @@ typedef enum lore_shared_store_mode_t {
 
 // What a commit does with the staged files that carry no change.
 typedef enum lore_commit_unchanged_t {
-  // Drop the files from the staged state, and report their paths
+  // Drop the files from the staged state, and report how many where the commit makes no revision
   LORE_COMMIT_UNCHANGED_RELEASE = 0,
   // Leave the files staged against the new revision
   LORE_COMMIT_UNCHANGED_KEEP = 1,

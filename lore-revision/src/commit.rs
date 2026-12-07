@@ -517,8 +517,8 @@ pub struct CommitOptions {
 /// What a commit does with the staged files that carry no change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CommitUnchanged {
-    /// Drop the files from the staged state and report their paths. A commit that stages
-    /// nothing else ends cleanly.
+    /// Drop the files from the staged state, and report how many were dropped where the commit
+    /// makes no revision. A commit that stages nothing else ends cleanly.
     #[default]
     Release,
     /// Leave the files staged against the new revision.
@@ -741,8 +741,9 @@ async fn commit_with_metadata_in_operation(
 /// A staged revision with nothing to commit while a layer has changes, such as one holding only
 /// dirty nodes, stays staged as it is, and the layers commit.
 ///
-/// Files staged as unchanged are dropped and reported where [`CommitUnchanged::Release`] is
-/// set, and a commit of nothing else ends cleanly. [`CommitUnchanged::Keep`] stages them again on
+/// Files staged as unchanged are dropped from the staged state where [`CommitUnchanged::Release`]
+/// is set, with their count reported where the commit makes no revision, and a commit of nothing
+/// else ends cleanly. [`CommitUnchanged::Keep`] stages them again on
 /// the new revision.
 ///
 /// Its own future: inline, what it holds across its awaits would be reserved in the states of
@@ -1160,7 +1161,7 @@ struct UnchangedRelease<'a> {
 /// refused as having nothing staged, by dropping them from the staged state as
 /// [`finalize_commit`] does a commit that stages others: the dirty-only nodes that remain are kept
 /// in a staged anchor on the current revision, and there is no anchor to keep otherwise. Stores the
-/// modified times the attempt recorded and reports the files released.
+/// modified times the attempt recorded and reports the number of files released.
 ///
 /// The attempt set its metadata hash on `state_staged`, which this puts back to `metadata_hash` so
 /// that the message and the keys of an attempt that made no revision do not seed the next commit's.
@@ -2641,9 +2642,8 @@ async fn complete_commit_cut_short(
             repository.clone(),
             staged,
             intent,
-            false,
+            state::DirtyWalkOptions::default(),
             true,
-            false,
             None,
         )
         .await

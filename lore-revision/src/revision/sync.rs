@@ -1627,9 +1627,11 @@ async fn sync_layers(
                     layer_repository_target.clone(),
                     layer.staged,
                     layer_revision,
-                    execution_context().globals().force() && !view_moved,
+                    state::DirtyWalkOptions {
+                        skip_staged: false,
+                        force: execution_context().globals().force() && !view_moved,
+                    },
                     true,
-                    false,
                     Some(state::LayerPaths {
                         source: &source_path,
                         mount: &mount_path,

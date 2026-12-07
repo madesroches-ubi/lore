@@ -59,7 +59,7 @@ use crate::util::path_messages;
     lore_macro::WireSchema,
 )]
 pub enum LoreCommitUnchanged {
-    /// Drop the files from the staged state, and report their paths
+    /// Drop the files from the staged state, and report how many where the commit makes no revision
     #[default]
     Release = 0,
     /// Leave the files staged against the new revision
