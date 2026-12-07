@@ -728,6 +728,35 @@ async fn a_stage_of_unchanged_files_over_a_holding_provider_stages_them() {
     .await;
 }
 
+/// A commit over a provider that holds its state that keeps the staged unchanged files leaves them
+/// staged against the new revision, as one over the OS provider does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_over_a_holding_provider_keeps_the_staged_unchanged_files() {
+    run(
+        "a_commit_over_a_holding_provider_keeps_the_staged_unchanged_files",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let (holding, _) = test_holding_context(&instance.repository);
+            write(&instance, "a.txt", "edited");
+            stage(&instance, &instance.path.join("a.txt")).await;
+            stage_unchanged_through(holding.clone(), &instance, "b.txt").await;
+            let mut options = CommitOptions::new("Edit".to_string());
+            options.unchanged = CommitUnchanged::Keep;
+
+            let kept = lore_revision::commit::commit_boxed(holding, &instance.write_token, options)
+                .await
+                .expect("The commit succeeds");
+
+            assert_ne!(kept, first);
+            assert_eq!(current(&instance).await, kept);
+            assert!(is_staged(&instance, "b.txt").await);
+            assert!(!is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
 /// A sync over a provider that holds its state refuses, before it realizes anything, a file staged
 /// as unchanged that the revision changes. The realize of such a provider needs a state-holding
 /// operation the test seam does not give, so the carry is covered over the OS provider alone.
@@ -871,7 +900,7 @@ async fn a_diverged_sync_carries_a_staged_unchanged_file_the_remote_leaves_alone
 }
 
 /// A sync of diverged history is refused, before it merges, where the remote changes a file staged
-/// as unchanged.
+/// as unchanged, as a local modification, as a sync that merges nothing refuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_diverged_sync_refuses_a_staged_unchanged_file_the_remote_changes() {
     run(
@@ -891,7 +920,9 @@ async fn a_diverged_sync_refuses_a_staged_unchanged_file_the_remote_changes() {
             let refused = sync_latest(repository, &instance).await;
 
             assert!(
-                matches!(refused, Err(sync::SyncError::InvalidArguments(_))),
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
                 "{refused:?}"
             );
             assert_eq!(current(&instance).await, local);
@@ -1466,6 +1497,114 @@ async fn a_merge_a_cherry_pick_and_a_revert_refuse_another_staged_change() {
             assert!(reverted.is_err());
             assert_eq!(current(&instance).await, before);
             assert!(is_staged(&instance, "dir/c.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A cherry-pick and a revert run as a dry run leave a merge carry in place: a dry run stores no
+/// carry, so it has none of its own to clear.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_cherry_pick_or_revert_leaves_the_carry() {
+    run(
+        "a_dry_run_cherry_pick_or_revert_leaves_the_carry",
+        &TREE,
+        |instance| async move {
+            let feature = diverge(&instance).await;
+            let current_revision = current(&instance).await;
+            lore_revision::merge_carry::store(
+                instance.repository.clone(),
+                current_revision,
+                feature,
+                &[lore_revision::merge_carry::CarriedPath::dirty(
+                    lore_revision::util::path::RelativePath::new_from_initial_path("a.txt")
+                        .expect("relative path"),
+                )],
+            )
+            .await
+            .expect("Failed to store the carry");
+            let dry_run = || {
+                Arc::new(ExecutionContext::new_client_with_user_id(
+                    LoreGlobalArgs {
+                        dry_run: 1,
+                        ..Default::default()
+                    }
+                    .set_offline(),
+                    EventDispatcher::no_dispatch(),
+                    "operator@example.com".to_string(),
+                ))
+            };
+
+            let picked = LORE_CONTEXT
+                .scope(
+                    dry_run(),
+                    super::instance::try_cherry_pick(&instance, feature, "Pick"),
+                )
+                .await;
+            let reverted = LORE_CONTEXT
+                .scope(
+                    dry_run(),
+                    lore_revision::revision::revert::revert_boxed(
+                        instance.repository.clone(),
+                        &instance.write_token,
+                        feature,
+                        lore_revision::revision::revert::RevertOptions {
+                            message: "Revert".to_string(),
+                            no_commit: false,
+                        },
+                    ),
+                )
+                .await;
+
+            assert!(picked.is_ok(), "{picked:?}");
+            assert!(reverted.is_ok(), "{reverted:?}");
+            assert_eq!(current(&instance).await, current_revision);
+            let carry = lore_revision::merge_carry::load(instance.repository.clone())
+                .await
+                .expect("Failed to read the carry");
+            assert!(carry.is_some(), "a dry run cleared the carry");
+        },
+    )
+    .await;
+}
+
+/// A copy `lore dirty copy` marked and a stage then staged is carried through a sync as the add
+/// the stage makes of it: the staged state records no copy source, so the diff reports an add.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_carries_a_staged_dirty_copy_as_the_add_it_is_staged_as() {
+    run(
+        "a_sync_carries_a_staged_dirty_copy_as_the_add_it_is_staged_as",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            write(&instance, "copy.txt", "a.txt");
+            file::dirty::dirty_copy(
+                instance.repository.clone(),
+                instance.path.join("a.txt").to_string_lossy().into_owned(),
+                instance
+                    .path
+                    .join("copy.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .await
+            .expect("Failed to mark the copy");
+            stage(&instance, &instance.path.join("copy.txt")).await;
+            let staged = staged_node(&instance, "copy.txt")
+                .await
+                .expect("The copy is staged")
+                .address
+                .hash;
+
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            assert_eq!(current(&instance).await, first);
+            let node = staged_node(&instance, "copy.txt")
+                .await
+                .expect("The copy is held");
+            assert!(node.is_staged() && node.is_added(), "{:#b}", node.flags);
+            assert_eq!(node.address.hash, staged);
         },
     )
     .await;

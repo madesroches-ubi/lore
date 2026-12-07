@@ -730,9 +730,9 @@ async fn commit_with_metadata_in_operation(
         .await;
     }
 
-    Box::pin(commit_staged_with_layers(
+    commit_staged_with_layers(
         operation, repository, token, options, keys, values, formats, &reporting,
-    ))
+    )
     .await
 }
 
@@ -918,7 +918,7 @@ async fn commit_staged_with_layers(
                         && options.unchanged == CommitUnchanged::Release
                         && !dropped.is_empty() =>
                 {
-                    release_unchanged(
+                    Box::pin(release_unchanged(
                         &repository,
                         token,
                         UnchangedRelease {
@@ -929,7 +929,7 @@ async fn commit_staged_with_layers(
                             dropped: &dropped,
                             dry_run,
                         },
-                    )
+                    ))
                     .await?;
                     released = true;
                     break 'parent;
@@ -1004,9 +1004,13 @@ async fn commit_staged_with_layers(
         && signature != current_revision
         && options.unchanged == CommitUnchanged::Keep
         && !dropped.is_empty()
-        && let Err(error) =
-            state::staged_carry::restage_unchanged(&repository, token, operation, dropped.take())
-                .await
+        && let Err(error) = Box::pin(state::staged_carry::restage_unchanged(
+            &repository,
+            token,
+            operation,
+            dropped.take(),
+        ))
+        .await
     {
         lore_warn!(
             "Committed revision {signature}, but keeping its unchanged files staged failed: {error}"
@@ -1167,6 +1171,8 @@ struct UnchangedRelease<'a> {
 /// that the message and the keys of an attempt that made no revision do not seed the next commit's.
 ///
 /// A `dry_run` reports the release and writes no anchor and no modified time.
+///
+/// Its caller boxes it: it is cold, run only for a commit with nothing else staged.
 async fn release_unchanged(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1181,10 +1187,7 @@ async fn release_unchanged(
         dry_run,
     } = release;
     if dry_run {
-        lore_info!(
-            "No changes to commit; {} unchanged files released",
-            dropped.len()
-        );
+        log_unchanged_released(dropped.len());
         return Ok(());
     }
     // A provider that holds its state is not handed anything: it is told of a revision made
@@ -1210,11 +1213,14 @@ async fn release_unchanged(
         let _ = crate::instance::delete_staged_anchor(repository).await;
     }
     modified_times.store(repository.clone()).await;
-    lore_info!(
-        "No changes to commit; {} unchanged files released",
-        dropped.len()
-    );
+    log_unchanged_released(dropped.len());
     Ok(())
+}
+
+/// Reports a commit that made no revision and released `count` unchanged files.
+fn log_unchanged_released(count: usize) {
+    let files = if count == 1 { "file" } else { "files" };
+    lore_info!("No changes to commit; {count} unchanged {files} released");
 }
 
 /// Boxed version of [`commit_with_metadata`] for cross-crate use.
@@ -8344,6 +8350,8 @@ pub async fn prepare_commit_metadata(
 /// Restores the tracking a merge's carry holds, where its parents are `merge_parent_self` and
 /// `merge_parent_other`: the dirty paths are marked dirty and the paths staged as unchanged staged
 /// again; the carry is cleared either way.
+///
+/// The restore is boxed: it is cold, run only for a carry that matches.
 async fn apply_merge_carry(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
@@ -8361,9 +8369,11 @@ async fn apply_merge_carry(
     if let Some(carried) = carry
         && !carried.is_empty()
     {
-        branch::merge::restore_carried_tracking(operation, repository, token, carried)
-            .await
-            .forward::<CommitError>("Failed to apply merge tracking carry")?;
+        Box::pin(branch::merge::restore_carried_tracking(
+            operation, repository, token, carried,
+        ))
+        .await
+        .forward::<CommitError>("Failed to apply merge tracking carry")?;
     }
     Ok(())
 }

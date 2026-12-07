@@ -22,7 +22,6 @@ use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore_info;
-use crate::lore_warn;
 use crate::metadata::MetadataInherit;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
@@ -161,11 +160,6 @@ pub(crate) async fn cherry_pick(
     // Check if a merge/cherry-pick is already in progress
     validate_merge_in_progress(repository.clone()).await?;
 
-    // The carry outlives this call once the merge is left in progress for the eventual
-    // commit or abort to replay it, which is once `apply_diff` has replaced the staged
-    // anchor, even if the commit after it fails. An earlier failure or a dry run leaves
-    // nothing for it.
-    let mut staged_anchor_replaced = false;
     let result: Result<Hash, MergeError> = async {
         // Refuse on actually-staged nodes; tolerate dirty-only tracking by
         // snapshotting it into a `merge_carry` blob so it can be replayed
@@ -228,7 +222,6 @@ pub(crate) async fn cherry_pick(
             &options.inherit_metadata,
         )
         .await?;
-        staged_anchor_replaced = !execution_context().globals().dry_run();
 
         let has_conflicts = state_staged.is_conflict();
 
@@ -279,17 +272,8 @@ pub(crate) async fn cherry_pick(
         Ok(signature)
     }
     .await;
-    if !staged_anchor_replaced && !execution_context().globals().dry_run() {
-        let cleared = crate::merge_carry::delete(repository)
-            .await
-            .forward::<MergeError>("clearing merge tracking carry");
-        match cleared {
-            // The failure of the operation is the one to report, not that of its cleanup.
-            Err(error) if result.is_err() => {
-                lore_warn!("Failed to clear the carry of a failed operation: {error}");
-            }
-            cleared => cleared?,
-        }
+    if result.is_err() {
+        branch::merge::clear_carry_of_failed_merge(&repository).await;
     }
     result
 }

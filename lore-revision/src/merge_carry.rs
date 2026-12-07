@@ -138,6 +138,41 @@ fn carry_key(repository: &RepositoryContext) -> (Hash, KeyType) {
     (key, KeyType::Untyped)
 }
 
+/// The bytes of the carry blob. A carry whose paths are all dirty is written in the layout of
+/// [`BLOB_VERSION_DIRTY_ONLY`], which a client that knows no [`CarryKind`] still reads; a carry
+/// with a staged unchanged path is written in that of [`BLOB_VERSION`], a kind byte per path.
+#[lore_macro::test_pub]
+fn encode(parent_self: Hash, parent_other: Hash, paths: &[CarriedPath]) -> Vec<u8> {
+    let has_kinds = paths.iter().any(|p| p.kind != CarryKind::Dirty);
+    let header = BlobHeader {
+        magic: BLOB_MAGIC,
+        version: if has_kinds {
+            BLOB_VERSION
+        } else {
+            BLOB_VERSION_DIRTY_ONLY
+        },
+        parent_self,
+        parent_other,
+        path_count: paths.len() as u32,
+        reserved: 0,
+    };
+
+    let per_path = if has_kinds { 5 } else { 4 };
+    let path_bytes_total: usize = paths.iter().map(|p| per_path + p.path.as_str().len()).sum();
+    let mut bytes = Vec::with_capacity(size_of::<BlobHeader>() + path_bytes_total);
+    bytes.extend_from_slice(header.as_bytes());
+    for carried in paths {
+        let s = carried.path.as_str();
+        let len = s.len() as u32;
+        bytes.extend_from_slice(len.as_bytes());
+        if has_kinds {
+            bytes.push(carried.kind.to_byte());
+        }
+        bytes.extend_from_slice(s.as_bytes());
+    }
+    bytes
+}
+
 /// Serialize and write the carry blob; store its content hash at the
 /// per-instance carry key in the mutable store.
 pub async fn store(
@@ -146,25 +181,7 @@ pub async fn store(
     parent_other: Hash,
     paths: &[CarriedPath],
 ) -> Result<(), UnhandledError> {
-    let header = BlobHeader {
-        magic: BLOB_MAGIC,
-        version: BLOB_VERSION,
-        parent_self,
-        parent_other,
-        path_count: paths.len() as u32,
-        reserved: 0,
-    };
-
-    let path_bytes_total: usize = paths.iter().map(|p| 5 + p.path.as_str().len()).sum();
-    let mut bytes = Vec::with_capacity(size_of::<BlobHeader>() + path_bytes_total);
-    bytes.extend_from_slice(header.as_bytes());
-    for carried in paths {
-        let s = carried.path.as_str();
-        let len = s.len() as u32;
-        bytes.extend_from_slice(len.as_bytes());
-        bytes.push(carried.kind.to_byte());
-        bytes.extend_from_slice(s.as_bytes());
-    }
+    let bytes = encode(parent_self, parent_other, paths);
 
     let address = immutable::write(
         repository.clone(),
@@ -226,47 +243,50 @@ pub async fn load(
         return Ok(None);
     };
 
-    let raw = data.as_ref();
+    Ok(decode(data.as_ref()))
+}
+
+/// The carry a blob holds, or `None` when the blob is malformed.
+#[lore_macro::test_pub]
+fn decode(raw: &[u8]) -> Option<MergeCarry> {
     let header_size = size_of::<BlobHeader>();
     if raw.len() < header_size {
-        return Ok(None);
+        return None;
     }
     let Ok(header) = BlobHeader::read_from_bytes(&raw[..header_size]) else {
-        return Ok(None);
+        return None;
     };
     let has_kinds = match header.version {
         BLOB_VERSION => true,
         BLOB_VERSION_DIRTY_ONLY => false,
-        _ => return Ok(None),
+        _ => return None,
     };
     if header.magic != BLOB_MAGIC {
-        return Ok(None);
+        return None;
     }
 
     let mut cursor = header_size;
     let mut paths: Vec<CarriedPath> = Vec::with_capacity(header.path_count as usize);
     for _ in 0..header.path_count {
         if cursor + 4 > raw.len() {
-            return Ok(None);
+            return None;
         }
         let mut len_bytes = [0u8; 4];
         len_bytes.copy_from_slice(&raw[cursor..cursor + 4]);
         let len = u32::from_le_bytes(len_bytes) as usize;
         cursor += 4;
         let kind = if has_kinds {
-            let Some(kind) = raw.get(cursor).copied().and_then(CarryKind::from_byte) else {
-                return Ok(None);
-            };
+            let kind = raw.get(cursor).copied().and_then(CarryKind::from_byte)?;
             cursor += 1;
             kind
         } else {
             CarryKind::Dirty
         };
         if cursor + len > raw.len() {
-            return Ok(None);
+            return None;
         }
         let Ok(s) = std::str::from_utf8(&raw[cursor..cursor + len]) else {
-            return Ok(None);
+            return None;
         };
         if let Ok(path) = RelativePath::new_from_initial_path(s) {
             paths.push(CarriedPath { path, kind });
@@ -274,11 +294,11 @@ pub async fn load(
         cursor += len;
     }
 
-    Ok(Some(MergeCarry {
+    Some(MergeCarry {
         parent_self: header.parent_self,
         parent_other: header.parent_other,
         paths,
-    }))
+    })
 }
 
 /// Clear the carry blob's mutable-store key.

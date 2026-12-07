@@ -113,6 +113,22 @@ async fn a_staged_file_is_flagged_unchanged_through_either_provider() {
     .await;
 }
 
+/// A status decides the flag from the staged and the current nodes, without reading the working
+/// tree: a file staged as unchanged and then edited on disk, with no dirty mark to say so, is
+/// still flagged unchanged.
+#[tokio::test]
+async fn a_status_flags_unchanged_from_the_nodes_not_the_working_tree() {
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "b.txt"]).await;
+        stage_unchanged_and_edited(&instance).await;
+        test_file_write(&instance.path.join("a.txt"), b"edited after staging");
+
+        let flags = unchanged_flags(&instance).await;
+        assert_eq!(flags.get("a.txt"), Some(&true), "{flags:?}");
+    })
+    .await;
+}
+
 /// Stages `a.txt`, which the working tree holds as committed, as unchanged, and `b.txt`, which it
 /// edits.
 async fn stage_unchanged_and_edited(instance: &TestRepository) {

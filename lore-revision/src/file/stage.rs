@@ -1037,8 +1037,10 @@ pub(crate) struct CarriedStage<'a> {
 
 /// [`stage`] of `paths` into the states a caller holds, over the operation it holds.
 ///
-/// Reads and writes no staged anchor: the caller stores the anchor once, from the signature of the
-/// last stage it runs, since the anchor holds nothing the states in memory do not.
+/// Reads and writes no staged anchor, serializes no state and sends no
+/// [`FileStageRevision`](event::LoreEvent::FileStageRevision) event: the caller serializes the
+/// state once its last stage has run, and stores the anchor from that signature. Answers the
+/// revision of the state in memory, which is not the signature of the staged state.
 pub(crate) async fn stage_carried(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1307,25 +1309,28 @@ async fn stage_from(
 
         state.reparent_onto(current_revision);
 
-        let signature = state
-            .serialize(repository.clone(), token)
-            .await
-            .forward::<StageError>("Failed to serialize staged revision state")?;
+        // A carried stage leaves the state in memory, for its caller to serialize once.
+        if carried.is_none() {
+            let signature = state
+                .serialize(repository.clone(), token)
+                .await
+                .forward::<StageError>("Failed to serialize staged revision state")?;
 
-        if signature != current_revision {
-            staged_revision = signature;
-            if carried.is_none() && !execution_context().globals().dry_run() {
-                crate::instance::store_staged_anchor(&repository, signature)
-                    .await
-                    .forward::<StageError>("Failed to serialize staged anchor")?;
+            if signature != current_revision {
+                staged_revision = signature;
+                if !execution_context().globals().dry_run() {
+                    crate::instance::store_staged_anchor(&repository, signature)
+                        .await
+                        .forward::<StageError>("Failed to serialize staged anchor")?;
+                }
             }
-        }
 
-        event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
-            repository: repository.id,
-            revision: signature,
-        })
-        .send();
+            event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
+                repository: repository.id,
+                revision: signature,
+            })
+            .send();
+        }
     }
 
     for (layer, layer_state) in layer_staged {

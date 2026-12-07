@@ -1188,13 +1188,14 @@ pub async fn merge_start(
     }
 }
 
-/// Deletes the merge carry once a merge start failed, unless the failure left the merge in
-/// progress: the staged anchor holds the merge, and its commit or abort replays the carry. A
-/// failure before the staged anchor was replaced leaves nothing to replay it, and a stale carry
-/// would re-stage files the user has since unstaged. A dry run stores no carry.
+/// Deletes the merge carry once the start of a merge, a cherry-pick or a revert failed, unless the
+/// failure left it in progress: the staged anchor holds it, and its commit or abort replays the
+/// carry. A failure before the staged anchor was replaced leaves nothing to replay it, and a stale
+/// carry would re-stage files the user has since unstaged. A dry run stores no carry.
 ///
-/// A failure to clear is logged and not returned, the failure of the merge being the one to report.
-async fn clear_carry_of_failed_merge(repository: &Arc<RepositoryContext>) {
+/// A failure to clear is logged and not returned, the failure of the operation being the one to
+/// report.
+pub(crate) async fn clear_carry_of_failed_merge(repository: &Arc<RepositoryContext>) {
     if execution_context().globals().dry_run() {
         return;
     }
@@ -1211,7 +1212,7 @@ async fn clear_carry_of_failed_merge(repository: &Arc<RepositoryContext>) {
     }
     .await;
     if let Err(error) = cleared {
-        lore_warn!("Failed to clear the carry of a failed merge: {error}");
+        lore_warn!("Failed to clear the carry of a failed operation: {error}");
     }
 }
 
@@ -5981,13 +5982,18 @@ async fn clear_stale_carry(repository: &Arc<RepositoryContext>) -> Result<(), Me
 }
 
 /// The paths of `state_staged`, staged on `current_revision`, that hold files staged as
-/// unchanged, refused where it holds any other staged node.
+/// unchanged, refused as `InvalidArguments` where it holds any other staged node.
 async fn staged_unchanged_paths(
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     current_revision: Hash,
 ) -> Result<Vec<RelativePath>, MergeError> {
-    let refused = || MergeError::internal("Cannot merge with staged state");
+    let refused = || -> MergeError {
+        InvalidArguments {
+            reason: "Cannot merge with staged state".into(),
+        }
+        .into()
+    };
     let staged = crate::state::staged_carry::collect_staged_paths(repository, state_staged)
         .await
         .forward::<MergeError>("collecting staged paths")?;
@@ -7068,8 +7074,11 @@ pub(crate) async fn drop_merge_carry_in_operation(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
 ) {
-    if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await {
-        let _ = restore_carried_tracking(operation, repository, token, carry.paths).await;
+    if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await
+        && let Err(error) =
+            restore_carried_tracking(operation, repository, token, carry.paths).await
+    {
+        lore_warn!("Failed to restore the tracking the merge carried: {error}");
     }
     let _ = crate::merge_carry::delete(repository.clone()).await;
 }

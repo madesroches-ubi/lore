@@ -1090,7 +1090,8 @@ pub(crate) async fn sync(
                 revision,
                 force && !view_change,
                 true,
-                (!force && !options.reset).then_some(token),
+                (!force && !options.reset)
+                    .then(|| (token, staged_paths.as_deref().unwrap_or_default())),
             )
             .await
             .forward::<SyncError>("Failed to rebase staged anchor")?;
@@ -1186,9 +1187,10 @@ fn staged_state_refused() -> SyncError {
 }
 
 /// Refuses a sync of diverged history, which merges the incoming revision into the working tree,
-/// where a staged node is not a file staged as unchanged, or where the incoming side changes the
-/// path of one. A merge carries files staged as unchanged only, and the merge of a path the
-/// incoming side changes would leave the staged state describing a file no longer there.
+/// where a staged node is not a file staged as unchanged (`InvalidArguments`), or where the
+/// incoming side changes the path of one (`LocalModifications`, as a sync that merges nothing
+/// refuses it). A merge carries files staged as unchanged only, and the merge of a
+/// path the incoming side changes would leave the staged state describing a file no longer there.
 ///
 /// `states` are the current revision's and the incoming revision's.
 async fn refuse_staged_for_diverged_merge(
@@ -1220,18 +1222,24 @@ async fn refuse_staged_for_diverged_merge(
         for staged in staged_paths {
             if !staged_file_is_unchanged(repository, &operation, state_current, &staged.path)
                 .await?
-                || state::staged_carry::incoming_change(
-                    repository,
-                    &state_base,
-                    state_target,
-                    &staged.path,
-                )
-                .await
-                .forward::<SyncError>(
-                    "Failed to compare a staged path with the incoming revision",
-                )? != state::staged_carry::IncomingChange::None
             {
                 return Err(staged_state_refused());
+            }
+            if state::staged_carry::incoming_change(
+                repository,
+                &state_base,
+                state_target,
+                &staged.path,
+            )
+            .await
+            .forward::<SyncError>("Failed to compare a staged path with the incoming revision")?
+                != state::staged_carry::IncomingChange::None
+            {
+                lore_error!(
+                    "The incoming revision changes {}, which is staged",
+                    staged.path
+                );
+                return Err(LocalModifications.into());
             }
         }
         Ok(())
@@ -1302,18 +1310,8 @@ async fn refuse_staged_paths_the_revision_changes(
             .await
             .forward::<SyncError>("Failed to compare a staged path with the incoming revision")
     };
-    let incoming_changes = if staged_paths
-        .iter()
-        .any(|staged| matches!(staged.kind, StagedKind::Delete | StagedKind::Move { .. }))
-    {
-        state::staged_carry::incoming_changes(repository, state_current, state_target)
-            .await
-            .forward::<SyncError>(
-                "Failed to compare the staged directories with the incoming revision",
-            )?
-    } else {
-        Vec::new()
-    };
+    // Collected at the first staged directory delete or move, which alone reads it.
+    let mut incoming_changes: Option<Vec<NodeChange>> = None;
     for staged in staged_paths {
         let refused = match &staged.kind {
             StagedKind::Modify => {
@@ -1338,7 +1336,12 @@ async fn refuse_staged_paths_the_revision_changes(
                         || (staged_node_is_directory(repository, state_current, &staged.path)
                             .await?
                             && state::staged_carry::directory_changes_below(
-                                &incoming_changes,
+                                collected_incoming_changes(
+                                    repository,
+                                    states,
+                                    &mut incoming_changes,
+                                )
+                                .await?,
                                 &staged.path,
                                 true,
                             )))
@@ -1348,7 +1351,8 @@ async fn refuse_staged_paths_the_revision_changes(
                     || incoming(&staged.path).await? != IncomingChange::None
                     || (staged_node_is_directory(repository, state_current, from).await?
                         && state::staged_carry::directory_changes_below(
-                            &incoming_changes,
+                            collected_incoming_changes(repository, states, &mut incoming_changes)
+                                .await?,
                             from,
                             false,
                         ))
@@ -1372,6 +1376,25 @@ async fn refuse_staged_paths_the_revision_changes(
         }
     }
     Ok(())
+}
+
+/// The changes the incoming revision makes against the current one, `states`, collected into
+/// `collected` on the first call and answered from it after.
+async fn collected_incoming_changes<'a>(
+    repository: &Arc<RepositoryContext>,
+    states: (&Arc<State>, &Arc<State>),
+    collected: &'a mut Option<Vec<NodeChange>>,
+) -> Result<&'a [NodeChange], SyncError> {
+    if collected.is_none() {
+        *collected = Some(
+            state::staged_carry::incoming_changes(repository, states.0, states.1)
+                .await
+                .forward::<SyncError>(
+                    "Failed to compare the staged directories with the incoming revision",
+                )?,
+        );
+    }
+    Ok(collected.as_deref().unwrap_or_default())
 }
 
 /// Boxed version of [`sync`] for cross-crate use.

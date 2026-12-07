@@ -39,6 +39,7 @@ mod layer;
 mod link;
 mod lock;
 mod merge;
+mod merge_carry;
 mod metadata;
 mod node;
 mod notification;

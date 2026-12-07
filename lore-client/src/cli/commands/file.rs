@@ -335,13 +335,14 @@ pub struct FileStageArgs {
     /// Stage a file that has no change.
     ///
     /// The file stays staged, and `lore status` lists it as
-    /// `M <path> (unchanged)`, until it is committed with
-    /// `lore commit --unchanged release`, or unstaged. Staged files, unchanged
-    /// or not, stay staged through `lore sync` on the same branch.
-    /// `lore commit --unchanged keep` keeps staged only the files that have no
-    /// change. Staging a directory with `--unchanged` walks the filesystem
-    /// under it, as `--scan` does, and stages every file the view and the
-    /// ignore file allow.
+    /// `M <path> (unchanged)`, until a commit ends its staging, or it is
+    /// unstaged. A commit ends it once the file is committed with an edit, and
+    /// `lore commit`, which releases unchanged files by default, ends it while
+    /// the file has none. With `lore commit --unchanged keep`, `keep` leaves the
+    /// files that have no change staged against the new revision. Staged files,
+    /// unchanged or not, stay staged through `lore sync` on the same branch.
+    /// Staging a directory with `--unchanged` walks the filesystem under it, as
+    /// `--scan` does, and stages every file the view and the ignore file allow.
     #[clap(long, action)]
     unchanged: bool,
 

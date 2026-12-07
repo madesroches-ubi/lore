@@ -2395,10 +2395,10 @@ typedef struct lore_repository_status_file_event_data_t {
   uint8_t flag_conflict_theirs;
   // Non-zero when the file differs from the recorded state.
   uint8_t flag_dirty;
-  // Non-zero when the change is a staged modification of a file that carries no change.
-  uint8_t flag_unchanged;
   // Previous path of the file when it was moved or copied. Empty otherwise.
   struct lore_string_t from_path;
+  // Non-zero when the change is a staged modification of a file that carries no change.
+  uint8_t flag_unchanged;
 } lore_repository_status_file_event_data_t;
 
 // Counts of directories and files in the repository tree.

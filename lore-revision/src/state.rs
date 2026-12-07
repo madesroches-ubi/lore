@@ -7358,19 +7358,20 @@ impl State {
 ///   each dirty path against the new current via [`crate::file::dirty::dirty`],
 ///   comparing files where `realized`. Only dirty nodes carry over; the prior
 ///   staged merkle tree is discarded.
-/// - `carry_staged` holds a token: the staged paths carry over as well, staged again against the
-///   new current ([`staged_carry::restage_carried`]) on top of the dirty ones, which the dirty
-///   carry then takes apart from the staged nodes. The staged tree itself is still discarded, so
-///   a change a stage cannot re-create is not carried.
+/// - `carry_staged` holds a token: the staged paths it holds, those
+///   [`staged_carry::collect_staged_paths`] collected from the staged anchor, carry over as well,
+///   staged again against the new current ([`staged_carry::restage_carried`]) on top of the dirty
+///   ones, which the dirty carry then takes apart from the staged nodes. The staged tree itself is
+///   still discarded, so a change a stage cannot re-create is not carried.
 ///
 /// Wraps [`rebase_staged_state_in`] with the instance anchor I/O.
-pub async fn rebase_staged_anchor(
+pub(crate) async fn rebase_staged_anchor(
     repository: Arc<RepositoryContext>,
     operation: &Arc<InstanceOperationImpl>,
     new_current_signature: Hash,
     force: bool,
     realized: bool,
-    carry_staged: Option<&RepositoryWriteToken>,
+    carry_staged: Option<(&RepositoryWriteToken, &[staged_carry::StagedPath])>,
 ) -> Result<(), StateError> {
     let Some(old_staged_signature) = crate::instance::load_staged_revision(&repository)
         .await
@@ -7389,15 +7390,6 @@ pub async fn rebase_staged_anchor(
     // A failed rebase leaves no staged anchor: the old one was built on the revision the working
     // tree has just left, so putting it back would show the incoming changes as reverted.
     let carried = async {
-        let staged_paths = match carry_staged {
-            Some(_) => {
-                let old_staged =
-                    State::deserialize(repository.clone(), old_staged_signature).await?;
-                staged_carry::collect_staged_paths(&repository, &old_staged).await?
-            }
-            None => Vec::new(),
-        };
-
         let rebased_signature = rebase_staged_state_in(
             operation,
             repository.clone(),
@@ -7414,7 +7406,7 @@ pub async fn rebase_staged_anchor(
 
         let mut skipped: Vec<RelativePath> = Vec::new();
         let rebased_signature = match carry_staged {
-            Some(token) if !staged_paths.is_empty() => {
+            Some((token, staged_paths)) if !staged_paths.is_empty() => {
                 let state_current =
                     State::deserialize(repository.clone(), new_current_signature).await?;
                 let state = match rebased_signature {
@@ -7434,7 +7426,7 @@ pub async fn rebase_staged_anchor(
                     operation,
                     &state_current,
                     &state,
-                    &staged_paths,
+                    staged_paths,
                 ))
                 .await?;
                 skipped = left;

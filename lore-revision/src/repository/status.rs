@@ -199,12 +199,12 @@ pub struct LoreRepositoryStatusFileEventData {
     /// Non-zero when the file differs from the recorded state.
     #[serde(with = "u8_as_bool")]
     pub flag_dirty: u8,
-    /// Non-zero when the change is a staged modification of a file that carries no change.
-    #[serde(with = "u8_as_bool")]
-    pub flag_unchanged: u8,
 
     /// Previous path of the file when it was moved or copied. Empty otherwise.
     pub from_path: LoreString,
+    /// Non-zero when the change is a staged modification of a file that carries no change.
+    #[serde(with = "u8_as_bool")]
+    pub flag_unchanged: u8,
 }
 
 impl LoreRepositoryStatusFileEventData {
@@ -224,7 +224,6 @@ impl LoreRepositoryStatusFileEventData {
             action: LoreFileAction::from(change.action),
             r#type: node_type,
             flag_dirty: change.flags.is_dirty().into(),
-            flag_unchanged: 0,
             flag_staged: change.flags.is_stage().into(),
             flag_merged: change.flags.is_merge().into(),
             flag_conflict: change.flags.is_conflict().into(),
@@ -233,6 +232,7 @@ impl LoreRepositoryStatusFileEventData {
             flag_conflict_mine: change.flags.is_conflict_mine().into(),
             flag_conflict_theirs: change.flags.is_conflict_theirs().into(),
             from_path: change.move_source().map(|path| path.as_str()).into(),
+            flag_unchanged: 0,
         }
     }
 
@@ -430,14 +430,9 @@ pub struct StatusOptions {
     ///
     /// When `false` (default), status reports the currently tracked state:
     /// the staged revision (if any) plus all files and directories marked
-    /// dirty in the repository. The filesystem is read only to tell the staged
-    /// files that carry no change (flagged unchanged), so a status of a
-    /// repository with nothing staged reads none. The read compares size,
-    /// modified time and, when those do not settle it, content, so a staged
-    /// file of the same size but another modified time is hashed on every run
-    /// until a run holding a write token records its modified time. Only such
-    /// a run stamps a probe file in the dot directory, to read the filesystem
-    /// clock.
+    /// dirty in the repository. No filesystem reads are performed beyond the
+    /// existing dirty flags: a staged file is flagged unchanged where its
+    /// staged node holds what the current revision's node holds.
     ///
     /// When `true`, the filesystem is walked under each requested path,
     /// every file is reconciled against the current revision, and dirty
@@ -819,9 +814,6 @@ struct StagedDiff {
     summary: Arc<StatusSummaryStats>,
     show_scan: bool,
     check_dirty: Option<Arc<InstanceOperationImpl>>,
-    /// The operation a staged file is read through to tell whether it carries a change, which a
-    /// run comparing against a staged state always holds.
-    operation: Option<Arc<InstanceOperationImpl>>,
     cleared_links: Arc<parking_lot::Mutex<Vec<LinkedState>>>,
     /// As [`ScanReport::moves_from`].
     moves_from: Option<Arc<State>>,
@@ -877,54 +869,55 @@ async fn report_staged_changes(
             cleared_dirty = true;
         }
 
-        emit_staged_change(change, summary, cleared_dirty, diff.operation.as_deref()).await?;
+        emit_staged_change(change, summary, cleared_dirty).await?;
     }
     Ok(())
 }
 
-/// Whether `change` is a staged modification of a file that carries no change: the file on disk
-/// holds the mode and the content the current revision holds at the path, as
-/// [`state::file_unchanged_against_current`] decides.
+/// Whether `change` is a staged modification of a file that carries no change: the staged node
+/// holds the content hash, the size and the mode the current revision's node holds at the path.
+///
+/// Reads the two nodes alone, not the working tree: an edit made on disk after the file was staged
+/// shows through the dirty flag.
 ///
 /// A file that keeps its name but carries a staged move, as the children of a directory staged as a
 /// case-only rename do, is not a staged modification: the move covers it, so it is never unchanged.
-///
-/// Reads the working tree through `operation`, and so only for a staged modification of a file.
-async fn staged_change_is_unchanged(
-    operation: &InstanceOperationImpl,
-    change: &NodeChange,
-) -> Result<bool, StatusError> {
+async fn staged_change_is_unchanged(change: &NodeChange) -> Result<bool, StatusError> {
     if !change.flags.is_stage()
         || change.action != FileAction::Keep
         || change.flags.is_merge()
         || !change.from.mapping.node.is_valid_node_id()
+        || !change.to.mapping.node.is_valid_node_id()
         || FileAction::from_node_flags(change.to.flags.bits()) != FileAction::Keep
     {
         return Ok(false);
     }
-    let current_node = change
+    let current = change
         .from
         .get_node()
         .await
         .forward::<StatusError>("loading the current node of a staged file")?;
-    state::file_unchanged_against_current(
-        &change.from.mapping.repository,
-        &current_node,
-        change.path(),
-        operation,
-    )
-    .await
-    .forward::<StatusError>("comparing staged file against filesystem")
+    if !current.is_file() {
+        return Ok(false);
+    }
+    let staged = change
+        .to
+        .get_node()
+        .await
+        .forward::<StatusError>("loading the staged node of a staged file")?;
+    Ok(staged.is_file()
+        && staged.address.hash == current.address.hash
+        && staged.size == current.size
+        && !crate::util::fs::mode_changed(current.mode, staged.mode))
 }
 
 /// Counts `change` into `summary` where it is dirty, unless `cleared_dirty`, and sends it as a
 /// status file event, without its dirty flag where `cleared_dirty`, and with its unchanged flag
-/// where `operation` is given and finds the staged file unchanged.
+/// where [`staged_change_is_unchanged`] says so.
 async fn emit_staged_change(
     change: &NodeChange,
     summary: &StatusSummaryStats,
     cleared_dirty: bool,
-    operation: Option<&InstanceOperationImpl>,
 ) -> Result<(), StatusError> {
     if change.flags.is_dirty() && !cleared_dirty {
         summary.classify(change);
@@ -934,9 +927,7 @@ async fn emit_staged_change(
     if cleared_dirty {
         data.flag_dirty = 0;
     }
-    if let Some(operation) = operation {
-        data.flag_unchanged = staged_change_is_unchanged(operation, change).await?.into();
-    }
+    data.flag_unchanged = staged_change_is_unchanged(change).await?.into();
     event::LoreEvent::RepositoryStatusFile(data).send();
     Ok(())
 }
@@ -953,7 +944,7 @@ async fn report_staged_directory_move(
     let Some(moved) = directory_move(repository, current, change).await? else {
         return Ok(false);
     };
-    emit_staged_change(&moved, summary, false, None).await?;
+    emit_staged_change(&moved, summary, false).await?;
     Ok(true)
 }
 
@@ -2001,9 +1992,8 @@ impl TreeDiffPlan {
     }
 
     /// Whether either phase reads the working tree, and so whether an operation is opened at all.
-    /// The staged comparison reads it to tell a staged file that carries no change.
     fn reads_working_tree(&self) -> bool {
-        self.compare_staged || self.scan
+        self.checks_dirty() || self.scan
     }
 }
 
@@ -2011,8 +2001,7 @@ impl TreeDiffPlan {
 ///
 /// One operation covers whichever phases `plan` asks for. Beginning an operation freezes a
 /// provider's view of the working tree, so a run that both checks dirty flags and scans reads a
-/// single snapshot rather than two that may disagree; a run comparing no staged state and
-/// scanning nothing opens none.
+/// single snapshot rather than two that may disagree; a run reading neither opens none.
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 async fn report_tree_diffs(
@@ -2039,7 +2028,6 @@ async fn report_tree_diffs(
                     summary: summary.clone(),
                     show_scan: plan.scan,
                     check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
-                    operation: operation.clone(),
                     cleared_links: Arc::default(),
                     moves_from: moves_from.clone(),
                 };

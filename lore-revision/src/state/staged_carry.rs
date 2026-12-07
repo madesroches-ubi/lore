@@ -4,6 +4,7 @@
 //! holds, how each stands against the revision a sync moves to, and their staging again on top of
 //! that revision.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lore_base::lore_warn;
@@ -72,13 +73,10 @@ pub(crate) async fn collect_staged_paths(
     .await?;
 
     let mut carried: Vec<StagedPath> = Vec::new();
-    let mut covered: Vec<RelativePath> = Vec::new();
+    let mut covered: HashSet<String> = HashSet::new();
     for change in changes.iter().filter(|change| change.flags.is_stage()) {
         let path = change.path().clone();
-        if covered
-            .iter()
-            .any(|directory| path.is_below_ignore_case(directory))
-        {
+        if below_covered(&covered, &path) {
             continue;
         }
         let side = change.resolved_side();
@@ -104,7 +102,7 @@ pub(crate) async fn collect_staged_paths(
             }
         };
         if directory && matches!(kind, StagedKind::Delete | StagedKind::Move { .. }) {
-            covered.push(path.clone());
+            covered.insert(path.as_lowercase_str().to_owned());
         }
         if directory && matches!(kind, StagedKind::Move { .. }) {
             staged_files_below(repository, &current, staged, &path, &mut carried).await?;
@@ -112,6 +110,20 @@ pub(crate) async fn collect_staged_paths(
         carried.push(StagedPath { path, kind });
     }
     Ok(carried)
+}
+
+/// Whether `path` lies below a directory of `covered`, which holds lowercase paths. Looks up each
+/// ancestor of `path` rather than keeping the last covered directory: the changes are ordered by
+/// their spelled path, which puts `a/b.txt` between `a/b` and `a/b/c`, and `covered` compares paths
+/// ignoring case.
+fn below_covered(covered: &HashSet<String>, path: &RelativePath) -> bool {
+    if covered.is_empty() {
+        return false;
+    }
+    let lowercase = path.as_lowercase_str();
+    lowercase
+        .match_indices('/')
+        .any(|(at, _)| covered.contains(&lowercase[..at]))
 }
 
 /// Adds to `carried` the files staged below the directory `staged` holds at `directory`, which was
@@ -330,8 +342,9 @@ pub(crate) async fn restage_carried(
     }
 
     // Added directories are staged first, then the rest. Paths staged with the same options are
-    // staged in one call, which loads and serializes the layers once. Only a batch that fails is staged again one path at a time, to skip the paths
-    // that cannot be staged and keep the others.
+    // staged in one call, which loads and serializes the layers once. Only a batch that fails is
+    // staged again one path at a time, to skip the paths that cannot be staged and keep the
+    // others.
     let mut whole: Vec<&RelativePath> = Vec::new();
     // A move's destination and a delete are staged without `unchanged`, which would scan the
     // directory in full and stage what lies there unstaged: a file on disk with no node, or a
