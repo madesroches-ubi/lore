@@ -53,6 +53,8 @@ pub(crate) struct StagedPath {
 /// ordered by path so that a directory comes before what is below it.
 ///
 /// A path below a deleted or moved directory is left out: the change to the directory carries it.
+/// The files staged below a moved directory, which the diff does not report, are found apart
+/// ([`staged_files_below`]).
 /// A directory that only holds staged files carries nothing of its own.
 pub(crate) async fn collect_staged_paths(
     repository: &Arc<RepositoryContext>,
@@ -61,7 +63,7 @@ pub(crate) async fn collect_staged_paths(
     let current = State::deserialize(repository.clone(), staged.parent_self()).await?;
     let changes = super::diff_collect(
         repository.clone(),
-        current,
+        current.clone(),
         repository.clone(),
         staged.clone(),
         None,
@@ -104,9 +106,66 @@ pub(crate) async fn collect_staged_paths(
         if directory && matches!(kind, StagedKind::Delete | StagedKind::Move { .. }) {
             covered.push(path.clone());
         }
+        if directory && matches!(kind, StagedKind::Move { .. }) {
+            staged_files_below(repository, &current, staged, &path, &mut carried).await?;
+        }
         carried.push(StagedPath { path, kind });
     }
     Ok(carried)
+}
+
+/// Adds to `carried` the files staged below the directory `staged` holds at `directory`, which was
+/// moved: a file added, or one whose content or mode differs from what `current` holds. The diff
+/// reports the move of the directory alone, and a move stages the directory without its children.
+/// What is staged only as moved with it needs nothing of its own, and what is deleted below it is
+/// not carried.
+async fn staged_files_below(
+    repository: &Arc<RepositoryContext>,
+    current: &Arc<State>,
+    staged: &Arc<State>,
+    directory: &RelativePath,
+    carried: &mut Vec<StagedPath>,
+) -> Result<(), StateError> {
+    let located = staged
+        .locate_node(repository.clone(), directory.as_str())
+        .await?;
+    let mut pending = vec![(directory.clone(), located.identity().node)];
+    while let Some((parent, parent_node)) = pending.pop() {
+        for (child_id, child) in staged
+            .node_children_with_node(repository.clone(), parent_node)
+            .await?
+        {
+            if child.is_deleted() || child.is_link() {
+                continue;
+            }
+            let name = staged.node_name_ref(repository.clone(), child_id).await?;
+            let path = parent.join(&*name);
+            drop(name);
+            if child.is_directory() {
+                if child.is_added() && child.is_staged() {
+                    carried.push(StagedPath {
+                        path: path.clone(),
+                        kind: StagedKind::AddDirectory,
+                    });
+                }
+                pending.push((path, child_id));
+            } else if child.is_staged() {
+                let kind = if child.is_added() {
+                    StagedKind::Add
+                } else if current
+                    .node(repository.clone(), child_id)
+                    .await
+                    .is_ok_and(|held| held.address != child.address || held.mode != child.mode)
+                {
+                    StagedKind::Modify
+                } else {
+                    continue;
+                };
+                carried.push(StagedPath { path, kind });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How the revision a sync moves to holds a path the current revision holds, or holds not.
@@ -386,7 +445,7 @@ pub(crate) async fn restage_unchanged(
     if carried.is_empty() {
         return Ok(());
     }
-    let (signature, _) = restage_carried(
+    let (signature, skipped) = restage_carried(
         repository,
         token,
         operation,
@@ -404,6 +463,16 @@ pub(crate) async fn restage_unchanged(
         crate::instance::store_staged_anchor(repository, anchor)
             .await
             .forward::<StateError>("Failed to serialize staged anchor")?;
+    }
+    if !skipped.is_empty() && !crate::lore::execution_context().globals().dry_run() {
+        crate::file::dirty::dirty_relative_paths_in_operation(
+            operation,
+            repository.clone(),
+            skipped,
+            None,
+        )
+        .await
+        .forward::<StateError>("Failed to keep the paths left unstaged dirty")?;
     }
     Ok(())
 }

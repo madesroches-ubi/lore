@@ -401,6 +401,53 @@ async fn a_sync_carries_a_staged_move_the_revision_leaves_alone() {
     .await;
 }
 
+/// A file edited or added below a staged directory move stays staged through a sync, with the
+/// content it was staged with: the carry restages the move first, then what lies below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_keeps_staged_changes_below_a_staged_directory_move() {
+    run(
+        "a_sync_keeps_staged_changes_below_a_staged_directory_move",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_move(&instance, "dir", "moved").await;
+            write(&instance, "moved/c.txt", "edited");
+            write(&instance, "moved/n.txt", "added");
+            stage(&instance, &instance.path.join("moved/c.txt")).await;
+            stage(&instance, &instance.path.join("moved/n.txt")).await;
+            let edited = staged_node(&instance, "moved/c.txt")
+                .await
+                .expect("The edited file is staged")
+                .address
+                .hash;
+            let added = staged_node(&instance, "moved/n.txt")
+                .await
+                .expect("The added file is staged")
+                .address
+                .hash;
+
+            sync_to(&instance, second).await.expect("Failed to sync");
+            assert_eq!(current(&instance).await, second);
+            assert!(
+                staged_node(&instance, "moved")
+                    .await
+                    .is_some_and(|node| node.is_staged())
+            );
+            for (path, hash) in [("moved/c.txt", edited), ("moved/n.txt", added)] {
+                let node = staged_node(&instance, path)
+                    .await
+                    .unwrap_or_else(|| panic!("{path} lost"));
+                assert!(node.is_staged(), "{path} is not staged");
+                assert_eq!(node.address.hash, hash, "{path} lost its staged content");
+            }
+        },
+    )
+    .await;
+}
+
 /// A commit that keeps the staged files that carry no change leaves them staged against the new
 /// revision, beside the revision the other staged file makes; one that releases them leaves
 /// nothing staged of them. A commit of nothing but such files makes no revision under either: one

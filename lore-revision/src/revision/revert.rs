@@ -264,7 +264,7 @@ pub(crate) async fn revert(
         Ok(signature)
     }
     .await;
-    if !staged_anchor_replaced {
+    if !staged_anchor_replaced && !execution_context().globals().dry_run() {
         crate::merge_carry::delete(repository)
             .await
             .forward::<MergeError>("clearing merge tracking carry")?;
