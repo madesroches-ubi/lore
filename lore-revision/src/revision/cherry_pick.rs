@@ -22,6 +22,7 @@ use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore_info;
+use crate::lore_warn;
 use crate::metadata::MetadataInherit;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
@@ -279,9 +280,16 @@ pub(crate) async fn cherry_pick(
     }
     .await;
     if !staged_anchor_replaced && !execution_context().globals().dry_run() {
-        crate::merge_carry::delete(repository)
+        let cleared = crate::merge_carry::delete(repository)
             .await
-            .forward::<MergeError>("clearing merge tracking carry")?;
+            .forward::<MergeError>("clearing merge tracking carry");
+        match cleared {
+            // The failure of the operation is the one to report, not that of its cleanup.
+            Err(error) if result.is_err() => {
+                lore_warn!("Failed to clear the carry of a failed operation: {error}");
+            }
+            cleared => cleared?,
+        }
     }
     result
 }

@@ -451,6 +451,45 @@ async fn a_sync_keeps_staged_changes_below_a_staged_directory_move() {
     .await;
 }
 
+/// A file deleted below a staged directory move stays staged as deleted through a sync: the carry
+/// stages the delete after the move, as nothing else marks it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_keeps_a_staged_delete_below_a_staged_directory_move() {
+    run(
+        "a_sync_keeps_a_staged_delete_below_a_staged_directory_move",
+        &["a.txt", "b.txt", "dir/c.txt", "dir/d.txt"],
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_move(&instance, "dir", "moved").await;
+            std::fs::remove_file(instance.path.join("moved/c.txt")).expect("remove");
+            stage(&instance, &instance.path.join("moved/c.txt")).await;
+            let deleted = staged_node(&instance, "moved/c.txt")
+                .await
+                .expect("The deleted file is held");
+            assert!(deleted.is_deleted() && deleted.is_staged());
+
+            sync_to(&instance, second).await.expect("Failed to sync");
+            assert_eq!(current(&instance).await, second);
+            assert!(!instance.path.join("moved/c.txt").exists());
+            let node = staged_node(&instance, "moved/c.txt")
+                .await
+                .expect("The deleted file lost");
+            assert!(
+                node.is_deleted() && node.is_staged(),
+                "The delete is not staged"
+            );
+            let sibling = staged_node(&instance, "moved/d.txt")
+                .await
+                .expect("The sibling is held");
+            assert!(!sibling.is_deleted());
+        },
+    )
+    .await;
+}
+
 /// A commit that keeps the staged files that carry no change leaves them staged against the new
 /// revision, beside the revision the other staged file makes; one that releases them leaves
 /// nothing staged of them. A commit of nothing but such files makes no revision under either: one
@@ -1227,6 +1266,206 @@ async fn a_failed_merge_leaves_no_carry_for_a_later_abort() {
             .await
             .expect("Failed to abort the merge");
             assert!(!is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// Commits the merge, cherry-pick or revert the instance holds pending.
+async fn commit_pending(instance: &Instance) -> Hash {
+    lore_revision::commit::commit_boxed(
+        instance.repository.clone(),
+        &instance.write_token,
+        CommitOptions::new("Finish".to_string()),
+    )
+    .await
+    .expect("Failed to commit the pending change")
+}
+
+/// Branches `feature` off the current revision with an edit to `b.txt` and returns to the default
+/// branch with an edit to `dir/c.txt`, answering the revision the feature branch holds.
+async fn diverge(instance: &Instance) -> Hash {
+    create_branch(instance, "feature").await;
+    let feature = commit_edits(instance, &[Edit::Write("b.txt", "feature")], "Feature").await;
+    switch_to(instance, lore_revision::branch::DEFAULT_DEFAULT_NAME).await;
+    commit_edits(instance, &[Edit::Write("dir/c.txt", "main")], "Main").await;
+    feature
+}
+
+/// A merge that commits, a cherry-pick and a revert each keep a file staged as unchanged staged
+/// through the commit they make.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_a_cherry_pick_and_a_revert_carry_a_staged_unchanged_file_through_their_commit() {
+    run(
+        "a_merge_a_cherry_pick_and_a_revert_carry_a_staged_unchanged_file_through_their_commit",
+        &TREE,
+        |instance| async move {
+            diverge(&instance).await;
+
+            stage_unchanged(&instance, "a.txt").await;
+            let before = current(&instance).await;
+            let merged = start_merge(&instance, "feature", false)
+                .await
+                .expect("Failed to merge");
+            assert_ne!(merged, before);
+            assert_eq!(current(&instance).await, merged);
+            assert!(is_staged(&instance, "a.txt").await);
+            assert_eq!(
+                std::fs::read_to_string(instance.path.join("b.txt")).expect("read"),
+                "feature"
+            );
+
+            // Fresh unchanged file for each next operation.
+            lore_revision::file::unstage::unstage(
+                instance.repository.clone(),
+                &instance.write_token,
+                LoreArray::from_vec(vec![LoreString::from(
+                    instance.path.join("a.txt").as_path(),
+                )]),
+                Default::default(),
+            )
+            .await
+            .expect("Failed to unstage");
+            stage_unchanged(&instance, "a.txt").await;
+            let edited =
+                commit_edits(&instance, &[Edit::Write("dir/c.txt", "again")], "Edit").await;
+            stage_unchanged(&instance, "a.txt").await;
+            let reverted = lore_revision::revision::revert::revert_boxed(
+                instance.repository.clone(),
+                &instance.write_token,
+                edited,
+                lore_revision::revision::revert::RevertOptions {
+                    message: "Revert".to_string(),
+                    no_commit: false,
+                },
+            )
+            .await
+            .expect("Failed to revert");
+            assert_ne!(reverted, edited);
+            assert!(is_staged(&instance, "a.txt").await);
+
+            lore_revision::file::unstage::unstage(
+                instance.repository.clone(),
+                &instance.write_token,
+                LoreArray::from_vec(vec![LoreString::from(
+                    instance.path.join("a.txt").as_path(),
+                )]),
+                Default::default(),
+            )
+            .await
+            .expect("Failed to unstage");
+            switch_to(&instance, "feature").await;
+            let picked_from =
+                commit_edits(&instance, &[Edit::Write("b.txt", "pick")], "Pick").await;
+            switch_to(&instance, lore_revision::branch::DEFAULT_DEFAULT_NAME).await;
+            stage_unchanged(&instance, "a.txt").await;
+            let picked = super::instance::cherry_pick(&instance, picked_from, "Picked").await;
+            assert_eq!(current(&instance).await, picked);
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A merge left pending leaves a staged unchanged file out of the staged state, until its commit
+/// stages it again or its abort restores it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_merge_holds_a_staged_unchanged_file_out_until_its_commit_or_abort() {
+    run(
+        "a_pending_merge_holds_a_staged_unchanged_file_out_until_its_commit_or_abort",
+        &TREE,
+        |instance| async move {
+            diverge(&instance).await;
+            stage_unchanged(&instance, "a.txt").await;
+
+            start_merge(&instance, "feature", true)
+                .await
+                .expect("Failed to merge");
+            assert!(!is_staged(&instance, "a.txt").await);
+            lore_revision::branch::merge::branch_merge_abort(
+                instance.repository.clone(),
+                &instance.write_token,
+                None,
+                false,
+            )
+            .await
+            .expect("Failed to abort the merge");
+            assert!(is_staged(&instance, "a.txt").await);
+
+            start_merge(&instance, "feature", true)
+                .await
+                .expect("Failed to merge");
+            assert!(!is_staged(&instance, "a.txt").await);
+            commit_pending(&instance).await;
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A merge that stops on a conflict leaves a staged unchanged file out until its abort restores it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_stopped_on_a_conflict_holds_a_staged_unchanged_file_out_until_its_abort() {
+    run(
+        "a_merge_stopped_on_a_conflict_holds_a_staged_unchanged_file_out_until_its_abort",
+        &TREE,
+        |instance| async move {
+            create_branch(&instance, "feature").await;
+            commit_edits(&instance, &[Edit::Write("b.txt", "feature")], "Feature").await;
+            switch_to(&instance, lore_revision::branch::DEFAULT_DEFAULT_NAME).await;
+            commit_edits(&instance, &[Edit::Write("b.txt", "main")], "Main").await;
+            stage_unchanged(&instance, "a.txt").await;
+
+            start_merge(&instance, "feature", false)
+                .await
+                .expect("Failed to start the merge");
+            assert!(!is_staged(&instance, "a.txt").await);
+            lore_revision::branch::merge::branch_merge_abort(
+                instance.repository.clone(),
+                &instance.write_token,
+                None,
+                false,
+            )
+            .await
+            .expect("Failed to abort the merge");
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A merge, a cherry-pick and a revert refuse another staged change, and leave the current
+/// revision and the staged file as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_a_cherry_pick_and_a_revert_refuse_another_staged_change() {
+    run(
+        "a_merge_a_cherry_pick_and_a_revert_refuse_another_staged_change",
+        &TREE,
+        |instance| async move {
+            let feature = diverge(&instance).await;
+            let before = current(&instance).await;
+            write(&instance, "dir/c.txt", "edited");
+            stage(&instance, &instance.path.join("dir/c.txt")).await;
+
+            assert!(start_merge(&instance, "feature", false).await.is_err());
+            assert!(
+                super::instance::try_cherry_pick(&instance, feature, "Pick")
+                    .await
+                    .is_err()
+            );
+            let reverted = lore_revision::revision::revert::revert_boxed(
+                instance.repository.clone(),
+                &instance.write_token,
+                feature,
+                lore_revision::revision::revert::RevertOptions {
+                    message: "Revert".to_string(),
+                    no_commit: false,
+                },
+            )
+            .await;
+            assert!(reverted.is_err());
+            assert_eq!(current(&instance).await, before);
+            assert!(is_staged(&instance, "dir/c.txt").await);
         },
     )
     .await;

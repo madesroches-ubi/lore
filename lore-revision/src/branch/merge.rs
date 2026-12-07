@@ -1074,7 +1074,7 @@ pub async fn merge_start(
             } = match merged {
                 Ok(merged) => merged,
                 Err(error) => {
-                    clear_carry_of_failed_merge(&repository).await?;
+                    clear_carry_of_failed_merge(&repository).await;
                     return Err(error);
                 }
             };
@@ -1181,7 +1181,7 @@ pub async fn merge_start(
             )
             .await;
             if result.is_err() {
-                clear_carry_of_failed_merge(&repository).await?;
+                clear_carry_of_failed_merge(&repository).await;
             }
             result
         }
@@ -1192,21 +1192,27 @@ pub async fn merge_start(
 /// progress: the staged anchor holds the merge, and its commit or abort replays the carry. A
 /// failure before the staged anchor was replaced leaves nothing to replay it, and a stale carry
 /// would re-stage files the user has since unstaged. A dry run stores no carry.
-async fn clear_carry_of_failed_merge(
-    repository: &Arc<RepositoryContext>,
-) -> Result<(), MergeError> {
+///
+/// A failure to clear is logged and not returned, the failure of the merge being the one to report.
+async fn clear_carry_of_failed_merge(repository: &Arc<RepositoryContext>) {
     if execution_context().globals().dry_run() {
-        return Ok(());
+        return;
     }
-    let (_, state_staged_opt, _) = State::deserialize_current_and_staged(repository.clone())
-        .await
-        .forward::<MergeError>("deserializing staged state")?;
-    if state_staged_opt.is_some_and(|state| state.is_merge_or_cherry_pick_or_revert()) {
-        return Ok(());
+    let cleared = async {
+        let (_, state_staged_opt, _) = State::deserialize_current_and_staged(repository.clone())
+            .await
+            .forward::<MergeError>("deserializing staged state")?;
+        if state_staged_opt.is_some_and(|state| state.is_merge_or_cherry_pick_or_revert()) {
+            return Ok(());
+        }
+        crate::merge_carry::delete(repository.clone())
+            .await
+            .forward::<MergeError>("clearing merge tracking carry")
     }
-    crate::merge_carry::delete(repository.clone())
-        .await
-        .forward::<MergeError>("clearing merge tracking carry")
+    .await;
+    if let Err(error) = cleared {
+        lore_warn!("Failed to clear the carry of a failed merge: {error}");
+    }
 }
 
 /// Merge a specific linked repository, with the links nested in it (`MergeScope::Link`).

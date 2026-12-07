@@ -117,8 +117,9 @@ pub(crate) async fn collect_staged_paths(
 /// Adds to `carried` the files staged below the directory `staged` holds at `directory`, which was
 /// moved: a file added, or one whose content or mode differs from what `current` holds. The diff
 /// reports the move of the directory alone, and a move stages the directory without its children.
-/// What is staged only as moved with it needs nothing of its own, and what is deleted below it is
-/// not carried.
+/// What is staged only as moved with it needs nothing of its own. A file staged as deleted below it
+/// is carried as a delete, which [`restage_carried`] stages after the move, as nothing else
+/// marks it.
 async fn staged_files_below(
     repository: &Arc<RepositoryContext>,
     current: &Arc<State>,
@@ -135,7 +136,17 @@ async fn staged_files_below(
             .node_children_with_node(repository.clone(), parent_node)
             .await?
         {
-            if child.is_deleted() || child.is_link() {
+            if child.is_link() {
+                continue;
+            }
+            if child.is_deleted() {
+                if child.is_staged() && child.is_file() {
+                    let name = staged.node_name_ref(repository.clone(), child_id).await?;
+                    carried.push(StagedPath {
+                        path: parent.join(&*name),
+                        kind: StagedKind::Delete,
+                    });
+                }
                 continue;
             }
             let name = staged.node_name_ref(repository.clone(), child_id).await?;
@@ -336,9 +347,12 @@ pub(crate) async fn restage_carried(
             StagedKind::Modify | StagedKind::Add => whole.push(&staged.path),
             StagedKind::AddDirectory => without_children.push(&staged.path),
             StagedKind::Delete => {
+                // A file deleted below a moved directory is held by `state`, once the move is
+                // staged, and by `state_current` at its old path alone.
                 if node_at(repository, state_current, &staged.path)
                     .await?
                     .is_some()
+                    || node_at(repository, state, &staged.path).await?.is_some()
                 {
                     dirty_only.push(&staged.path);
                 }
