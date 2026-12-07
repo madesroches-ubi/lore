@@ -1055,13 +1055,7 @@ pub async fn merge_start(
                 state_current.revision(),
             )
             .await?;
-            let MergeRepositoryResult {
-                mut signature,
-                has_conflicts,
-                state_staged,
-                endpoints,
-                ..
-            } = merge_repository(
+            let merged = merge_repository(
                 repository.clone(),
                 token,
                 branch,
@@ -1070,7 +1064,20 @@ pub async fn merge_start(
                 NodeMapping::root(repository.clone(), state_current.clone()),
                 &options.inherit_metadata,
             )
-            .await?;
+            .await;
+            let MergeRepositoryResult {
+                mut signature,
+                has_conflicts,
+                state_staged,
+                endpoints,
+                ..
+            } = match merged {
+                Ok(merged) => merged,
+                Err(error) => {
+                    clear_carry_of_failed_merge(&repository).await?;
+                    return Err(error);
+                }
+            };
 
             let dry_run = execution_context().globals().dry_run();
 
@@ -1163,8 +1170,8 @@ pub async fn merge_start(
                 )
                 .await?;
             }
-            merge_start_all(
-                repository,
+            let result = merge_start_all(
+                repository.clone(),
                 token,
                 branch,
                 options,
@@ -1172,9 +1179,34 @@ pub async fn merge_start(
                 current_branch,
                 if is_resume { state_staged_opt } else { None },
             )
-            .await
+            .await;
+            if result.is_err() {
+                clear_carry_of_failed_merge(&repository).await?;
+            }
+            result
         }
     }
+}
+
+/// Deletes the merge carry once a merge start failed, unless the failure left the merge in
+/// progress: the staged anchor holds the merge, and its commit or abort replays the carry. A
+/// failure before the staged anchor was replaced leaves nothing to replay it, and a stale carry
+/// would re-stage files the user has since unstaged. A dry run stores no carry.
+async fn clear_carry_of_failed_merge(
+    repository: &Arc<RepositoryContext>,
+) -> Result<(), MergeError> {
+    if execution_context().globals().dry_run() {
+        return Ok(());
+    }
+    let (_, state_staged_opt, _) = State::deserialize_current_and_staged(repository.clone())
+        .await
+        .forward::<MergeError>("deserializing staged state")?;
+    if state_staged_opt.is_some_and(|state| state.is_merge_or_cherry_pick_or_revert()) {
+        return Ok(());
+    }
+    crate::merge_carry::delete(repository.clone())
+        .await
+        .forward::<MergeError>("clearing merge tracking carry")
 }
 
 /// Merge a specific linked repository, with the links nested in it (`MergeScope::Link`).
@@ -5884,7 +5916,7 @@ pub(crate) async fn check_and_capture_dirty_for_merge(
     current_revision: Hash,
 ) -> Result<(), MergeError> {
     let Some(state_staged) = state_staged_opt else {
-        return Ok(());
+        return clear_stale_carry(&repository).await;
     };
 
     let has_staged = state_staged
@@ -5918,14 +5950,28 @@ pub(crate) async fn check_and_capture_dirty_for_merge(
         )
         .collect();
     // A dry run never writes the staged anchor, so nothing would clear the carry.
-    if carried.is_empty() || execution_context().globals().dry_run() {
+    if execution_context().globals().dry_run() {
         return Ok(());
+    }
+    if carried.is_empty() {
+        return clear_stale_carry(&repository).await;
     }
 
     crate::merge_carry::store(repository, current_revision, source_revision, &carried)
         .await
         .forward::<MergeError>("storing merge tracking carry")?;
     Ok(())
+}
+
+/// Deletes a carry an earlier operation left behind, so a merge with nothing to carry does not
+/// replay it. A dry run writes nothing.
+async fn clear_stale_carry(repository: &Arc<RepositoryContext>) -> Result<(), MergeError> {
+    if execution_context().globals().dry_run() {
+        return Ok(());
+    }
+    crate::merge_carry::delete(repository.clone())
+        .await
+        .forward::<MergeError>("clearing merge tracking carry")
 }
 
 /// The paths of `state_staged`, staged on `current_revision`, that hold files staged as

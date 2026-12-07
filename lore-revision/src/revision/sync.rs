@@ -1280,8 +1280,10 @@ async fn staged_node_is_directory(
 /// the revision adds it too, and one staged as deleted where the revision changes it, as realizing
 /// would restore it, unless `forward_changes` keeps the local state. A directory staged as added
 /// is refused, unless `forward_changes`, where the revision adds a file at its path. A move is
-/// refused where the revision changes its source or its destination. A file staged with a change is left to the
-/// realize, which refuses it as it refuses a modified file, or keeps it under `forward_changes`.
+/// refused where the revision changes its source or its destination. A file staged with a change
+/// is refused where the revision deletes it, unless `forward_changes`. Where the revision changes
+/// its content, it is left to the realize, which refuses it as it refuses a modified file, or
+/// keeps it under `forward_changes`.
 ///
 /// `states` are the current revision's and the incoming revision's.
 async fn refuse_staged_paths_the_revision_changes(
@@ -1315,9 +1317,17 @@ async fn refuse_staged_paths_the_revision_changes(
     for staged in staged_paths {
         let refused = match &staged.kind {
             StagedKind::Modify => {
-                incoming(&staged.path).await? != IncomingChange::None
-                    && staged_file_is_unchanged(repository, operation, state_current, &staged.path)
-                        .await?
+                let change = incoming(&staged.path).await?;
+                // A mode-only change is no content change, so the realize would delete the file.
+                (!forward_changes && change == IncomingChange::Deleted)
+                    || (change != IncomingChange::None
+                        && staged_file_is_unchanged(
+                            repository,
+                            operation,
+                            state_current,
+                            &staged.path,
+                        )
+                        .await?)
             }
             StagedKind::Add => {
                 !forward_changes && incoming(&staged.path).await? == IncomingChange::Added

@@ -34,11 +34,14 @@ use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::commit;
 use super::instance::commit_edits;
+use super::instance::create_branch;
 use super::instance::current;
 use super::instance::node_at;
 use super::instance::revision_state;
 use super::instance::run;
 use super::instance::stage;
+use super::instance::start_merge;
+use super::instance::switch_to;
 use super::instance::sync_to;
 use super::instance::working_tree;
 use super::instance::write;
@@ -886,6 +889,344 @@ async fn a_diverged_sync_refuses_a_staged_modification() {
             );
             assert_eq!(current(&instance).await, local);
             assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// Runs a sync of `instance` to `revision` under an execution context with `globals`.
+async fn sync_under(
+    instance: &Instance,
+    revision: Hash,
+    options: SyncOptions,
+    globals: LoreGlobalArgs,
+) -> Result<(), sync::SyncError> {
+    let execution = Arc::new(ExecutionContext::new_client(
+        globals.set_offline(),
+        EventDispatcher::no_dispatch(),
+    ));
+    execution.set_user_id("operator@example.com").await;
+    let repository = instance.repository.clone();
+    let token = instance.write_token.share();
+    LORE_CONTEXT
+        .scope(
+            execution,
+            sync::sync_boxed(
+                repository,
+                &token,
+                SyncOptions {
+                    revision: Some(revision.to_string()),
+                    ..options
+                },
+            ),
+        )
+        .await
+}
+
+/// A file staged as unchanged is refused where the revision deletes it, and a file staged with a
+/// change is too, unless the sync keeps the local changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_staged_file_the_revision_deletes() {
+    run(
+        "a_sync_refuses_a_staged_file_the_revision_deletes",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Delete("a.txt")], "Delete").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_unchanged(&instance, "a.txt").await;
+            let refused = sync_to(&instance, second).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, first);
+            assert!(instance.path.join("a.txt").exists());
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A file staged with a mode change alone holds the content of the revision, which a sync
+/// comparing content would delete along with the revision's deletion. It is refused.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_staged_mode_change_the_revision_deletes() {
+    run(
+        "a_sync_refuses_a_staged_mode_change_the_revision_deletes",
+        &TREE,
+        |instance| async move {
+            use std::os::unix::fs::PermissionsExt;
+
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Delete("a.txt")], "Delete").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            std::fs::set_permissions(
+                instance.path.join("a.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+            stage(&instance, &instance.path.join("a.txt")).await;
+            assert!(is_staged(&instance, "a.txt").await);
+
+            let refused = sync_to(&instance, second).await;
+            assert!(refused.is_err(), "{refused:?}");
+            assert_eq!(current(&instance).await, first);
+            assert!(instance.path.join("a.txt").exists());
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A sync that changes the view, or that moves to another branch, is refused while anything is
+/// staged, and leaves the staged file as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_changing_the_view_or_the_branch_is_refused_while_a_file_is_staged() {
+    run(
+        "a_sync_changing_the_view_or_the_branch_is_refused_while_a_file_is_staged",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            create_branch(&instance, "feature").await;
+            let feature = commit_edits(&instance, &[Edit::Write("b.txt", "feature")], "F").await;
+            switch_to(&instance, lore_revision::branch::DEFAULT_DEFAULT_NAME).await;
+            assert_eq!(current(&instance).await, first);
+            stage_unchanged(&instance, "a.txt").await;
+
+            let views = lore_base::test_util::TempDir::new("sync-staged-view-");
+            let view = views.to_path_buf().join("view");
+            std::fs::write(&view, b"").expect("write the view");
+            let refused = sync_under(
+                &instance,
+                first,
+                SyncOptions {
+                    view: Some(view),
+                    ..Default::default()
+                },
+                LoreGlobalArgs::default(),
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(sync::SyncError::InvalidArguments(_))),
+                "{refused:?}"
+            );
+            assert!(is_staged(&instance, "a.txt").await);
+
+            let refused = sync_to(&instance, feature).await;
+            assert!(
+                matches!(refused, Err(sync::SyncError::InvalidArguments(_))),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, first);
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A reset sync and a forced sync discard the staged state instead of refusing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_or_forced_sync_discards_the_staged_state() {
+    run(
+        "a_reset_or_forced_sync_discards_the_staged_state",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_unchanged(&instance, "a.txt").await;
+            sync_under(
+                &instance,
+                second,
+                SyncOptions {
+                    reset: true,
+                    ..Default::default()
+                },
+                LoreGlobalArgs::default(),
+            )
+            .await
+            .expect("A reset sync");
+            assert_eq!(current(&instance).await, second);
+            assert!(!has_staged_nodes(&instance).await);
+
+            sync_to(&instance, first).await.expect("Failed to sync");
+            stage_unchanged(&instance, "a.txt").await;
+            sync_under(
+                &instance,
+                second,
+                SyncOptions::default(),
+                LoreGlobalArgs {
+                    force: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("A forced sync");
+            assert_eq!(current(&instance).await, second);
+            assert!(!has_staged_nodes(&instance).await);
+        },
+    )
+    .await;
+}
+
+/// A file staged with a change stays staged, with its local content, through a sync that keeps
+/// the local changes where the revision changes its content.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_keeping_the_local_changes_keeps_a_staged_modification_the_revision_changes() {
+    run(
+        "a_sync_keeping_the_local_changes_keeps_a_staged_modification_the_revision_changes",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("a.txt", "theirs")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            write(&instance, "a.txt", "ours");
+            stage(&instance, &instance.path.join("a.txt")).await;
+            sync_forwarding(&instance, second)
+                .await
+                .expect("The sync keeping the local changes");
+            assert_eq!(current(&instance).await, second);
+            assert_eq!(
+                std::fs::read_to_string(instance.path.join("a.txt")).expect("a.txt"),
+                "ours"
+            );
+            assert!(is_staged(&instance, "a.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A release that commits nothing leaves the message and the keys it was given out of the next
+/// commit, which carries its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_that_commits_nothing_leaves_its_message_and_keys_out_of_the_next_commit() {
+    run(
+        "a_release_that_commits_nothing_leaves_its_message_and_keys_out_of_the_next_commit",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let commit_keyed = async |message: &str, key: &str| {
+                lore_revision::commit::commit_with_metadata_boxed(
+                    instance.repository.clone(),
+                    &instance.write_token,
+                    CommitOptions::new(message.to_string()),
+                    LoreArray::from_vec(vec![LoreString::from(key)]),
+                    LoreArray::from_vec(vec![LoreString::from("value")]),
+                    LoreArray::from_vec(vec![lore_revision::interface::LoreMetadataType::String]),
+                )
+                .await
+            };
+
+            // Dirty-only tracking keeps the staged state through the release.
+            write(&instance, "b.txt", "dirty");
+            mark_dirty(&instance, "b.txt").await;
+            stage_unchanged(&instance, "a.txt").await;
+            let released = commit_keyed("Nothing", "first_key")
+                .await
+                .expect("The release");
+            assert_eq!(released, first);
+            assert!(is_dirty(&instance, "b.txt").await);
+
+            write(&instance, "dir/c.txt", "edited");
+            stage(&instance, &instance.path.join("dir/c.txt")).await;
+            let second = commit_keyed("Real", "second_key")
+                .await
+                .expect("The commit");
+            assert_ne!(second, first);
+            let state = revision_state(&instance, second).await;
+            let metadata = lore_revision::metadata::Metadata::deserialize(
+                instance.repository.clone(),
+                state.metadata_hash(),
+            )
+            .await
+            .expect("The metadata");
+            assert_eq!(
+                state
+                    .revision_metadata(instance.repository.clone())
+                    .await
+                    .expect("The revision metadata")
+                    .message,
+                "Real"
+            );
+            assert!(
+                metadata
+                    .find_typed("second_key")
+                    .expect("second_key")
+                    .is_some()
+            );
+            assert!(
+                metadata
+                    .find_typed("first_key")
+                    .expect("first_key")
+                    .is_none()
+            );
+        },
+    )
+    .await;
+}
+
+/// A merge that fails before it stages anything leaves no carry behind: a later merge, aborted,
+/// does not stage again a file unstaged since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_merge_leaves_no_carry_for_a_later_abort() {
+    run(
+        "a_failed_merge_leaves_no_carry_for_a_later_abort",
+        &TREE,
+        |instance| async move {
+            create_branch(&instance, "feature").await;
+            commit_edits(&instance, &[Edit::Write("b.txt", "feature")], "Feature").await;
+            switch_to(&instance, lore_revision::branch::DEFAULT_DEFAULT_NAME).await;
+            commit_edits(&instance, &[Edit::Write("dir/c.txt", "main")], "Main").await;
+
+            stage_unchanged(&instance, "a.txt").await;
+            let failed = Box::pin(lore_revision::branch::merge::merge_start(
+                instance.repository.clone(),
+                &instance.write_token,
+                lore_base::types::BranchId::from(uuid::Uuid::now_v7()),
+                lore_revision::branch::merge::MergeStartOptions {
+                    message: "Merge".to_string(),
+                    link_messages: std::collections::HashMap::new(),
+                    no_commit: true,
+                    scope: lore_revision::branch::merge::MergeScope::MainOnly,
+                    inherit_metadata: Default::default(),
+                },
+            ))
+            .await;
+            assert!(failed.is_err());
+            assert!(is_staged(&instance, "a.txt").await);
+
+            lore_revision::file::unstage::unstage(
+                instance.repository.clone(),
+                &instance.write_token,
+                LoreArray::from_vec(vec![LoreString::from(
+                    instance.path.join("a.txt").as_path(),
+                )]),
+                Default::default(),
+            )
+            .await
+            .expect("Failed to unstage");
+            assert!(!is_staged(&instance, "a.txt").await);
+
+            start_merge(&instance, "feature", true)
+                .await
+                .expect("Failed to merge");
+            lore_revision::branch::merge::branch_merge_abort(
+                instance.repository.clone(),
+                &instance.write_token,
+                None,
+                false,
+            )
+            .await
+            .expect("Failed to abort the merge");
+            assert!(!is_staged(&instance, "a.txt").await);
         },
     )
     .await;
