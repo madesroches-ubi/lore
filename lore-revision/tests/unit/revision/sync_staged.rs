@@ -128,6 +128,15 @@ async fn has_staged_nodes(instance: &Instance) -> bool {
     }
 }
 
+/// Whether `revision` holds a node at `path`.
+async fn holds_path(instance: &Instance, revision: Hash, path: &str) -> bool {
+    revision_state(instance, revision)
+        .await
+        .find_node_link(instance.repository.clone(), path)
+        .await
+        .is_ok()
+}
+
 /// Whether the instance's staged state tracks the node at `path` as dirty.
 async fn is_dirty(instance: &Instance, path: &str) -> bool {
     staged_node(instance, path)
@@ -2035,8 +2044,8 @@ async fn a_sync_refuses_a_directory_delete_below_a_staged_directory_move() {
 
 /// A file staged as deleted that the revision moves away is refused, since realizing would write
 /// its content at the destination of the move. A sync that keeps the local changes keeps the file
-/// off the working tree: the destination stays absent, untracked as dirty, and the delete of a path
-/// the revision holds no more is no longer staged.
+/// off the working tree and forwards the staged delete to the destination, which the next commit
+/// deletes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sync_refuses_a_staged_delete_the_revision_moves_away() {
     run(
@@ -2070,15 +2079,24 @@ async fn a_sync_refuses_a_staged_delete_the_revision_moves_away() {
             assert_eq!(current(&instance).await, second);
             assert!(!instance.path.join("moved.txt").exists());
             assert!(!instance.path.join("a.txt").exists());
+            assert!(
+                staged_node(&instance, "moved.txt")
+                    .await
+                    .is_some_and(|node| node.is_file() && node.is_staged_delete())
+            );
+
+            assert!(holds_path(&instance, second, "moved.txt").await);
+            let committed = commit(&instance, "Delete").await.expect("The commit");
+            assert!(!holds_path(&instance, committed, "moved.txt").await);
             assert!(!has_staged_nodes(&instance).await);
-            assert!(!is_dirty(&instance, "moved.txt").await);
         },
     )
     .await;
 }
 
 /// A directory staged as deleted that the revision moves away is refused, as a file is, and a sync
-/// that keeps the local changes keeps it off the working tree, as it does a file.
+/// that keeps the local changes keeps it off the working tree and forwards the staged delete to the
+/// destination, as it does a file's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sync_refuses_a_staged_directory_delete_the_revision_moves_away() {
     run(
@@ -2111,7 +2129,59 @@ async fn a_sync_refuses_a_staged_directory_delete_the_revision_moves_away() {
             assert_eq!(current(&instance).await, second);
             assert!(!instance.path.join("moved").exists());
             assert!(!instance.path.join("dir").exists());
+            assert!(
+                staged_node(&instance, "moved")
+                    .await
+                    .is_some_and(|node| node.is_directory() && node.is_staged_delete())
+            );
+
+            assert!(holds_path(&instance, second, "moved").await);
+            let committed = commit(&instance, "Delete").await.expect("The commit");
+            assert!(!holds_path(&instance, committed, "moved").await);
+            assert!(!holds_path(&instance, committed, "moved/c.txt").await);
             assert!(!has_staged_nodes(&instance).await);
+        },
+    )
+    .await;
+}
+
+/// A file staged as deleted below a directory the revision moves is refused, as one the revision
+/// moves alone is, and a sync that keeps the local changes stages the delete at the file's
+/// destination, which the next commit deletes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_forwards_a_staged_delete_below_a_directory_the_revision_moves() {
+    run(
+        "a_sync_forwards_a_staged_delete_below_a_directory_the_revision_moves",
+        &["a.txt", "b.txt", "dir/c.txt", "dir/d.txt"],
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Move("dir", "moved")], "Move").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            std::fs::remove_file(instance.path.join("dir/c.txt")).expect("remove");
+            stage(&instance, &instance.path.join("dir/c.txt")).await;
+            let refused = sync_to(&instance, second).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
+                "{refused:?}"
+            );
+
+            let kept = sync_forwarding(&instance, second).await;
+            assert!(kept.is_ok(), "{kept:?}");
+            assert_eq!(current(&instance).await, second);
+            assert!(!instance.path.join("moved/c.txt").exists());
+            assert!(
+                staged_node(&instance, "moved/c.txt")
+                    .await
+                    .is_some_and(|node| node.is_file() && node.is_staged_delete())
+            );
+            assert!(!is_staged(&instance, "moved/d.txt").await);
+
+            let committed = commit(&instance, "Delete").await.expect("The commit");
+            assert!(!holds_path(&instance, committed, "moved/c.txt").await);
+            assert!(holds_path(&instance, committed, "moved/d.txt").await);
         },
     )
     .await;

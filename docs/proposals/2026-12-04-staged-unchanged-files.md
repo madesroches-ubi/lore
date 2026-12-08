@@ -68,7 +68,7 @@ The sync makes these refusals before it changes the working tree, so a refused s
 | Added directory | Adds a directory at the path | Merged with the incoming directory: the incoming files are written beside the staged ones, which stay staged as added, and a staged file the revision adds too meets the *Add* row |
 | Delete of a file or a directory | Deletes the path too | Dropped, nothing being left to delete |
 | Delete of a file | Changes the path | Refused; `--forward-changes` keeps the delete |
-| Delete of a file or a directory | Moves the path away | Refused; `--forward-changes` keeps the path off the working tree, writes nothing at the destination, doesn't mark the destination dirty, and drops the delete, as the revision holds nothing at the path |
+| Delete of a file or a directory | Moves the path away | Refused; `--forward-changes` keeps the path off the working tree, writes nothing at the destination, and stages the delete at the destination, so the next commit deletes it |
 | Delete of a directory | Deletes files below it, or leaves it alone | Staged again on the new revision |
 | Delete of a directory | Edits, adds or moves a file below it | Refused; `--forward-changes` keeps the delete |
 | Directory move | Anything, where below the moved directory a file or a directory was renamed or moved in, or a directory deleted | Refused with `InvalidArguments` |

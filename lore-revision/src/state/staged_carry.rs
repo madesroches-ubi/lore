@@ -270,7 +270,8 @@ pub(crate) async fn incoming_change(
 }
 
 /// The staged directory deletes and the sources of the staged directory moves whose files a sync
-/// target changes: what [`touched_staged_directories`] answers.
+/// target changes, and where it moves the paths staged as deleted: what
+/// [`touched_staged_directories`] answers.
 #[derive(Default)]
 pub(crate) struct TouchedDirectories {
     /// The lowercase paths staged as deleted, each with whether the target moves the path away or
@@ -279,6 +280,11 @@ pub(crate) struct TouchedDirectories {
     /// The lowercase paths of the directories staged as moved from, each with whether the target
     /// changes it or something below it.
     moved: HashMap<String, bool>,
+    /// Where the target moves the paths staged as deleted, and the files below them, to: each
+    /// destination, with the directory a file below one stands below where it moves with it.
+    deleted_moved_to: Vec<(RelativePath, Option<RelativePath>)>,
+    /// The lowercase paths of the directories the target adds.
+    added_directories: HashSet<String>,
 }
 
 impl TouchedDirectories {
@@ -288,6 +294,28 @@ impl TouchedDirectories {
         self.deleted
             .get(path.as_lowercase_str())
             .is_some_and(|touched| *touched)
+    }
+
+    /// Where the target moves the paths staged as deleted to, without one below another: a file's
+    /// destination, and a directory's, which the files moved with it name, where the target adds
+    /// it. A file moved apart from the directory staged as deleted it stood below is answered at
+    /// its own destination.
+    pub(crate) fn deleted_moved_to(&self) -> Vec<RelativePath> {
+        RelativePath::dedup_to_supersets(
+            self.deleted_moved_to
+                .iter()
+                .map(|(destination, directory)| match directory {
+                    Some(directory)
+                        if self
+                            .added_directories
+                            .contains(directory.as_lowercase_str()) =>
+                    {
+                        directory.clone()
+                    }
+                    _ => destination.clone(),
+                })
+                .collect(),
+        )
     }
 
     /// Whether the target moves or deletes `directory`, the source of a staged move, or changes
@@ -302,9 +330,9 @@ impl TouchedDirectories {
 /// Which of the staged deletes and the sources of the staged directory moves of `staged_paths` the
 /// changes `target` makes against `current` touch: a delete whose path the target moves away, and
 /// a directory whose files no staged path of their own stands for. A move away is told from a
-/// delete by the diff's pairing of the two ends of a move. The source of a staged move that names
-/// a file is answered too, as touched by nothing below it, and the caller asks only for
-/// directories.
+/// delete by the diff's pairing of the two ends of a move, which gives the destination too. The
+/// source of a staged move that names a file is answered too, as touched by nothing below it, and
+/// the caller asks only for directories.
 ///
 /// Reads one diff of the whole tree, which pairs a move out of a directory with its destination as
 /// a diff below the directory cannot, and looks each change's paths up among the directories by
@@ -349,10 +377,29 @@ pub(crate) async fn touched_staged_directories(
             continue;
         }
         let deletes = change.action == FileAction::Delete;
-        if let Some(from) = change.relocated_from()
-            && let Some(deleted) = touched.deleted.get_mut(from.as_lowercase_str())
-        {
-            *deleted = true;
+        if change.action == FileAction::Add && change.resolved_side().flags.is_directory() {
+            touched
+                .added_directories
+                .insert(change.path().as_lowercase_str().to_owned());
+        }
+        if let Some(from) = change.relocated_from() {
+            let lowercase = from.as_lowercase_str();
+            let directory = if let Some(deleted) = touched.deleted.get_mut(lowercase) {
+                *deleted = true;
+                Some(None)
+            } else {
+                // The diff reports a directory move as a delete and an add, with the move of each
+                // file below it: the directory's destination is read from its files'.
+                lowercase
+                    .match_indices('/')
+                    .position(|(at, _)| touched.deleted.contains_key(&lowercase[..at]))
+                    .map(|depth| moved_directory(from, depth + 1, change.path()))
+            };
+            if let Some(directory) = directory {
+                touched
+                    .deleted_moved_to
+                    .push((change.path().clone(), directory));
+            }
         }
         for path in std::iter::once(change.path()).chain(change.relocated_from()) {
             let lowercase = path.as_lowercase_str();
@@ -371,6 +418,17 @@ pub(crate) async fn touched_staged_directories(
         }
     }
     Ok(touched)
+}
+
+/// Where the file `from` moves the directory of its first `depth` names to, where it moves to `to`
+/// with it, keeping its names below it: the directory `to` stands below. `None` where `to` keeps
+/// not those names, or where the directory would be the root.
+fn moved_directory(from: &RelativePath, depth: usize, to: &RelativePath) -> Option<RelativePath> {
+    let (at, _) = from.as_str().match_indices('/').nth(depth - 1)?;
+    let below = &from.as_str()[at..];
+    let to = to.as_str();
+    let kept = to.len().checked_sub(below.len())?;
+    (kept > 0 && to.ends_with(below)).then(|| RelativePath::new_from_clean_parts(&to[..kept], ""))
 }
 
 /// The node `state` holds at `path`, `None` where it holds none.

@@ -1021,16 +1021,19 @@ pub(crate) async fn sync(
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
     with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
-        if let Some(staged_paths) = &staged_paths {
-            refuse_staged_paths_the_revision_changes(
-                &repository,
-                &operation,
-                (&state_current, &state_target),
-                staged_paths,
-                options.forward_changes,
-            )
-            .await?;
-        }
+        let forwarded = match &staged_paths {
+            Some(staged_paths) => {
+                refuse_staged_paths_the_revision_changes(
+                    &repository,
+                    &operation,
+                    (&state_current, &state_target),
+                    staged_paths,
+                    options.forward_changes,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
             let _ = cache_state.cache_fragments(cache_repository, false).await;
@@ -1084,14 +1087,19 @@ pub(crate) async fn sync(
 
             modified_times.store(repository.clone()).await;
 
+            let staged_paths = staged_paths.as_deref().unwrap_or_default();
+            let carried = if forwarded.is_empty() {
+                std::borrow::Cow::Borrowed(staged_paths)
+            } else {
+                std::borrow::Cow::Owned([staged_paths, &forwarded].concat())
+            };
             state::rebase_staged_anchor(
                 repository.clone(),
                 &operation,
                 revision,
                 force && !view_change,
                 true,
-                (!force && !options.reset)
-                    .then(|| (token, staged_paths.as_deref().unwrap_or_default())),
+                (!force && !options.reset).then(|| (token, &*carried)),
             )
             .await
             .forward::<SyncError>("Failed to rebase staged anchor")?;
@@ -1294,6 +1302,12 @@ async fn staged_node_is_directory(
 /// is left to the realize, which refuses it as it refuses a modified file, or keeps it under
 /// `forward_changes`.
 ///
+/// Answers the staged deletes to carry beside `staged_paths`: under `forward_changes`, a delete
+/// staged at each destination the revision moves a path staged as deleted to, a file or a
+/// directory, or a file below a directory staged as deleted
+/// ([`state::staged_carry::TouchedDirectories::deleted_moved_to`]). The carry stages each with a
+/// scan, which finds it gone where the realize kept it off the working tree.
+///
 /// `states` are the current revision's and the incoming revision's.
 async fn refuse_staged_paths_the_revision_changes(
     repository: &Arc<RepositoryContext>,
@@ -1301,7 +1315,7 @@ async fn refuse_staged_paths_the_revision_changes(
     states: (&Arc<State>, &Arc<State>),
     staged_paths: &[state::staged_carry::StagedPath],
     forward_changes: bool,
-) -> Result<(), SyncError> {
+) -> Result<Vec<state::staged_carry::StagedPath>, SyncError> {
     use state::staged_carry::IncomingChange;
     use state::staged_carry::StagedKind;
 
@@ -1332,34 +1346,31 @@ async fn refuse_staged_paths_the_revision_changes(
             StagedKind::Add => {
                 !forward_changes && incoming(&staged.path).await? == IncomingChange::Added
             }
-            StagedKind::Delete => {
-                !forward_changes
-                    && match incoming(&staged.path).await? {
-                        IncomingChange::Modified => true,
-                        // The path answers deleted where the revision moves it away, which only
-                        // the diff of the whole tree tells apart.
-                        IncomingChange::Deleted => touched_staged_directories(
+            // Under `forward_changes`, the diff of the whole tree is read all the same, for the
+            // moves the staged deletes are forwarded along.
+            StagedKind::Delete => match incoming(&staged.path).await? {
+                IncomingChange::Modified => !forward_changes,
+                // The path answers deleted where the revision moves it away, which only the diff
+                // of the whole tree tells apart.
+                IncomingChange::Deleted => {
+                    let touched =
+                        touched_staged_directories(repository, states, staged_paths, &mut touched)
+                            .await?;
+                    !forward_changes && touched.moves_or_changes_deleted(&staged.path)
+                }
+                IncomingChange::Added | IncomingChange::None => {
+                    staged_node_is_directory(repository, state_current, &staged.path).await? && {
+                        let touched = touched_staged_directories(
                             repository,
                             states,
                             staged_paths,
                             &mut touched,
                         )
-                        .await?
-                        .moves_or_changes_deleted(&staged.path),
-                        IncomingChange::Added | IncomingChange::None => {
-                            staged_node_is_directory(repository, state_current, &staged.path)
-                                .await?
-                                && touched_staged_directories(
-                                    repository,
-                                    states,
-                                    staged_paths,
-                                    &mut touched,
-                                )
-                                .await?
-                                .moves_or_changes_deleted(&staged.path)
-                        }
+                        .await?;
+                        !forward_changes && touched.moves_or_changes_deleted(&staged.path)
                     }
-            }
+                }
+            },
             StagedKind::Move { from } => {
                 incoming(from).await? != IncomingChange::None
                     || incoming(&staged.path).await? != IncomingChange::None
@@ -1391,7 +1402,20 @@ async fn refuse_staged_paths_the_revision_changes(
             return Err(LocalModifications.into());
         }
     }
-    Ok(())
+    // The realize keeps a path staged as deleted off the working tree, at the destination the
+    // revision moves it to too, and the carry drops the delete of a path the revision holds no
+    // more: staged at the destination, the delete reaches the next commit.
+    Ok(match touched {
+        Some(touched) if forward_changes => touched
+            .deleted_moved_to()
+            .into_iter()
+            .map(|path| state::staged_carry::StagedPath {
+                path,
+                kind: StagedKind::Delete,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// The staged directories of `staged_paths` whose files the incoming revision changes against the

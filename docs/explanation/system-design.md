@@ -1946,7 +1946,7 @@ the incoming revision deletes files below it, and refused where the revision edi
 or moves a file below it, unless the sync keeps the local changes. A file or a directory
 staged as deleted that the incoming revision moves away is refused too, as realizing
 would write it at the destination; a sync that keeps the local changes writes nothing
-there and drops the delete. A staged edit meets an incoming change as a locally modified
+there and stages the delete at the destination, so the next commit deletes it. A staged edit meets an incoming change as a locally modified
 file does. A merge, cherry-pick or revert carries the files staged as unchanged, and no
 other staged path, restoring them from its carry when it is committed or aborted; while
 it is in progress they are held outside the staged state, and status does not list them.
