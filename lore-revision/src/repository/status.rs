@@ -423,9 +423,18 @@ pub struct StatusOptions {
     ///
     /// When `false` (default), status reports the currently tracked state:
     /// the staged revision (if any) plus all files and directories marked
-    /// dirty in the repository. No filesystem reads are performed beyond the
-    /// existing dirty flags: a staged file is flagged unchanged where its
-    /// staged node holds what the current revision's node holds.
+    /// dirty in the repository. The filesystem is read only to tell the staged
+    /// files that carry no change (flagged unchanged), through one filesystem
+    /// operation, which a status of a repository with no staged state does not
+    /// open. A staged modification whose staged size differs from the current
+    /// revision's carries a change, and its file is not read. Any other is
+    /// checked on disk, as a sync checks it: mode, then size and recorded
+    /// modified time, then a hash. A same-size staged file whose modified time
+    /// is not recorded is hashed on every run: a staged edit always, and a file
+    /// with no change until a run that can write records its time. A provider
+    /// that holds its state records no time, so it compares every same-size
+    /// staged file on every run, from its address where it serves the file
+    /// from the store and by a hash where the file was written locally.
     ///
     /// When `true`, the filesystem is walked under each requested path,
     /// every file is reconciled against the current revision, and dirty
@@ -807,6 +816,8 @@ struct StagedDiff {
     summary: Arc<StatusSummaryStats>,
     show_scan: bool,
     check_dirty: Option<Arc<InstanceOperationImpl>>,
+    /// The operation a staged file is read through to tell whether it carries a change.
+    operation: Arc<InstanceOperationImpl>,
     cleared_links: Arc<parking_lot::Mutex<Vec<LinkedState>>>,
     /// As [`ScanReport::moves_from`].
     moves_from: Option<Arc<State>>,
@@ -862,20 +873,29 @@ async fn report_staged_changes(
             cleared_dirty = true;
         }
 
-        emit_staged_change(change, summary, cleared_dirty).await?;
+        let unchanged = staged_change_is_unchanged(&diff.operation, change).await?;
+        emit_staged_change(change, summary, cleared_dirty, unchanged).await?;
     }
     Ok(())
 }
 
-/// Whether `change` is a staged modification of a file that carries no change: the staged node
-/// holds the content hash, the size and the mode the current revision's node holds at the path.
+/// Whether `change` is a staged modification of a file that carries no change: the file on disk
+/// holds the mode and the content the current revision holds at the path.
 ///
-/// Reads the two nodes alone, not the working tree: an edit made on disk after the file was staged
-/// shows through the dirty flag.
+/// A staged node whose size differs from the current revision's node records a change, and the
+/// file is not read. The staged node is no record otherwise: a stage of an edit that keeps the size,
+/// or of a mode change alone, leaves the current revision's content address and mode in it. So the
+/// file is checked on disk through `operation`, as [`state::file_unchanged_against_current`]
+/// decides: its mode, then its size and recorded modified time, then a hash. A file whose modified
+/// time is not recorded, as none is on a provider that holds its state, is compared by content on
+/// every call.
 ///
 /// A file that keeps its name but carries a staged move, as the children of a directory staged as a
 /// case-only rename do, is not a staged modification: the move covers it, so it is never unchanged.
-async fn staged_change_is_unchanged(change: &NodeChange) -> Result<bool, StatusError> {
+async fn staged_change_is_unchanged(
+    operation: &InstanceOperationImpl,
+    change: &NodeChange,
+) -> Result<bool, StatusError> {
     if !change.flags.is_stage()
         || change.action != FileAction::Keep
         || change.flags.is_merge()
@@ -898,19 +918,27 @@ async fn staged_change_is_unchanged(change: &NodeChange) -> Result<bool, StatusE
         .get_node()
         .await
         .forward::<StatusError>("loading the staged node of a staged file")?;
-    Ok(staged.is_file()
-        && staged.address.hash == current.address.hash
-        && staged.size == current.size
-        && !crate::util::fs::mode_changed(current.mode, staged.mode))
+    if !staged.is_file() || staged.size != current.size {
+        return Ok(false);
+    }
+    state::file_unchanged_against_current(
+        &change.from.mapping.repository,
+        &current,
+        change.path(),
+        operation,
+    )
+    .await
+    .forward::<StatusError>("comparing a staged file against the working tree")
 }
 
 /// Counts `change` into `summary` where it is dirty, unless `cleared_dirty`, and sends it as a
 /// status file event, without its dirty flag where `cleared_dirty`, and with its unchanged flag
-/// where [`staged_change_is_unchanged`] says so.
+/// where `unchanged` ([`staged_change_is_unchanged`]).
 async fn emit_staged_change(
     change: &NodeChange,
     summary: &StatusSummaryStats,
     cleared_dirty: bool,
+    unchanged: bool,
 ) -> Result<(), StatusError> {
     if change.flags.is_dirty() && !cleared_dirty {
         summary.classify(change);
@@ -920,7 +948,7 @@ async fn emit_staged_change(
     if cleared_dirty {
         data.flag_dirty = 0;
     }
-    data.flag_unchanged = staged_change_is_unchanged(change).await?.into();
+    data.flag_unchanged = unchanged.into();
     event::LoreEvent::RepositoryStatusFile(data).send();
     Ok(())
 }
@@ -937,7 +965,8 @@ async fn report_staged_directory_move(
     let Some(moved) = directory_move(repository, current, change).await? else {
         return Ok(false);
     };
-    emit_staged_change(&moved, summary, false).await?;
+    // A move is never a staged modification, so never unchanged.
+    emit_staged_change(&moved, summary, false, false).await?;
     Ok(true)
 }
 
@@ -1985,8 +2014,9 @@ impl TreeDiffPlan {
     }
 
     /// Whether either phase reads the working tree, and so whether an operation is opened at all.
+    /// The staged comparison reads it to tell a staged file that carries no change.
     fn reads_working_tree(&self) -> bool {
-        self.checks_dirty() || self.scan
+        self.compare_staged || self.scan
     }
 }
 
@@ -1994,7 +2024,8 @@ impl TreeDiffPlan {
 ///
 /// One operation covers whichever phases `plan` asks for. Beginning an operation freezes a
 /// provider's view of the working tree, so a run that both checks dirty flags and scans reads a
-/// single snapshot rather than two that may disagree; a run reading neither opens none.
+/// single snapshot rather than two that may disagree; a run comparing no staged state and
+/// scanning nothing opens none.
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 async fn report_tree_diffs(
@@ -2016,11 +2047,12 @@ async fn report_tree_diffs(
         plan.reads_working_tree(),
         async |operation| {
             let mut cleared_links = vec![];
-            if plan.compare_staged {
+            if let Some(staged_operation) = operation.clone().filter(|_| plan.compare_staged) {
                 let diff = StagedDiff {
                     summary: summary.clone(),
                     show_scan: plan.scan,
                     check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
+                    operation: staged_operation,
                     cleared_links: Arc::default(),
                     moves_from: moves_from.clone(),
                 };

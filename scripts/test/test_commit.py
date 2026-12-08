@@ -438,11 +438,19 @@ def test_failed_commit_records_no_modified_times(new_lore_repo):
         f"was {revision_before}, now {revision_after}"
     )
 
-    summary = parse_status_summary_json(repo.status(scan=True, json=True, offline=True))
+    # The status checks both staged files on disk, and records the time of the restored one once
+    # a hash finds it unchanged, which its scan may then match: at most that file is answered by
+    # a time. The edited one is answered by a time only where the failed commit took one.
+    scanned = repo.status(scan=True, json=True, offline=True)
+    summary = parse_status_summary_json(scanned)
     assert summary is not None, "scan must emit a repositoryStatusSummary event"
-    assert summary["mtimeMatches"] == 0, (
+    assert summary["mtimeMatches"] <= 1, (
         "no file may be answered by a modified time the failed commit took, as the working "
         f"copy is still on the revision before it, got {summary}"
+    )
+    edited = find_status_entry(parse_status_json(scanned), committed)
+    assert edited is not None and edited["flagDirty"] and not edited["flagUnchanged"], (
+        f"the edit to {committed} must still show, got {edited}"
     )
 
     output = repo.commit(json=True, offline=True, stats=1)

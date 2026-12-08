@@ -113,20 +113,109 @@ async fn a_staged_file_is_flagged_unchanged_through_either_provider() {
     .await;
 }
 
-/// A status decides the flag from the staged and the current nodes, without reading the working
-/// tree: a file staged as unchanged and then edited on disk, with no dirty mark to say so, is
-/// still flagged unchanged.
+/// A file staged as unchanged and then edited on disk to another size, with no dirty mark to say
+/// so, is not flagged: the status checks the file on disk.
 #[tokio::test]
-async fn a_status_flags_unchanged_from_the_nodes_not_the_working_tree() {
+async fn a_file_staged_unchanged_then_edited_on_disk_is_not_flagged() {
     with_instance(|instance| async move {
         committed(&instance, &["a.txt", "b.txt"]).await;
         stage_unchanged_and_edited(&instance).await;
         test_file_write(&instance.path.join("a.txt"), b"edited after staging");
 
         let flags = unchanged_flags(&instance).await;
-        assert_eq!(flags.get("a.txt"), Some(&true), "{flags:?}");
+        assert_eq!(flags.get("a.txt"), Some(&false), "{flags:?}");
     })
     .await;
+}
+
+/// A file staged as unchanged and then edited on disk to content of the same size, with no dirty
+/// mark to say so, is not flagged: the status hashes the file.
+#[tokio::test]
+async fn a_file_staged_unchanged_then_edited_on_disk_in_place_is_not_flagged() {
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "b.txt"]).await;
+        stage_unchanged_and_edited(&instance).await;
+        test_file_write(&instance.path.join("a.txt"), b"A.TXT");
+
+        let flags = unchanged_flags(&instance).await;
+        assert_eq!(flags.get("a.txt"), Some(&false), "{flags:?}");
+    })
+    .await;
+}
+
+/// A plain stage of an edit that keeps the file's size writes only the size into the staged node,
+/// which then holds the current revision's size and content address. The edit is not flagged
+/// unchanged, through the OS provider and through one that holds its state.
+#[tokio::test]
+async fn a_staged_edit_of_the_same_size_is_not_flagged_through_either_provider() {
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "b.txt"]).await;
+        test_file_write(&instance.path.join("a.txt"), b"A.TXT");
+        stage_plain(&instance, "a.txt").await;
+        let (holding, _) = test_holding_context(&instance.repository);
+
+        for flags in [
+            unchanged_flags(&instance).await,
+            unchanged_flags_through(&instance, holding).await,
+        ] {
+            assert_eq!(flags.get("a.txt"), Some(&false), "{flags:?}");
+        }
+    })
+    .await;
+}
+
+/// A plain stage of a mode change alone leaves the staged node with the current revision's
+/// content and mode. The change is not flagged unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_staged_mode_change_is_not_flagged() {
+    with_instance(|instance| async move {
+        use std::os::unix::fs::PermissionsExt;
+
+        committed(&instance, &["a.txt", "b.txt"]).await;
+        std::fs::set_permissions(
+            instance.path.join("a.txt"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
+        stage_plain(&instance, "a.txt").await;
+
+        let flags = unchanged_flags(&instance).await;
+        assert_eq!(flags.get("a.txt"), Some(&false), "{flags:?}");
+    })
+    .await;
+}
+
+/// A staged edit whose size differs from the current revision's is not flagged, from the sizes
+/// alone: once the working tree holds the committed content again, with no dirty mark to say so,
+/// the file on disk would pass the check, and the flag stays off.
+#[tokio::test]
+async fn a_staged_edit_of_another_size_is_not_flagged_without_reading_the_file() {
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "b.txt"]).await;
+        test_file_write(&instance.path.join("a.txt"), b"edited to another size");
+        stage_plain(&instance, "a.txt").await;
+        test_file_write(&instance.path.join("a.txt"), b"a.txt");
+
+        let flags = unchanged_flags(&instance).await;
+        assert_eq!(flags.get("a.txt"), Some(&false), "{flags:?}");
+    })
+    .await;
+}
+
+/// Stages `path` below `instance`'s working tree as a plain stage does.
+async fn stage_plain(instance: &TestRepository, path: &str) {
+    lore_revision::file::stage::stage(
+        instance.repository.clone(),
+        &instance.write_token,
+        LoreArray::from_vec(vec![LoreString::from(&instance.path.join(path))]),
+        StageOptions {
+            scan: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("the stage");
 }
 
 /// Stages `a.txt`, which the working tree holds as committed, as unchanged, and `b.txt`, which it

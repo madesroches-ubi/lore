@@ -11825,7 +11825,9 @@ pub fn file_modified_against_node<'a>(
 /// unchanged file.
 ///
 /// What a sync refuses or carries as a file staged as unchanged, and what a merge, a cherry-pick
-/// or a revert carries as one, is decided here.
+/// or a revert carries as one, is decided here. So is what a status flags as unchanged, for a
+/// staged modification whose staged size equals the current revision's: the status tells any
+/// other from the sizes alone.
 pub async fn file_unchanged_against_current(
     repository: &Arc<RepositoryContext>,
     current_node: &Node,

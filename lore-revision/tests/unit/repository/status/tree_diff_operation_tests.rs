@@ -96,8 +96,10 @@ fn an_exact_provider_diff_plans_a_scan_without_the_flag() {
     assert!(unasked.check_dirty);
 }
 
+/// The comparison reads the working tree to tell the staged files that carry no change, so it
+/// opens the one operation those reads go through.
 #[tokio::test]
-async fn a_staged_comparison_alone_reads_no_working_tree() {
+async fn a_staged_comparison_alone_opens_one_operation() {
     let (begins, finalizes) = operations_begun(TreeDiffPlan {
         compare_staged: true,
         check_dirty: false,
@@ -107,9 +109,24 @@ async fn a_staged_comparison_alone_reads_no_working_tree() {
     .await;
 
     assert_eq!(
-        0, begins,
-        "A comparison of two states read the working tree"
+        1, begins,
+        "A comparison of two states opened no operation, or more than one"
     );
+    assert_eq!(vec![false], finalizes);
+}
+
+/// A status with no staged state to compare, and nothing to scan, reads no working tree.
+#[tokio::test]
+async fn no_staged_comparison_and_no_scan_reads_no_working_tree() {
+    let (begins, finalizes) = operations_begun(TreeDiffPlan {
+        compare_staged: false,
+        check_dirty: false,
+        scan: false,
+        scan_asked: false,
+    })
+    .await;
+
+    assert_eq!(0, begins, "A run reading nothing opened an operation");
     assert!(finalizes.is_empty());
 }
 
