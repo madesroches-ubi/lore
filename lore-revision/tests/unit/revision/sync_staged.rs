@@ -12,6 +12,7 @@ use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
+use lore_revision::change::FileAction;
 use lore_revision::commit::CommitOptions;
 use lore_revision::commit::CommitUnchanged;
 use lore_revision::file;
@@ -1920,6 +1921,246 @@ async fn a_sync_carries_or_refuses_a_staged_directory_delete() {
             assert_eq!(current(&instance).await, edits_below);
             assert!(!instance.path.join("dir").exists());
             assert!(staged_as_deleted().await);
+        },
+    )
+    .await;
+}
+
+/// The staged changes the instance holds against its current revision, as their paths, their
+/// actions and the sources of their moves.
+async fn staged_changes(instance: &Instance) -> Vec<(String, FileAction, Option<String>)> {
+    let (current, staged, _) = State::deserialize_current_and_staged(instance.repository.clone())
+        .await
+        .expect("Failed to read the states");
+    let changes = diff_collect(
+        instance.repository.clone(),
+        current,
+        instance.repository.clone(),
+        staged.expect("The staged state"),
+        None,
+        FilterMode::CHANGES,
+    )
+    .await
+    .expect("Failed to diff the staged state");
+    changes
+        .iter()
+        .filter(|change| change.flags.is_stage())
+        .map(|change| {
+            (
+                change.path().as_str().to_owned(),
+                change.action,
+                change.move_source().map(|from| from.as_str().to_owned()),
+            )
+        })
+        .collect()
+}
+
+/// Asserts that a sync of `instance` to `revision` is refused as a staged state the sync cannot
+/// carry, and writes nothing: the current revision, the working tree and the staged changes stay as
+/// they were.
+async fn assert_refused_below_a_staged_directory_move(instance: &Instance, revision: Hash) {
+    let at = current(instance).await;
+    let before = working_tree(&instance.path);
+    let staged = staged_changes(instance).await;
+    let refused = sync_to(instance, revision).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.is_invalid_arguments()),
+        "{refused:?}"
+    );
+    assert_eq!(current(instance).await, at);
+    assert_eq!(working_tree(&instance.path), before);
+    assert_eq!(staged_changes(instance).await, staged);
+}
+
+/// A file renamed below a staged directory move keeps the node it held, which a carry of the
+/// directory move would take for a file moved with it, and lose the rename: the sync refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_rename_below_a_staged_directory_move() {
+    run(
+        "a_sync_refuses_a_rename_below_a_staged_directory_move",
+        &["a.txt", "b.txt", "dir/c.txt", "dir/d.txt"],
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_move(&instance, "dir", "moved").await;
+            stage_move(&instance, "moved/c.txt", "moved/e.txt").await;
+            assert_refused_below_a_staged_directory_move(&instance, second).await;
+        },
+    )
+    .await;
+}
+
+/// A file moved from elsewhere into a staged directory move is refused, as a rename below it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_move_into_a_staged_directory_move() {
+    run(
+        "a_sync_refuses_a_move_into_a_staged_directory_move",
+        &["a.txt", "b.txt", "dir/c.txt", "dir/d.txt"],
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_move(&instance, "dir", "moved").await;
+            stage_move(&instance, "a.txt", "moved/a.txt").await;
+            assert_refused_below_a_staged_directory_move(&instance, second).await;
+        },
+    )
+    .await;
+}
+
+/// A directory deleted below a staged directory move is refused, since a carry of the move would
+/// bring the directory back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_directory_delete_below_a_staged_directory_move() {
+    run(
+        "a_sync_refuses_a_directory_delete_below_a_staged_directory_move",
+        &["a.txt", "b.txt", "dir/c.txt", "dir/sub/x.txt"],
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Write("b.txt", "v2")], "Edit").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_move(&instance, "dir", "moved").await;
+            stage_directory_delete(&instance, "moved/sub").await;
+            assert_refused_below_a_staged_directory_move(&instance, second).await;
+        },
+    )
+    .await;
+}
+
+/// A file staged as deleted that the revision moves away is refused, since realizing would write
+/// its content at the destination of the move. A sync that keeps the local changes keeps the file
+/// off the working tree: the destination stays absent, untracked as dirty, and the delete of a path
+/// the revision holds no more is no longer staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_staged_delete_the_revision_moves_away() {
+    run(
+        "a_sync_refuses_a_staged_delete_the_revision_moves_away",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Move("a.txt", "moved.txt")], "Move").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            std::fs::remove_file(instance.path.join("a.txt")).expect("remove");
+            stage(&instance, &instance.path.join("a.txt")).await;
+            let before = working_tree(&instance.path);
+            let refused = sync_to(&instance, second).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, first);
+            assert_eq!(working_tree(&instance.path), before);
+            assert!(
+                staged_node(&instance, "a.txt")
+                    .await
+                    .is_some_and(|node| node.is_staged_delete())
+            );
+
+            let kept = sync_forwarding(&instance, second).await;
+            assert!(kept.is_ok(), "{kept:?}");
+            assert_eq!(current(&instance).await, second);
+            assert!(!instance.path.join("moved.txt").exists());
+            assert!(!instance.path.join("a.txt").exists());
+            assert!(!has_staged_nodes(&instance).await);
+            assert!(!is_dirty(&instance, "moved.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A directory staged as deleted that the revision moves away is refused, as a file is, and a sync
+/// that keeps the local changes keeps it off the working tree, as it does a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_refuses_a_staged_directory_delete_the_revision_moves_away() {
+    run(
+        "a_sync_refuses_a_staged_directory_delete_the_revision_moves_away",
+        &["a.txt", "b.txt", "dir/c.txt", "dir/d.txt"],
+        |instance| async move {
+            let first = current(&instance).await;
+            let second = commit_edits(&instance, &[Edit::Move("dir", "moved")], "Move").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+
+            stage_directory_delete(&instance, "dir").await;
+            let before = working_tree(&instance.path);
+            let refused = sync_to(&instance, second).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, first);
+            assert_eq!(working_tree(&instance.path), before);
+            assert!(
+                staged_node(&instance, "dir")
+                    .await
+                    .is_some_and(|node| node.is_staged_delete())
+            );
+
+            let kept = sync_forwarding(&instance, second).await;
+            assert!(kept.is_ok(), "{kept:?}");
+            assert_eq!(current(&instance).await, second);
+            assert!(!instance.path.join("moved").exists());
+            assert!(!instance.path.join("dir").exists());
+            assert!(!has_staged_nodes(&instance).await);
+        },
+    )
+    .await;
+}
+
+/// A directory staged as added where the revision adds a directory too is merged with the
+/// revision's: the sync writes the revision's files beside the staged ones, which stay staged as
+/// added. A staged file the revision adds too meets the refusal of a staged add.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_merges_a_staged_added_directory_with_one_the_revision_adds() {
+    run(
+        "a_sync_merges_a_staged_added_directory_with_one_the_revision_adds",
+        &TREE,
+        |instance| async move {
+            let first = current(&instance).await;
+            let beside = commit_edits(&instance, &[Edit::Write("d/y.txt", "theirs")], "Add").await;
+            let colliding =
+                commit_edits(&instance, &[Edit::Write("d/x.txt", "theirs")], "Add").await;
+            sync_to(&instance, first).await.expect("Failed to sync");
+            write(&instance, "d/x.txt", "ours");
+            stage(&instance, &instance.path.join("d")).await;
+
+            let before = working_tree(&instance.path);
+            let refused = sync_to(&instance, colliding).await;
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|error| error.is_local_modifications()),
+                "{refused:?}"
+            );
+            assert_eq!(current(&instance).await, first);
+            assert_eq!(working_tree(&instance.path), before);
+
+            sync_to(&instance, beside).await.expect("Failed to sync");
+            assert_eq!(current(&instance).await, beside);
+            assert_eq!(
+                std::fs::read_to_string(instance.path.join("d/y.txt")).expect("d/y.txt"),
+                "theirs"
+            );
+            assert_eq!(
+                std::fs::read_to_string(instance.path.join("d/x.txt")).expect("d/x.txt"),
+                "ours"
+            );
+            assert!(
+                staged_node(&instance, "d/x.txt")
+                    .await
+                    .is_some_and(|node| node.is_file() && node.is_staged_add())
+            );
+            assert!(!is_staged(&instance, "d/y.txt").await);
         },
     )
     .await;

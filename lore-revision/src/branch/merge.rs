@@ -6500,7 +6500,7 @@ pub async fn branch_merge_abort(
         // empty) and retries `merge_abort` idempotently.
     }
 
-    merge_abort(repository, MergeType::BranchMerge).await
+    merge_abort(repository, token, MergeType::BranchMerge).await
 }
 
 /// Abort a single linked repository merge by restoring the link pin to its pre-merge state.
@@ -6871,7 +6871,7 @@ async fn roll_back_link_merge_at(
         .await?;
     }
     if ended {
-        drop_merge_carry(repository).await;
+        drop_merge_carry(repository, token).await;
     }
     Ok(())
 }
@@ -7060,18 +7060,17 @@ pub(crate) fn end_merge_of_links_alone(state: &State) -> bool {
 /// staged as unchanged staged again. Boxed by a link's commit, which takes it only where it ends a
 /// merge.
 ///
-/// Opens an operation of its own, and takes the write token the repository holds. A caller that
-/// holds an operation and a token calls [`drop_merge_carry_in_operation`].
-pub(crate) async fn drop_merge_carry(repository: &Arc<RepositoryContext>) {
-    if let Some(token) = repository.try_write_token() {
-        let _ = with_operation::<_, MergeError, _>(repository.file_system(), async |operation| {
-            drop_merge_carry_in_operation(&operation, repository, token).await;
-            Ok(())
-        })
-        .await;
-    } else {
-        let _ = crate::merge_carry::delete(repository.clone()).await;
-    }
+/// Opens an operation of its own. A caller that holds an operation calls
+/// [`drop_merge_carry_in_operation`].
+pub(crate) async fn drop_merge_carry(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+) {
+    let _ = with_operation::<_, MergeError, _>(repository.file_system(), async |operation| {
+        drop_merge_carry_in_operation(&operation, repository, token).await;
+        Ok(())
+    })
+    .await;
 }
 
 /// [`drop_merge_carry`] reading the working tree through `operation`, which its caller holds.
@@ -7146,7 +7145,7 @@ async fn merge_abort_ignore_links(
 
     // Full abort first, then replay just the link pin updates as normal
     // staged changes (no merge flags).
-    merge_abort(repository.clone(), MergeType::BranchMerge).await?;
+    merge_abort(repository.clone(), token, MergeType::BranchMerge).await?;
 
     if !resolved.is_empty() {
         // Build on the staged state the abort left, which holds the unchanged files it
@@ -7210,6 +7209,7 @@ async fn merge_abort_ignore_links(
 
 pub async fn merge_abort(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     merge_type: MergeType,
 ) -> Result<(), MergeError> {
     let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
@@ -7332,7 +7332,7 @@ pub async fn merge_abort(
     }
 
     // Aborting cancels the merge, not the user's unrelated dirty edits.
-    drop_merge_carry(&repository).await;
+    drop_merge_carry(&repository, token).await;
 
     Ok(())
 }

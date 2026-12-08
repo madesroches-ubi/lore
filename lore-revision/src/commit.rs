@@ -511,7 +511,8 @@ pub struct CommitOptions {
     pub layer_messages: HashMap<String, String>,
     /// If set, commit only changes in this layer path
     pub layer: Option<String>,
-    /// What the commit does with the main repository's staged files that carry no change
+    /// What the commit does with the main repository's staged files that carry no change. A layer
+    /// or a link the commit commits releases its own.
     pub unchanged: CommitUnchanged,
 }
 

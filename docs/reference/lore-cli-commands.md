@@ -1201,7 +1201,8 @@ Commit the staged state
 * `--unchanged <mode>` — What to do with staged files that carry no change (see `lore stage --unchanged`).
 
   `release` drops them from the staged state, and a commit that stages nothing else ends without creating a revision.
-  `keep` leaves them staged against the new revision.
+  `keep` leaves them staged against the new revision. `keep` applies to the files of this repository only: a commit of a
+  layer or a link releases the files staged as unchanged in it.
 
   Default value: `release`
 
@@ -2611,7 +2612,8 @@ Commit the staged revision
 * `--unchanged <mode>` — What to do with staged files that carry no change (see `lore stage --unchanged`).
 
   `release` drops them from the staged state, and a commit that stages nothing else ends without creating a revision.
-  `keep` leaves them staged against the new revision.
+  `keep` leaves them staged against the new revision. `keep` applies to the files of this repository only: a commit of a
+  layer or a link releases the files staged as unchanged in it.
 
   Default value: `release`
 

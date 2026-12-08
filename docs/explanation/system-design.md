@@ -1897,11 +1897,11 @@ the underlying content does not need to be moved or re-stored.
 
 A file with no change can be staged too (`lore stage --unchanged`). It is a *staged
 unchanged* file: a modification that carries no change, which status lists as
-`M <path> (unchanged)`. It records that the file is being worked on, with nothing yet
-to commit, and it is not a snapshot of the content either: the file can be edited
-afterwards, and the commit then takes the edit. Status sets `(unchanged)` when it runs. A
-staged file whose staged size differs from the current revision's carries a change, and
-status reads no file for it. Status checks any other on disk, as a sync, a merge, a
+`M <path> (unchanged)`. It records that the file is being worked on, with nothing yet to
+commit, and it is not a snapshot of the content either: the file can be edited
+afterwards, and the commit then takes the edit. Status sets `(unchanged)` when it runs.
+A staged file whose staged size differs from the current revision's carries a change,
+and status reads no file for it. Status checks any other on disk, as a sync, a merge, a
 cherry-pick and a revert check a file staged as unchanged: by mode, then size and
 recorded modified time, then hash. A stage of an edit that keeps the size, or of a mode
 change alone, leaves the staged node with the current revision's content address and
@@ -1909,11 +1909,11 @@ mode, so only the file on disk tells it apart. The cost is a hash, on every stat
 each same-size staged file whose modified time isn't recorded, and a virtual instance,
 which records no time, compares every such file by content on every status. A commit
 decides, by hashing the file at commit time, whether a staged modification carries a
-change. A commit with
-`--unchanged release`, the default, drops the files that carry none, and one that stages
-nothing else ends without making a revision, reporting how many files it released.
-`--unchanged keep` leaves them staged against the new revision, so a file stays staged
-across several commits.
+change. A commit with `--unchanged release`, the default, drops the files that carry
+none, and one that stages nothing else ends without making a revision, reporting how
+many files it released. `--unchanged keep` leaves them staged against the new revision,
+so a file stays staged across several commits. It acts on the instance's own tree only:
+a commit of a layer or a link releases the files staged as unchanged in it.
 
 Staging does not clear dirty: a file can be dirty, staged, or both. The two flags
 answer different questions - "has it changed?" and "will it be in the next
@@ -1933,24 +1933,28 @@ that has not been committed; nothing short of an explicit reset or successfully
 committing should discard it.
 
 Staged paths travel too, where the operation stays on the branch the staged state is
-staged on. A sync to another revision of the same branch carries every staged path, edits
-and files staged as unchanged included, and a copy as the add it is staged as: it
+staged on. A sync to another revision of the same branch carries every staged path,
+edits and files staged as unchanged included, and a copy as the add it is staged as: it
 stages them again on the new current revision, and it refuses, before it changes the
-working tree, where the incoming revision changes a staged path, so it never overwrites a
-local change. A file below a staged directory move is staged as moved with it, which the
-move staged again covers, and a file staged with an edit, added or deleted below the
-moved directory is carried as such. A directory staged as deleted is carried where the incoming revision
-deletes files below it, and refused where the revision edits, adds or moves a file below
-it, unless the sync keeps the local changes. A staged edit meets an incoming change as a
-locally modified file does. A
-merge, cherry-pick or revert carries the files staged as unchanged, and no other staged
-path, restoring them from its carry when it is committed or aborted; while it is in
-progress they are held outside the staged state, and status does not list them. A branch
-switch, a sync that moves to another branch, a sync that changes the view, and a sync
-whose staged state holds a link change, a conflict or a merge, cherry-pick or revert
-result refuse a staged state, and `--force` and `--reset` discard it. A sync that merges
-diverged history carries only the files staged as unchanged, and refuses any other staged
-path.
+working tree, where the incoming revision changes a staged path, so it never overwrites
+a local change. A file below a staged directory move is staged as moved with it, which
+the move staged again covers, and a file staged with an edit, added or deleted below the
+moved directory is carried as such. A sync refuses where, below a staged directory move,
+a file or a directory was renamed or moved in, or a directory was deleted, since staging
+the move again would undo that change. A directory staged as deleted is carried where
+the incoming revision deletes files below it, and refused where the revision edits, adds
+or moves a file below it, unless the sync keeps the local changes. A file or a directory
+staged as deleted that the incoming revision moves away is refused too, as realizing
+would write it at the destination; a sync that keeps the local changes writes nothing
+there and drops the delete. A staged edit meets an incoming change as a locally modified
+file does. A merge, cherry-pick or revert carries the files staged as unchanged, and no
+other staged path, restoring them from its carry when it is committed or aborted; while
+it is in progress they are held outside the staged state, and status does not list them.
+A branch switch, a sync that moves to another branch, a sync that changes the view, and
+a sync whose staged state holds a link change, a conflict or a merge, cherry-pick or
+revert result refuse a staged state, and `--force` and `--reset` discard it. A sync that
+merges diverged history carries only the files staged as unchanged, and refuses any
+other staged path.
 
 Committing is the natural clearing point. A committed file is no longer dirty against
 the new committed revision, and its flags are cleared. Files that were dirty but not

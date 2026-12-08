@@ -1286,12 +1286,13 @@ async fn staged_node_is_directory(
 /// A file staged as unchanged is refused where the revision changes or deletes it, since realizing
 /// would overwrite it with no word, as it would delete it. A file staged as added is refused where
 /// the revision adds it too, and one staged as deleted where the revision changes it, as realizing
-/// would restore it, unless `forward_changes` keeps the local state. A directory staged as added
-/// is refused, unless `forward_changes`, where the revision adds a file at its path. A move is
-/// refused where the revision changes its source or its destination. A file staged with a change
-/// is refused where the revision deletes it, unless `forward_changes`. Where the revision changes
-/// its content, it is left to the realize, which refuses it as it refuses a modified file, or
-/// keeps it under `forward_changes`.
+/// would restore it, or moves it away, as realizing would write it at the destination, unless
+/// `forward_changes` keeps the local state. A directory staged as added is refused, unless
+/// `forward_changes`, where the revision adds a file at its path. A move is refused where the
+/// revision changes its source or its destination. A file staged with a change is refused where
+/// the revision deletes it, unless `forward_changes`. Where the revision changes its content, it
+/// is left to the realize, which refuses it as it refuses a modified file, or keeps it under
+/// `forward_changes`.
 ///
 /// `states` are the current revision's and the incoming revision's.
 async fn refuse_staged_paths_the_revision_changes(
@@ -1310,9 +1311,8 @@ async fn refuse_staged_paths_the_revision_changes(
             .await
             .forward::<SyncError>("Failed to compare a staged path with the incoming revision")
     };
-    // Read at the first staged directory delete or move, which alone needs it.
-    // Boxed: read only for a staged directory delete or move, and held across every await of the
-    // loop.
+    // Read at the first staged directory delete or move, or the first staged delete the revision
+    // deletes, which alone need it. Boxed: held across every await of the loop.
     let mut touched: Option<Box<state::staged_carry::TouchedDirectories>> = None;
     for staged in staged_paths {
         let refused = match &staged.kind {
@@ -1334,17 +1334,31 @@ async fn refuse_staged_paths_the_revision_changes(
             }
             StagedKind::Delete => {
                 !forward_changes
-                    && (incoming(&staged.path).await? == IncomingChange::Modified
-                        || (staged_node_is_directory(repository, state_current, &staged.path)
-                            .await?
-                            && touched_staged_directories(
-                                repository,
-                                states,
-                                staged_paths,
-                                &mut touched,
-                            )
-                            .await?
-                            .below_deleted(&staged.path)))
+                    && match incoming(&staged.path).await? {
+                        IncomingChange::Modified => true,
+                        // The path answers deleted where the revision moves it away, which only
+                        // the diff of the whole tree tells apart.
+                        IncomingChange::Deleted => touched_staged_directories(
+                            repository,
+                            states,
+                            staged_paths,
+                            &mut touched,
+                        )
+                        .await?
+                        .moves_or_changes_deleted(&staged.path),
+                        IncomingChange::Added | IncomingChange::None => {
+                            staged_node_is_directory(repository, state_current, &staged.path)
+                                .await?
+                                && touched_staged_directories(
+                                    repository,
+                                    states,
+                                    staged_paths,
+                                    &mut touched,
+                                )
+                                .await?
+                                .moves_or_changes_deleted(&staged.path)
+                        }
+                    }
             }
             StagedKind::Move { from } => {
                 incoming(from).await? != IncomingChange::None
