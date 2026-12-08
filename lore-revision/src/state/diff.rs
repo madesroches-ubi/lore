@@ -23,7 +23,7 @@ use crate::change::NodeChangeState;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
-use crate::filter::Scope;
+use crate::filter::ViewDifference;
 use crate::filter::query_depth;
 #[cfg(target_os = "linux")]
 use crate::fs::filesystem_provider::FileInfo;
@@ -203,8 +203,9 @@ bitflags! {
         /// read the linked repository.
         const ReportsLinkNodes = 0b10000;
         /// The walk's changes are realized into a working tree under the to side's view, so a
-        /// delete in a directory that view excludes and that holds something it places carries
-        /// [`change::Flags::KeptBeside`] ([`deletes_kept_beside`]).
+        /// delete in a directory the to side holds empty and the view keeps carries
+        /// [`change::Flags::KeptBeside`] ([`deletes_kept_beside`]), and a paired directory one
+        /// side creates for itself and the other doesn't is added or deleted ([`presence_change`]).
         const PlacesDirectories = 0b100000;
         /// The walk descends a link whose pin or source differs and reports what changes below
         /// it, as without this flag, and, where it reports no change of the link node itself,
@@ -450,6 +451,7 @@ fn seeded_subtree(
         return Either::Left(std::future::ready(Ok(DiffWalkStats::default())));
     }
 
+    let views = view_difference(from_filter, to_filter, flags, filter_mode);
     let depth = query_depth(path.as_lowercase_str());
     Either::Right(diff_subtree_walk(
         PendingSubtree {
@@ -471,8 +473,28 @@ fn seeded_subtree(
         flags,
         changes.clone(),
         filter_mode,
+        views,
         None,
     ))
+}
+
+/// Where the views of a walk's two sides differ, for a walk that compares them: under
+/// [`DiffFlags::TwoViews`], in a mode consulting the view, where the to side is no filesystem
+/// State and both sides hold the same ignore rules. `None` everywhere else, and where
+/// [`Filter::view_difference`] finds none.
+fn view_difference(
+    from: &Filter,
+    to: &Filter,
+    flags: DiffFlags,
+    mode: FilterMode,
+) -> Option<Arc<ViewDifference>> {
+    if !flags.contains(DiffFlags::TwoViews)
+        || flags.contains(DiffFlags::FilesystemTo)
+        || !mode.contains(FilterMode::View)
+    {
+        return None;
+    }
+    from.view_difference(to).map(Arc::new)
 }
 
 /// The verdicts a walk over `path` starts from, one per side, and whether the walk
@@ -608,6 +630,7 @@ fn dispatch_subtree_diff(
         changes,
         filter_mode,
         stats,
+        views,
         ..
     } = context;
     let SubtreeWork { tasks, pending } = work;
@@ -626,6 +649,7 @@ fn dispatch_subtree_diff(
                     flags,
                     changes.clone(),
                     filter_mode,
+                    views.cloned(),
                     Some(permit)
                 ))
             );
@@ -646,15 +670,17 @@ fn dispatch_subtree_diff(
 /// directory, its tasks are bounded by the budget, and what grows with the tree is a queue of
 /// change states.
 ///
-/// `permit` is the budget a spawned walk holds until it has drained its tasks; the walk its
-/// caller awaits holds none. Not an `async fn`: the queue is made when called, so the future
-/// holds `first` once, in the queue.
+/// `views` is where the two sides' views differ, for a walk comparing two views
+/// ([`views_agree_below`]), held once per task. `permit` is the budget a spawned walk holds until
+/// it has drained its tasks; the walk its caller awaits holds none. Not an `async fn`: the queue
+/// is made when called, so the future holds `first` once, in the queue.
 #[lore_macro::test_pub]
 fn diff_subtree_walk(
     first: PendingSubtree,
     flags: DiffFlags,
     changes: ChangeSender,
     filter_mode: FilterMode,
+    views: Option<Arc<ViewDifference>>,
     permit: Option<OwnedSemaphorePermit>,
 ) -> impl Future<Output = Result<DiffWalkStats, StateError>> {
     let mut work = SubtreeWork {
@@ -667,8 +693,15 @@ fn diff_subtree_walk(
         // Run the walk in a helper so any `?` early-out still hits the
         // drain below — otherwise the JoinSet drops with subtree-diff
         // tasks still running, leaking the Arc<RepositoryContext> clones.
-        let work_result =
-            walk_pending_subtrees(&mut work, flags, &changes, filter_mode, &stats).await;
+        let work_result = walk_pending_subtrees(
+            &mut work,
+            flags,
+            &changes,
+            filter_mode,
+            views.as_ref(),
+            &stats,
+        )
+        .await;
         let drain_result = lore_drain_tasks!(work.tasks, StateError::internal("Task failure"));
         drop(permit);
         work_result?;
@@ -688,6 +721,7 @@ async fn walk_pending_subtrees(
     flags: DiffFlags,
     changes: &ChangeSender,
     filter_mode: FilterMode,
+    views: Option<&Arc<ViewDifference>>,
     stats: &DiffWalkStats,
 ) -> Result<(), StateError> {
     let cancellation = CancellationCheck::current();
@@ -696,7 +730,7 @@ async fn walk_pending_subtrees(
         let Some(subtree) = work.pending.pop() else {
             break;
         };
-        diff_subtree_node(subtree, flags, changes, filter_mode, work, stats).await?;
+        diff_subtree_node(subtree, flags, changes, filter_mode, views, work, stats).await?;
     }
     while let Some(joined) = work.tasks.join_next().await {
         merge_subtree_task(joined, stats)?;
@@ -784,6 +818,7 @@ fn diff_subtree_node(
     flags: DiffFlags,
     changes: &ChangeSender,
     filter_mode: FilterMode,
+    views: Option<&Arc<ViewDifference>>,
     work: &mut SubtreeWork,
     stats: &DiffWalkStats,
 ) -> impl Future<Output = Result<(), StateError>> {
@@ -818,6 +853,7 @@ fn diff_subtree_node(
             work,
             stats,
             to_parent,
+            views,
         )
         .await
     }
@@ -850,6 +886,7 @@ fn diff_subtree_node_walk(
     work: &mut SubtreeWork,
     stats: &DiffWalkStats,
     to_parent: Option<(NodeID, Option<u32>)>,
+    views: Option<&Arc<ViewDifference>>,
 ) -> impl Future<Output = Result<(), StateError>> {
     async move {
         let context = DiffContext {
@@ -862,9 +899,9 @@ fn diff_subtree_node_walk(
             stats,
             flags,
             to_parent,
+            views,
         };
         let mut to_index = 0;
-        let mut keeps_a_file = None;
         let mut from_index = 0u32;
         loop {
             let Some(from_named_node) = from_nodes.children.get(from_index as usize) else {
@@ -940,7 +977,7 @@ fn diff_subtree_node_walk(
                 )
                 .await?;
             } else {
-                let kept_beside = deletes_kept_beside(context, &mut keeps_a_file).await;
+                let kept_beside = deletes_kept_beside(context);
                 add_change_for_solo_from_node(
                     context,
                     kept_beside,
@@ -997,6 +1034,8 @@ struct DiffContext<'a> {
     /// listed it where the to side changes under the walk; `None` where the walk stands at a
     /// file, which the caller found by name.
     to_parent: Option<(NodeID, Option<u32>)>,
+    /// Where the two sides' views differ, for a walk comparing two views.
+    views: Option<&'a Arc<ViewDifference>>,
 }
 
 /// The chain change count of the to directory, read before the walk lists it, where the to side
@@ -1088,17 +1127,18 @@ fn moved_since_listed(
 }
 
 /// Whether the deletes a walk reports in its to directory carry [`change::Flags::KeptBeside`]:
-/// where it places directories, the directory holds something its view places
-/// ([`holds_a_placed_entry`]), which `keeps_a_file` caches for the directory. The root, which no
-/// realize removes, and a directory the view keeps, which stays on disk, aren't read.
-async fn deletes_kept_beside(context: DiffContext<'_>, keeps_a_file: &mut Option<bool>) -> bool {
+/// where it places directories, the to side holds the directory empty and its view keeps it, so
+/// the view creates it for itself ([`Filter::creates_directory`]) and it stays on disk with nothing
+/// below it. The root, which no realize removes, is never marked. A directory holding what stays
+/// on disk below it isn't marked: a removal of the directory finds that entry, and reading the
+/// entries here would cost a name read for each. A directory the view names isn't marked either:
+/// the realize keeps it by its name.
+fn deletes_kept_beside(context: DiffContext<'_>) -> bool {
     context.flags.contains(DiffFlags::PlacesDirectories)
         && !context.paths.to.is_empty()
-        && !context.states.to.creates_directory()
-        && *match keeps_a_file {
-            Some(keeps) => keeps,
-            None => keeps_a_file.insert(holds_a_placed_entry(context).await),
-        }
+        && context.to_parent.is_some()
+        && context.to_nodes.children.is_empty()
+        && !context.states.to.excluded(FilterMode::View)
 }
 
 /// Reports the delete of a from child the to side does not hold, unless the to side moved it,
@@ -1185,63 +1225,6 @@ async fn add_change_for_solo_from_node(
         .await?;
     }
     Ok(())
-}
-
-/// Whether the to directory the walk stands in holds something its view places without reading
-/// below it: a file it keeps ([`keeps_file`]), a link it keeps, or a directory it keeps, reading
-/// its listed children until one turns up: one name read and one filter verdict for each child
-/// read. A walk standing at a file holds none, and a child whose name the state cannot read is
-/// passed over.
-async fn holds_a_placed_entry(context: DiffContext<'_>) -> bool {
-    let to_nodes = context.to_nodes;
-    if context.to_parent.is_none() {
-        return false;
-    }
-    let filter = &to_nodes.repository.filter;
-    let mut path: Option<RelativePathBuf> = None;
-    for child in to_nodes.children.iter() {
-        let Ok(name) = to_nodes
-            .state
-            .node_name_ref(to_nodes.repository.clone(), child.node)
-            .await
-        else {
-            continue;
-        };
-        context.stats.queried();
-        let flags = child.flags();
-        let placed = if flags.contains(NodeFlags::File) {
-            keeps_file(
-                filter,
-                context.states.to,
-                &mut path,
-                &context.paths.to,
-                &name,
-            )
-        } else {
-            let spelled = match &mut path {
-                Some(spelled) => spelled.pop().push(&*name),
-                None => path.insert(context.paths.to.push_into_buf(&*name)),
-            };
-            if flags.contains(NodeFlags::Link) {
-                !filter.excludes_tree(&*spelled, true, FilterMode::View)
-            } else {
-                filter
-                    .child_exclude_reason(
-                        context.states.to,
-                        &*spelled,
-                        true,
-                        FilterMode::View,
-                        Scope::Node,
-                    )
-                    .0
-                    .creates_directory()
-            }
-        };
-        if placed {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether `filter`'s view, at the directory `directory` with the verdicts `states`, keeps its
@@ -1478,27 +1461,52 @@ fn views_diverge_below(
     !(covers(from_filter, states.from) && covers(to_filter, states.to))
 }
 
-/// The add or the delete of a paired directory alone, where one view keeps it
-/// ([`FilterStates::creates_directory`]) and the other excludes it.
+/// Whether the walk can leave the paired directory at `path` unread where the two sides' content
+/// is equal, neither side stages it, the to side does not mark it dirty, and the two views do not
+/// both cover it ([`views_diverge_below`]): the views give every path below it the same
+/// verdicts, so the walk below would report nothing.
 ///
-/// A view keeps a directory it includes on disk whatever it holds. One it excludes stands on disk
-/// only for what is placed below it: the walk below reports that content, its writes create the
-/// directory, and the realize removes one its deletes leave empty. So a paired directory is added
-/// where the target view keeps it and the source view excludes it, and deleted the other way
-/// round, where the view excluding it places nothing below it ([`directory_places_content`]),
-/// which its caller reads. The change carries no hierarchy.
-fn presence_change(
-    from_states: FilterStates,
-    to_states: FilterStates,
-    mode: FilterMode,
-) -> Option<change::FileAction> {
-    if !mode.contains(FilterMode::View) {
-        return None;
-    }
-    match (
-        from_states.creates_directory(),
-        to_states.creates_directory(),
-    ) {
+/// Equal content holds the same entries on both sides, and the walk below reports a change only
+/// where the two sides' verdicts for an entry differ ([`ViewDifference::agree_below`] answers
+/// that they don't), or where a node is marked or is a link. So it holds only where:
+///
+/// - The from side doesn't mark the directory dirty either. A mark climbs to every ancestor of the
+///   node it is made on, so then nothing below is marked on either side, and each side asks about
+///   each node in the same mode.
+/// - Neither side's tree registers a link. A walk descending a link it can't read, or reporting
+///   link nodes, reports the link node wherever the views don't both cover it.
+/// - Both sides hold the same ignore rules, which [`Filter::view_difference`] checks, and stand at
+///   the directory in the same ignore state.
+fn views_agree_below(
+    context: DiffContext<'_>,
+    from_node: &Node,
+    to_node: &Node,
+    path: &RelativePath,
+    states: DiffStates,
+) -> bool {
+    let Some(views) = context.views else {
+        return false;
+    };
+    to_node.is_directory()
+        && !from_node.is_dirty()
+        && states.from.ignore == states.to.ignore
+        && views.agree_below(states.from.view, states.to.view, path.as_lowercase_str())
+        && !context.from_nodes.state.registers_link()
+        && !context.to_nodes.state.registers_link()
+}
+
+/// The add or the delete of a paired directory alone, where one side creates it for itself
+/// ([`Filter::creates_directory`]), its view keeping it and its tree holding it empty or its view
+/// naming it, and the other side does not: `from_creates` and `to_creates` say which do.
+///
+/// Any other directory stands on disk only for what is placed below it: the walk below reports
+/// that content, its writes create the directory, and the realize removes one its deletes leave
+/// empty. So a paired directory is added where the to side creates it for itself and the from side
+/// does not, and deleted the other way round, where the side that does not create it places
+/// nothing below it ([`directory_places_content`]), which its caller reads. The change carries no
+/// hierarchy.
+fn presence_change(from_creates: bool, to_creates: bool) -> Option<change::FileAction> {
+    match (from_creates, to_creates) {
         (false, true) => Some(change::FileAction::Add),
         (true, false) => Some(change::FileAction::Delete),
         _ => None,
@@ -1507,13 +1515,12 @@ fn presence_change(
 
 /// Whether the directory `node` of `nodes` at `path`, with the view verdicts `states`, holds
 /// something the view places: a file it keeps ([`keeps_file`]), a link it keeps, or a directory it
-/// keeps, at any depth, reading directories one after another until one turns up. A directory the
-/// view excludes stands on disk for what it holds, so the walk reports no add or delete of it where
-/// it holds such an entry.
+/// creates for itself ([`Filter::creates_directory`]), at any depth, reading directories one
+/// after another until one turns up. A directory that is not created for itself stands on disk for
+/// what it holds, so the walk reports no add or delete of it where it holds such an entry.
 ///
-/// Its caller boxes it: only a paired directory one view keeps and the other excludes reaches it,
-/// as on a change of view, and inline it would make the future of every paired node as large as its
-/// own.
+/// Its caller boxes it: only a paired directory one side creates for itself and the other does not
+/// reaches it, and inline it would make the future of every paired node as large as its own.
 async fn directory_places_content(
     nodes: &StateChildrenNodes,
     node: NodeID,
@@ -1553,7 +1560,12 @@ async fn directory_places_content(
             if excluded {
                 continue;
             }
-            if child_states.creates_directory() {
+            if filter.creates_child_directory(
+                states,
+                child_states,
+                &child_path,
+                child.child().is_none(),
+            ) {
                 return Ok(true);
             }
             pending.push((child_id, child_path, child_states));
@@ -1819,8 +1831,26 @@ async fn add_change_for_paired_nodes(
             let child_depth = paths.depth + 1;
 
             if to_type == LoreNodeType::Directory
-                && let Some(action) =
-                    presence_change(from_node_states, to_subtree_states, filter_mode)
+                && flags.intersects(DiffFlags::TwoViews | DiffFlags::PlacesDirectories)
+                && filter_mode.contains(FilterMode::View)
+                // One view names a path on both sides alike, so only emptiness can tell them apart.
+                && (flags.contains(DiffFlags::TwoViews)
+                    || from_node.child().is_none() != to_node.child().is_none()
+                    || from_path.as_str() != subpath.as_str())
+                && let Some(action) = presence_change(
+                    from_nodes.repository.filter.creates_child_directory(
+                        states.from,
+                        from_node_states,
+                        from_path,
+                        from_node.child().is_none(),
+                    ),
+                    to_nodes.repository.filter.creates_child_directory(
+                        states.to,
+                        to_subtree_states,
+                        &subpath,
+                        to_node.child().is_none(),
+                    ),
+                )
                 && !Box::pin(match action {
                     change::FileAction::Add => directory_places_content(
                         from_nodes,
@@ -1881,7 +1911,8 @@ async fn add_change_for_paired_nodes(
                         child_depth,
                         child_states,
                         stats,
-                    ))
+                    )
+                    && !views_agree_below(context, from_node, &to_node, &subpath, child_states))
             {
                 if to_node.is_link() {
                     let link_repository_id: RepositoryId = to_node.address.context.into();
@@ -2296,13 +2327,12 @@ pub async fn get_node_match(
     parent: &RelativePath,
 ) -> Result<Option<NodeMatch>, StateError> {
     let block_index = NodeBlock::index(node_id);
-    let node_index = Node::index(node_id);
     let block = nodes
         .state
         .block_with_nametable(nodes.repository.clone(), block_index)
         .await?;
-    let node = block.node(node_index);
-    let node_name = match block.node_name_ref(node_index) {
+    let node = block.node(Node::index(node_id));
+    let node_name = match block.node_name_ref(node_id) {
         Ok(node_name) => node_name,
         Err(err) => {
             lore_warn!("Skipping node {} with invalid name: {err}", node_id);
@@ -2320,13 +2350,12 @@ async fn get_node_and_path(
     path: &RelativePath,
 ) -> Result<Option<NodeSearchResult>, StateError> {
     let block_index = NodeBlock::index(node_id);
-    let node_index = Node::index(node_id);
     let block = nodes
         .state
         .block_with_nametable(nodes.repository.clone(), block_index)
         .await?;
-    let node = block.node(node_index);
-    let name = match block.node_name_ref(node_index) {
+    let node = block.node(Node::index(node_id));
+    let name = match block.node_name_ref(node_id) {
         Ok(name) => name,
         Err(err) => {
             lore_warn!("Skipping node {} with invalid name: {err}", node_id);

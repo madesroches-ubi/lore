@@ -882,13 +882,13 @@ async fn report_staged_changes(
 /// Whether `change` is a staged modification of a file that carries no change: the file on disk
 /// holds the mode and the content the current revision holds at the path.
 ///
-/// A staged node whose size differs from the current revision's node records a change, and the
-/// file is not read. The staged node is no record otherwise: a stage of an edit that keeps the size,
-/// or of a mode change alone, leaves the current revision's content address and mode in it. So the
-/// file is checked on disk through `operation`, as [`state::file_unchanged_against_current`]
-/// decides: its mode, then its size and recorded modified time, then a hash. A file whose modified
-/// time is not recorded, as none is on a provider that holds its state, is compared by content on
-/// every call.
+/// A staged node whose size or unmergeability decision differs from the current revision's node
+/// records a change, and the file is not read. The staged node is no record otherwise: a stage of
+/// an edit that keeps the size, or of a change of the executable bit alone, leaves the current
+/// revision's content address and mode in it. So the file is checked on disk through
+/// `operation`, as [`state::file_unchanged_against_current`] decides: its mode, then its size and
+/// recorded modified time, then a hash. A file whose modified time is not recorded, as none is on
+/// a provider that holds its state, is compared by content on every call.
 ///
 /// A file that keeps its name but carries a staged move, as the children of a directory staged as a
 /// case-only rename do, is not a staged modification: the move covers it, so it is never unchanged.
@@ -918,7 +918,10 @@ async fn staged_change_is_unchanged(
         .get_node()
         .await
         .forward::<StatusError>("loading the staged node of a staged file")?;
-    if !staged.is_file() || staged.size != current.size {
+    if !staged.is_file()
+        || staged.size != current.size
+        || crate::commit::decision_differs(&current, &staged)
+    {
         return Ok(false);
     }
     state::file_unchanged_against_current(

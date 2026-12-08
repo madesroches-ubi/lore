@@ -85,21 +85,13 @@ use crate::paged_remote::hooked_client_stores;
 use crate::paged_remote::paging_remote;
 use crate::paged_remote::remote_line;
 use crate::paged_remote::writing_client_on;
-
-fn branch_id(byte: u8) -> BranchId {
-    BranchId::from([byte; 16])
-}
-
-fn revision(byte: u8) -> Hash {
-    Hash::from([byte; 32])
-}
-
-fn branch_point(branch: u8, revision_byte: u8) -> BranchPoint {
-    BranchPoint {
-        branch: branch_id(branch),
-        revision: revision(revision_byte),
-    }
-}
+use crate::race_fixture::branch_id;
+use crate::race_fixture::branch_point;
+use crate::race_fixture::create_on;
+use crate::race_fixture::mapped;
+pub(crate) use crate::race_fixture::null_repository;
+use crate::race_fixture::revision;
+use crate::race_fixture::with_execution;
 
 /// Names bytes that are not metadata, stored in `repository`'s local store, as the metadata of
 /// `branch`, so a read of the local copy fails.
@@ -362,44 +354,6 @@ fn metadata_creator_matches_reads_the_creator_only_for_a_filter() {
     assert!(!metadata_creator_matches(Some("ana"), &creatorless));
     assert!(metadata_creator_matches(Some("ana"), &by_ana));
     assert!(!metadata_creator_matches(Some("Ana"), &by_ana));
-}
-
-/// Run a body with an execution context installed, which the revision store
-/// reads through `execution_context()`.
-async fn with_execution<F: Future>(body: F) -> F::Output {
-    let execution = Arc::new(lore_revision::interface::ExecutionContext::new_client(
-        lore_revision::interface::LoreGlobalArgs::default(),
-        lore_revision::relay::EventDispatcher::no_dispatch(),
-    ));
-    lore_base::runtime::LORE_CONTEXT
-        .scope(execution, body)
-        .await
-}
-
-/// A repository backed by in-memory stores and no remote, so every read has to
-/// come from the revisions the test wrote.
-pub(crate) async fn null_repository() -> Arc<RepositoryContext> {
-    let immutable_store = lore_storage::local::immutable_store::create(
-        None::<&str>,
-        lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
-        false,
-        lore_storage::ImmutableStoreSettings::default(),
-    )
-    .await
-    .expect("in-memory immutable store");
-    let mutable_store = lore_storage::local::mutable_store::create(
-        None::<&str>,
-        lore_storage::MutableStoreSettings::default(),
-        immutable_store.clone(),
-    )
-    .await
-    .expect("in-memory mutable store");
-
-    Arc::new(RepositoryContext::new_null_context(
-        immutable_store,
-        mutable_store,
-        allow_all_repositories(),
-    ))
 }
 
 /// Write a revision carrying nothing but its parent and number, which is all
@@ -1980,15 +1934,6 @@ async fn each_relayed_diff_item_is_held_once() {
 /// The name the name-claim tests claim, release and look up.
 const CLAIMED_NAME: &str = "claimed";
 
-/// The id the mapping of `name` holds in `repository`'s local store, `None` where it holds none.
-async fn mapped(repository: &Arc<RepositoryContext>, name: &str) -> Option<BranchId> {
-    match load_name_to_id_local(repository.clone(), name).await {
-        Ok(id) => Some(id),
-        Err(err) if err.is_branch_not_found() => None,
-        Err(err) => panic!("reading the mapping of {name}: {err:?}"),
-    }
-}
-
 /// Stores `latest` as the latest revision of the id derived from `name`, the shape of a branch
 /// that takes its id from its name.
 async fn store_derived_latest(repository: &Arc<RepositoryContext>, name: &str, latest: Hash) {
@@ -3090,29 +3035,6 @@ async fn create_root(
     create_on(repository, id, name, Vec::new()).await
 }
 
-/// Creates the branch `id` named `name`, with `stack` as its branch points, with [`create`], as a
-/// file-system create does.
-async fn create_on(
-    repository: &Arc<RepositoryContext>,
-    id: BranchId,
-    name: &str,
-    stack: Vec<BranchPoint>,
-) -> Result<BranchId, BranchError> {
-    create(
-        repository.clone(),
-        &in_memory::token(),
-        id,
-        name,
-        default_category(),
-        "creator",
-        1,
-        stack,
-        false,
-        false,
-    )
-    .await
-}
-
 /// Writes the record of the root branch `id` named [`CLAIMED_NAME`] at a latest revision, claiming
 /// the name from `name_expected`.
 async fn write_record(
@@ -4128,7 +4050,9 @@ async fn a_restore_whose_record_lands_before_it_fails_is_settled_later() {
             );
             assert_eq!(mapped(&repository, CLAIMED_NAME).await, None);
             let settled = if settle_by_archive {
-                lore_revision::branch::delete(repository.clone(), branch_id(2)).await
+                lore_revision::branch::delete(repository.clone(), branch_id(2))
+                    .await
+                    .map(|_archived| ())
             } else {
                 create_root(&repository, branch_id(2), CLAIMED_NAME)
                     .await
@@ -4775,6 +4699,8 @@ fn recording_execution(globals: LoreGlobalArgs) -> (SentEvents, Arc<ExecutionCon
 fn archive_events(events: &SentEvents) -> usize {
     let archive = std::mem::discriminant(&LoreEvent::BranchArchive(LoreBranchArchiveEventData {
         name: String::new().into(),
+        local: 0,
+        remote: 0,
     }));
     events
         .lock()
@@ -4864,7 +4790,8 @@ async fn a_delete_fails_when_the_mapping_changed_after_its_read() {
     .await;
 }
 
-/// A delete of a branch archived already fails `BranchNotFound` and sends no `BranchArchive` event.
+/// A delete answers the name it archived and that the local store named the branch, and a delete
+/// of a branch archived already fails `BranchNotFound`. Neither sends a `BranchArchive` event.
 #[tokio::test]
 async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     let (events, execution) = recording_execution(LoreGlobalArgs::default());
@@ -4879,9 +4806,16 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
         )
         .await
         .expect("an unclaimed name is created");
-        delete(repository.clone(), branch_id(2))
+        let archived = delete(repository.clone(), branch_id(2))
             .await
             .expect("a live branch is archived");
+        assert_eq!(
+            archived,
+            ArchivedName {
+                name: CLAIMED_NAME.to_owned(),
+                local: true,
+            }
+        );
         delete(repository, branch_id(2)).await
     }))
     .await;
@@ -4893,8 +4827,8 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     );
     assert_eq!(
         archive_events(&events),
-        1,
-        "only the archive sends the event"
+        0,
+        "a delete sent the archive event"
     );
 }
 
@@ -5015,8 +4949,10 @@ async fn branch_named_elsewhere(
 }
 
 /// A delete of a branch whose name the local store doesn't map, and only the remote's mapping or
-/// the id derived from the name names, succeeds and sends the event. A delete releases the mapping
-/// its lookup caches, which leaves no entry for the name, and a dry run writes none.
+/// the id derived from the name names, succeeds and answers the name, and that the archive changes
+/// the local store's names only for the derived id. A delete releases the mapping its lookup
+/// caches, which leaves no entry for the name, and a dry run writes none. No delete sends a
+/// `BranchArchive` event.
 #[tokio::test]
 async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
     Box::pin(with_execution(async {
@@ -5036,14 +4972,56 @@ async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
                 .await;
                 execution.dispatcher.drain().await;
 
-                assert!(deleted.is_ok(), "{case}: got {deleted:?}");
-                assert_eq!(archive_events(&events), 1, "{case}");
+                assert!(
+                    deleted.as_ref().is_ok_and(
+                        |archived| archived.name == CLAIMED_NAME && archived.local == derived
+                    ),
+                    "{case}: got {deleted:?}"
+                );
+                assert_eq!(
+                    archive_events(&events),
+                    0,
+                    "{case}: a delete sent the archive event"
+                );
                 assert_eq!(
                     name_entries(&stores.writer).await,
                     Vec::<BranchId>::new(),
                     "{case}: no mapping of the name is left, cached or released"
                 );
             }
+        }
+    }))
+    .await;
+}
+
+/// A delete of a branch whose id is the one derived from its name, and whose name the remote's
+/// mapping names too, answers that the archive changes the local store's names, on a dry run and
+/// on a real one: the archive swaps the metadata the local store holds for the derived id.
+#[tokio::test]
+async fn a_delete_of_a_derived_branch_the_remote_maps_reaches_the_local_store() {
+    Box::pin(with_execution(async {
+        for dry_run in [1, 0] {
+            let stores = client_stores().await;
+            let (id, _) = branch_named_elsewhere(&stores.writer, true).await;
+            let metadata = mutable_load(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key");
+            let remote = Arc::new(PagedRemote::new(id, revision(1)).metadata(metadata));
+
+            let (_events, execution) = recording_execution(LoreGlobalArgs {
+                dry_run,
+                ..Default::default()
+            });
+            let deleted = Box::pin(LORE_CONTEXT.scope(execution.clone(), async {
+                delete(writing_client_on(&stores, Some(remote)), id).await
+            }))
+            .await;
+            execution.dispatcher.drain().await;
+
+            assert!(
+                deleted.as_ref().is_ok_and(|archived| archived.local),
+                "dry run {dry_run}: got {deleted:?}"
+            );
         }
     }))
     .await;
@@ -6213,7 +6191,13 @@ fn reached_at(
                     repository: repository.id,
                     pin,
                     branch: in_memory::branch_id(),
-                    mount_path: format!("mount{position}"),
+                    source: lore_revision::link::LinkSource {
+                        revision: pin,
+                        node: lore_revision::node::ROOT_NODE,
+                    },
+                    place: lore_revision::link::LinkPlace::Mounted(
+                        format!("mount{position}").parse().expect("a path"),
+                    ),
                     depth: 1,
                     leads,
                 },
@@ -6968,5 +6952,131 @@ async fn a_created_record_holds_the_scope_it_names_the_default_included() {
             assert_eq!(recorded_scope(&metadata).ok(), Some(scope), "{scope:?}");
         }
     })
+    .await;
+}
+
+/// With `--offline`, `protect` and `unprotect` fail with `NoRemote` and leave the branch metadata
+/// unchanged.
+#[tokio::test]
+async fn offline_protect_and_unprotect_fail_with_no_remote() {
+    let repository = Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let branch = branch_id(1);
+        create_root(&repository, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        repository
+    }))
+    .await;
+    let branch = branch_id(1);
+
+    let globals = LoreGlobalArgs::default().set_offline();
+    Box::pin(LORE_CONTEXT.scope(test_execution_with(globals), async {
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("offline protect must fail");
+        assert!(
+            protect_err.is_no_remote(),
+            "offline protect must fail with NoRemote, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "offline protect must not mark the branch protected"
+        );
+    }))
+    .await;
+
+    Box::pin(with_execution(async {
+        protect(repository.clone(), branch)
+            .await
+            .expect("protecting the branch");
+    }))
+    .await;
+
+    Box::pin(LORE_CONTEXT.scope(
+        test_execution_with(LoreGlobalArgs::default().set_offline()),
+        async {
+            let unprotect_err = unprotect(repository.clone(), branch)
+                .await
+                .expect_err("offline unprotect must fail");
+            assert!(
+                unprotect_err.is_no_remote(),
+                "offline unprotect must fail with NoRemote, got {unprotect_err:?}"
+            );
+            let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+                .await
+                .expect("reading branch metadata");
+            assert!(
+                protected(&metadata),
+                "offline unprotect must leave the branch protected"
+            );
+        },
+    ))
+    .await;
+}
+
+/// A remote connect failure fails `protect` and `unprotect` with that error instead of falling
+/// back to a local-only metadata write.
+#[tokio::test]
+async fn protect_and_unprotect_propagate_remote_connect_failure() {
+    Box::pin(with_execution(async {
+        let stores = client_stores().await;
+        let branch = branch_id(1);
+        create_root(&stores.writer, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        let repository = Arc::new(
+            RepositoryContext::new(
+                crate::helper::RepositoryContextCreationArgsExt::with_remote(
+                    crate::helper::RepositoryContextCreationArgsExt::with_id(
+                        crate::helper::default_repository_creation_args(
+                            stores.immutable.clone(),
+                            stores.mutable.clone(),
+                        ),
+                        stores.writer.id,
+                    ),
+                    Err(ProtocolError::from(Disconnected)),
+                ),
+            )
+            .with_write_token(in_memory::token()),
+        );
+
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("failed remote connect must fail protect");
+        assert!(
+            protect_err.is_disconnected(),
+            "expected Disconnected, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "failed remote protect must not mark the branch protected"
+        );
+
+        protect(stores.writer.clone(), branch)
+            .await
+            .expect("protecting the branch directly in local store");
+
+        let unprotect_err = unprotect(repository, branch)
+            .await
+            .expect_err("failed remote connect must fail unprotect");
+        assert!(
+            unprotect_err.is_disconnected(),
+            "expected Disconnected, got {unprotect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            protected(&metadata),
+            "failed remote unprotect must leave the branch protected"
+        );
+    }))
     .await;
 }

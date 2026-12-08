@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_revision::event::LoreEvent;
+use lore_revision::file::unmergeable::LoreUnmergeableDecision;
 use lore_revision::interface::ExecutionContext;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreEventCallback;
@@ -196,6 +197,29 @@ async fn a_staged_edit_of_another_size_is_not_flagged_without_reading_the_file()
         test_file_write(&instance.path.join("a.txt"), b"edited to another size");
         stage_plain(&instance, "a.txt").await;
         test_file_write(&instance.path.join("a.txt"), b"a.txt");
+
+        let flags = unchanged_flags(&instance).await;
+        assert_eq!(flags.get("a.txt"), Some(&false), "{flags:?}");
+    })
+    .await;
+}
+
+/// A file whose only staged change is an unmergeability decision is not flagged unchanged: the
+/// working tree holds the revision's content, but the commit records the decision.
+#[tokio::test]
+async fn a_staged_unmergeability_decision_is_not_flagged() {
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "b.txt"]).await;
+        lore_revision::file::unmergeable::set(
+            instance.repository.clone(),
+            &instance.write_token,
+            &[LoreString::from(&instance.path.join("a.txt"))],
+            LoreUnmergeableDecision::Unmergeable,
+            true,
+            |_, _, _| {},
+        )
+        .await
+        .expect("the decision");
 
         let flags = unchanged_flags(&instance).await;
         assert_eq!(flags.get("a.txt"), Some(&false), "{flags:?}");
