@@ -112,13 +112,20 @@ pub struct LoreBranchCreateEventData {
     pub is_commit: u8,
 }
 
-/// Event data reported when a branch is archived.
+/// Event data reported when a branch is archived, or on a dry run would be.
 #[repr(C)]
 #[derive(Clone, PartialEq, Serialize, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LoreBranchArchiveEventData {
     /// Name of the archived branch.
     pub name: LoreString,
+    /// Set when the archive changes the branch's names in the local store.
+    #[serde(with = "u8_as_bool")]
+    pub local: u8,
+    /// Set when the remote accepted the archive of the branch, or on a dry run holds the branch
+    /// live.
+    #[serde(with = "u8_as_bool")]
+    pub remote: u8,
 }
 
 /// Event data reported at the start of a branch listing.
@@ -149,7 +156,7 @@ pub struct LoreBranchListEntryEventData {
     pub stack: LoreArray<LoreBranchPoint>,
     /// Identifier of the user who created the branch.
     pub creator: LoreString,
-    /// Creation time of the branch as a timestamp.
+    /// Branch creation time in milliseconds since the Unix epoch, or zero if unavailable.
     pub created: u64,
     /// Set when this branch is the current branch.
     #[serde(with = "u8_as_bool")]
@@ -847,15 +854,29 @@ pub fn load_name_to_id(
     repository: Arc<RepositoryContext>,
     name: impl AsRef<str>,
 ) -> impl Future<Output = Result<Context, BranchError>> {
+    futures::FutureExt::map(load_name_to_id_located(repository, name), |found| {
+        found.map(|(id, _from_remote)| id)
+    })
+}
+
+/// The id `name` maps to, as [`load_name_to_id`] looks it up, and whether the remote's mapping
+/// answered it rather than the name itself, the local store's mapping or the derived id.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn load_name_to_id_located(
+    repository: Arc<RepositoryContext>,
+    name: impl AsRef<str>,
+) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Ok(id) = Context::from_str(name.as_ref())
             && !id.is_zero()
         {
-            return Ok(id);
+            return Ok((id, false));
         }
 
         if let Ok(id) = load_name_to_id_local(repository.clone(), name.as_ref()).await {
-            return Ok(id);
+            return Ok((id, false));
         }
 
         load_name_to_id_unmapped(repository, name.as_ref()).await
@@ -874,14 +895,14 @@ pub fn load_name_to_id(
 /// failed write is ignored.
 ///
 /// Of the remote's record it keeps only the id and metadata across its awaits, and of the
-/// fallback's answer only the id.
+/// fallback's answer only the id. Answers with the id whether the remote's mapping answered it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn load_name_to_id_unmapped(
     repository: Arc<RepositoryContext>,
     name: &str,
-) -> impl Future<Output = Result<Context, BranchError>> {
+) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
             repository.remote().await,
@@ -903,12 +924,12 @@ fn load_name_to_id_unmapped(
             {
                 let _ = claim_name(repository.clone(), name, Context::default(), branch).await;
             }
-            return Ok(branch);
+            return Ok((branch, true));
         }
 
         if let Some(id) = live_fallback_id(repository.clone(), name).await? {
             let _ = claim_name(repository.clone(), name, Context::default(), id).await;
-            return Ok(id);
+            return Ok((id, false));
         }
 
         Err(BranchError::from(BranchNotFound {
@@ -2707,7 +2728,7 @@ async fn name_claim_expected(
     let mapped = local_name_mapping(repository.clone(), name).await?;
     let found = if mapped.is_zero() {
         match load_name_to_id_unmapped(repository.clone(), name).await {
-            Ok(found) => found,
+            Ok((found, _from_remote)) => found,
             Err(err) if err.is_branch_not_found() => return Ok(Context::default()),
             Err(err) => return Err(err),
         }
@@ -3513,20 +3534,19 @@ impl CascadeRepository {
         &self.reached.reaches[self.start]
     }
 
-    /// The paths the repository's outcome is reported under: those of the links the next commit
-    /// keeps, or of every link where none does.
-    fn report_paths(&self) -> impl Iterator<Item = &str> {
+    /// The links the repository's outcome is reported under: those the next commit keeps, or every
+    /// link where none does.
+    fn report_reaches(&self) -> impl Iterator<Item = &link::LinkReach> {
         let leads = self.reached.reaches.iter().any(|reach| reach.leads);
         self.reached
             .reaches
             .iter()
             .filter(move |reach| reach.leads || !leads)
-            .map(|reach| reach.mount_path.as_str())
     }
 
     fn mounts(&self) -> String {
-        self.report_paths()
-            .map(link::display_path)
+        self.report_reaches()
+            .map(|reach| reach.place.to_string())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -3562,9 +3582,12 @@ impl LinkedBranches {
     /// Reports how each linked repository's branch was resolved, once the whole create succeeded.
     fn report(&self, branch: BranchId) {
         for (linked, outcome) in &self.outcomes {
-            for path in linked.report_paths() {
+            for path in linked
+                .report_reaches()
+                .filter_map(|reach| reach.place.mount_path())
+            {
                 link::report_branch_outcome(
-                    path,
+                    path.as_str(),
                     linked.reached.repository,
                     branch,
                     outcome.revision,
@@ -3611,10 +3634,12 @@ async fn create_linked_branches(
             rows.push((mount_state, mount.link, mount.staged == staged));
         }
     }
-    let first_level = link::reach_links(repository, rows, current_branch, "", 0).await;
-    let reached = link::collect_with_context(repository, first_level)
-        .await
-        .forward::<BranchError>("walking the nested links")?;
+    let reached = async {
+        let first_level = link::reach_links(repository, rows, current_branch).await?;
+        link::collect_with_context(repository, first_level).await
+    }
+    .await
+    .forward::<BranchError>("walking the nested links")?;
     let repositories =
         link::try_join_links(reached.into_iter().map(cascade_start).collect()).await?;
     let refusing = groups.iter().any(|(link_id, _)| link::denied(*link_id));
@@ -3626,7 +3651,7 @@ async fn create_linked_branches(
         .iter()
         .map(|linked| {
             link::skip_denied(
-                (linked.reached.repository, &linked.start().mount_path),
+                (linked.reached.repository, &linked.start().place),
                 create_cascade_branch(cascade, linked),
             )
         })
@@ -3787,9 +3812,7 @@ async fn cascade_start(reached: link::ReachedRepository) -> Result<CascadeReposi
                     "the links at {} and {} pin revisions of repository {} on lines that diverged. \
                      Pin them on one line with `lore link update <path> --pin <revision>`, \
                      commit, and create the branch again",
-                    link::display_path(&current.mount_path),
-                    link::display_path(&reach.mount_path),
-                    reached.repository
+                    current.place, reach.place, reached.repository
                 ),
             }));
         }
@@ -3940,7 +3963,7 @@ async fn repin_holders(
                         .forward_with::<BranchError, _>(|| {
                             format!(
                                 "deserializing the revision linked at {}",
-                                link::display_path(&holder.start().mount_path)
+                                holder.start().place
                             )
                         })?;
                     let holder_groups = cascade_mounts(context, &holder_state, None).await?;
@@ -4251,22 +4274,22 @@ pub fn archive_record(
     )
 }
 
-/// Archives `branch` as [`archive_local`] does, and sends a `BranchArchive` event where
-/// `repository` is neither a layer nor a link. Refuses the current branch too, and fails with
-/// [`BranchNotFound`] where [`archive_local`] answers [`Archived::Already`].
+/// Archives `branch` as [`archive_local`] does, and answers the name it archived and whether the
+/// archive changes the branch's names in the local store ([`ArchivedName`]). Refuses the current
+/// branch too, and fails with [`BranchNotFound`] where [`archive_local`] answers
+/// [`Archived::Already`]. Sends no event.
 ///
-/// A client's dry run makes the checks and sends the event, but archives nothing. That relies on
-/// `repository` being built by `RepositoryContext::new_with_state`, or derived from a context it
-/// built, as every context of the CLI's archive is: its store then discards the mapping the lookup
-/// caches for a name only the remote or the derived id maps, so a release would find no mapping
-/// and fail.
+/// A client's dry run makes the checks but archives nothing. That relies on `repository` being
+/// built by `RepositoryContext::new_with_state`, or derived from a context it built, as every
+/// context of the CLI's archive is: its store then discards the mapping the lookup caches for a
+/// name only the remote or the derived id maps, so a release would find no mapping and fail.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 pub fn delete(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
-) -> impl Future<Output = Result<(), BranchError>> {
+) -> impl Future<Output = Result<ArchivedName, BranchError>> {
     async move {
         // Do not allow deleting the current branch
         if let Ok((_revision, current_branch)) =
@@ -4278,29 +4301,39 @@ pub fn delete(
             }));
         }
 
-        let (archived, branch_name) = archive_loop(
+        let (archived, name, local) = archive_loop(
             repository.clone(),
             branch,
             repository::discards_mutable_writes(),
         )
         .await?;
         if archived == Archived::Already {
-            return Err(BranchError::from(BranchNotFound {
-                branch: branch_name,
-            }));
+            return Err(BranchError::from(BranchNotFound { branch: name }));
         }
-
-        // A layer or link archive is a consequence of the outer one, not its own
-        // user-facing event, so reporting each one would read as repeated archives.
-        if !repository.is_layer() && !repository.is_link() {
-            event::LoreEvent::BranchArchive(LoreBranchArchiveEventData {
-                name: branch_name.into(),
-            })
-            .send();
-        }
-
-        Ok(())
+        Ok(ArchivedName { name, local })
     }
+}
+
+/// What [`delete`] archived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchivedName {
+    /// The name the branch was archived under.
+    pub name: String,
+    /// Whether the archive changes the branch's names in the local store: the local store's
+    /// mapping of the name, or the id derived from it, names the branch, or the archive settled a
+    /// restore there. A name only the remote's mapping names is archived on the remote alone.
+    pub local: bool,
+}
+
+/// Sends [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) for the branch archived
+/// under `name`, with where the archive reached it: the local store, the remote, or both.
+pub fn send_archived(name: String, local: bool, remote: bool) {
+    event::LoreEvent::BranchArchive(LoreBranchArchiveEventData {
+        name: name.into(),
+        local: u8::from(local),
+        remote: u8::from(remote),
+    })
+    .send();
 }
 
 /// What [`archive_local`] found a branch to be.
@@ -4382,12 +4415,14 @@ pub fn archive_local(
     branch: BranchId,
 ) -> impl Future<Output = Result<Archived, BranchError>> {
     futures::FutureExt::map(archive_loop(repository, branch, false), |archived| {
-        archived.map(|(archived, _)| archived)
+        archived.map(|(archived, _, _)| archived)
     })
 }
 
-/// [`archive_local`] with the branch's name, which stops before each write where `discards`, as a
-/// client's dry run does, answering [`Archived::Now`].
+/// [`archive_local`] with the branch's name and whether the archive changes the branch's names in
+/// the local store, as [`ArchivedName::local`] says, which stops before each write where
+/// `discards`, as a client's dry run does, answering [`Archived::Now`]. A dry run that finds a
+/// restore to settle answers whether the local store holds the metadata the settle would swap.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -4395,7 +4430,7 @@ fn archive_loop(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     discards: bool,
-) -> impl Future<Output = Result<(Archived, String), BranchError>> {
+) -> impl Future<Output = Result<(Archived, String, bool), BranchError>> {
     async move {
         let mut settled = false;
         let mut released_name = false;
@@ -4407,7 +4442,7 @@ fn archive_loop(
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
             if let Some(pending) = restoring(&branch_metadata) {
                 if discards {
-                    break (Archived::Now, branch_name);
+                    break (Archived::Now, branch_name, read_locally);
                 }
                 let pending = pending.to_string();
                 if let Some((_settled, released)) = settle_pending_restore(
@@ -4433,21 +4468,27 @@ fn archive_loop(
                 release_unless(repository.clone(), branch, marked, unmarked).await?;
             }
 
-            let mapped = match load_name_to_id(repository.clone(), &branch_name).await {
-                Ok(held) => held == branch,
-                Err(err) if err.is_branch_not_found() => false,
-                Err(err) => return Err(err),
-            };
+            let (mapped, from_remote) =
+                match load_name_to_id_located(repository.clone(), &branch_name).await {
+                    Ok((held, from_remote)) => (held == branch, from_remote),
+                    Err(err) if err.is_branch_not_found() => (false, false),
+                    Err(err) => return Err(err),
+                };
             if !mapped {
                 if released_name {
-                    break (Archived::Now, branch_name);
+                    break (Archived::Now, branch_name, true);
                 }
-                break (Archived::Already, branch_name);
+                break (Archived::Already, branch_name, false);
             }
+            // The remote's mapping may name the id derived from the name, whose metadata the local
+            // store holds and the archive swaps there.
+            let local = released_name
+                || !from_remote
+                || (read_locally && branch == fallback_id(&branch_name));
             #[cfg(feature = "test-util")]
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveLookedUp).await;
             if discards {
-                break (Archived::Now, branch_name);
+                break (Archived::Now, branch_name, local);
             }
             let expected =
                 local_metadata_expected(repository.clone(), branch, read, read_locally).await;
@@ -4460,7 +4501,7 @@ fn archive_loop(
             )
             .await
             {
-                Ok(()) => break (Archived::Now, branch_name),
+                Ok(()) => break (Archived::Now, branch_name, local),
                 Err(err) if err.is_branch_already_exists() => {
                     lore_debug!(
                         "Branch {branch} changed since the archive read it as {branch_name}"
@@ -4528,6 +4569,82 @@ async fn archivable_metadata(
     Ok((read, read_locally, branch_metadata))
 }
 
+/// Whether the remote holds `branch` live, which [`delete_remote`] would archive. Sends only a
+/// query.
+pub async fn remote_holds_live(
+    remote: Arc<Connection>,
+    repository: RepositoryId,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    match load_remote(remote, repository, branch).await {
+        Ok(status) => Ok(!status.deleted),
+        Err(err) if err.is_branch_not_found() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Archives `branch` on the remote of `repository` with [`delete_remote`], and answers whether
+/// the remote accepted the archive. A repository with no remote, or whose remote does not have the
+/// branch, has nothing to archive there and answers `false`. A dry run sends no archive: it
+/// answers whether the remote holds the branch live ([`remote_holds_live`]), and fails where the
+/// query fails, as the archive would.
+pub async fn archive_remote(
+    repository: &RepositoryContext,
+    branch: BranchId,
+) -> Result<bool, BranchError> {
+    lore_debug!(
+        "Attempt archive of branch {branch} on the remote of {}",
+        repository.id
+    );
+    let remote = match repository
+        .remote()
+        .await
+        .forward::<BranchError>("Failed to connect to remote")
+    {
+        Ok(remote) => remote,
+        Err(err) if err.is_no_remote() => {
+            lore_debug!("No remote to archive the branch on: {err}");
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    if execution_context().globals().dry_run() {
+        return remote_holds_live(remote, repository.id, branch).await;
+    }
+    match delete_remote(remote, repository.id, branch).await {
+        Ok(()) => Ok(true),
+        Err(err) if err.is_branch_not_found() => {
+            lore_debug!("No remote branch to archive: {err}");
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Archives `branch` in the local store of `repository` with [`delete`], then awaits the archive on
+/// the remote that `remote` makes, and sends
+/// [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) once the local archive succeeds,
+/// with where the archive reaches the branch. A failed remote archive reports the branch as not
+/// reached there, except on a dry run, which sends no event: it has no place to report. Answers
+/// both archives' results.
+///
+/// Takes the remote archive as a closure, called once the local archive is done, so that its
+/// future and the local archive's don't both take room in this one's.
+pub async fn archive_reporting<Remote: Future<Output = Result<bool, BranchError>>>(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+    remote: impl FnOnce() -> Remote,
+) -> (Result<(), BranchError>, Result<bool, BranchError>) {
+    let local_archive = delete(repository, branch).await;
+    let remote_archive = remote().await;
+    let local_archive = local_archive.map(|archived| match &remote_archive {
+        Ok(remote) => send_archived(archived.name, archived.local, *remote),
+        Err(_) if execution_context().globals().dry_run() => {}
+        Err(_) => send_archived(archived.name, archived.local, false),
+    });
+    (local_archive, remote_archive)
+}
+
 pub async fn delete_remote(
     remote: Arc<Connection>,
     repository: RepositoryId,
@@ -4568,54 +4685,88 @@ pub async fn unprotect(
     Ok(())
 }
 
-// Toggle PROTECT on the branch metadata. v1 deprecated the dedicated protect/unprotect RPCs — the bit lives on the metadata blob and the server lets BranchMetadataSet write it directly. When no remote is configured (local-only repository, server-side context) only the local cache is updated
+pub fn require_online_for_protect() -> Result<(), BranchError> {
+    if execution_context().globals().offline() {
+        let mut error = BranchError::from(NoRemote);
+        error.push_context("branch protect and unprotect need the remote, and --offline is set");
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Toggles `PROTECT` in the local metadata store with a compare-and-swap from the value read, so a
+/// protect never puts back metadata an archive or a restore swapped since; one that finds it
+/// changed reads again.
+async fn set_protect_local(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    value: bool,
+) -> Result<(), BranchError> {
+    loop {
+        let (read, read_locally) =
+            load_local_or_remote(repository.clone(), BranchValue::Metadata, branch).await?;
+        let mut branch_metadata = load_metadata(repository.clone(), read).await?;
+        #[cfg(feature = "test-util")]
+        crate::test_util::branch_step(crate::test_util::BranchStep::ProtectMetadataRead).await;
+        branch_metadata
+            .set_bool(PROTECT, value)
+            .forward::<BranchError>("Failed to update branch protect metadata")?;
+        let expected =
+            local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+        match record::swap_metadata::<Branches>(
+            repository.clone(),
+            branch,
+            expected,
+            &branch_metadata,
+        )
+        .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if err.is_branch_already_exists() => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Toggles `PROTECT` on the branch metadata via `BranchMetadataSet` on the remote. Refuses
+/// `--offline` with [`NoRemote`], updates only the local store when no remote is configured
+/// (local-only repository or server-side context), and returns any other remote connect failure.
 async fn set_protect(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
     value: bool,
 ) -> Result<(), BranchError> {
-    if repository.remote().await.is_ok() {
-        crate::metadata::branch::set(
-            repository.clone(),
-            branch,
-            &[PROTECT.as_bytes()],
-            &[if value { &[1u8] } else { &[0u8] }],
-            &[crate::metadata::MetadataType::Boolean],
-        )
-        .await
-        .forward_with::<BranchError, _>(|| {
-            if value {
-                "Failed to protect branch on remote".to_string()
-            } else {
-                "Failed to unprotect branch on remote".to_string()
-            }
-        })?;
-    } else {
-        // A swap from the value read, so a protect never puts back metadata an archive or a
-        // restore swapped since; one that finds it changed reads again.
-        loop {
-            let (read, read_locally) =
-                load_local_or_remote(repository.clone(), BranchValue::Metadata, branch).await?;
-            let mut branch_metadata = load_metadata(repository.clone(), read).await?;
-            #[cfg(feature = "test-util")]
-            crate::test_util::branch_step(crate::test_util::BranchStep::ProtectMetadataRead).await;
-            branch_metadata
-                .set_bool(PROTECT, value)
-                .forward::<BranchError>("Failed to update branch protect metadata")?;
-            let expected =
-                local_metadata_expected(repository.clone(), branch, read, read_locally).await;
-            match record::swap_metadata::<Branches>(
+    require_online_for_protect()?;
+
+    match repository.remote().await {
+        Ok(_) => {
+            crate::metadata::branch::set(
                 repository.clone(),
                 branch,
-                expected,
-                &branch_metadata,
+                &[PROTECT.as_bytes()],
+                &[if value { &[1u8] } else { &[0u8] }],
+                &[crate::metadata::MetadataType::Boolean],
             )
             .await
-            {
-                Ok(_) => break,
-                Err(err) if err.is_branch_already_exists() => {}
-                Err(err) => return Err(err),
-            }
+            .forward_with::<BranchError, _>(|| {
+                if value {
+                    "Failed to protect branch on remote".to_string()
+                } else {
+                    "Failed to unprotect branch on remote".to_string()
+                }
+            })?;
+        }
+        Err(err) if err.is_no_remote() => {
+            set_protect_local(&repository, branch, value).await?;
+        }
+        Err(err) => {
+            return Err(err).forward_with::<BranchError, _>(|| {
+                if value {
+                    "Failed to connect to remote to protect branch".to_string()
+                } else {
+                    "Failed to connect to remote to unprotect branch".to_string()
+                }
+            });
         }
     }
 
@@ -5168,7 +5319,7 @@ pub async fn list_revisions(
 
 /// Streaming 3-way branch diff over `revision::diff3`. When
 /// `auto_resolve` is set, each `DiffItem::Conflict` is re-emitted as
-/// `DiffItem::Change` if the per-conflict text-merge succeeds —
+/// `DiffItem::Resolved` if the per-conflict text-merge succeeds —
 /// processed inline rather than buffered, so memory stays bounded at
 /// one conflict's worth of file realisation regardless of total
 /// conflict count. `link_settlement` says what settles two links both
@@ -5358,7 +5509,9 @@ async fn relay_revision_diff3(
 }
 
 /// Per-`DiffItem` step of `branch::diff3`'s auto-resolve drain. Kept
-/// sequential, so that the stream holds one conflict's sides at a time.
+/// sequential, so that the stream holds one conflict's sides at a time. A
+/// conflict it resolves is sent as `DiffItem::Resolved`, holding the source
+/// side's change and the change it resolves to.
 ///
 /// The text merge is boxed. Only a conflict with auto-resolve on reaches it,
 /// and inline it would make the step as large as the merge for every item.
@@ -5374,10 +5527,13 @@ fn emit_diff_item_with_auto_resolve(
 ) -> impl Future<Output = Result<(), BranchError>> + '_ {
     async move {
         if auto_resolve
-            && let DiffItem::Conflict(pair) = &item
+            && let DiffItem::Conflict(pair) = &mut item
             && let Some(resolved) = Box::pin(try_auto_resolve_conflict(&pair.0, &pair.1)).await?
         {
-            item = DiffItem::Change(resolved);
+            pair.1 = resolved;
+            if let DiffItem::Conflict(pair) = item {
+                item = DiffItem::Resolved(pair);
+            }
         }
         let permit = tx
             .reserve()
@@ -5626,7 +5782,7 @@ pub async fn diff3_collect(
 /// adoption and gives the unmodified walk. `link_settlement` says what
 /// settles two links both sides put at one path.
 #[allow(clippy::too_many_arguments)]
-pub async fn diff3_collect_with_graft(
+pub fn diff3_collect_with_graft(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,
     source_revision: Hash,
@@ -5637,7 +5793,41 @@ pub async fn diff3_collect_with_graft(
     auto_resolve: bool,
     graft_view: Option<Arc<crate::filter::Filter>>,
     link_settlement: revision::LinkSettlement,
-) -> Result<DiffResult, BranchError> {
+) -> impl Future<Output = Result<DiffResult, BranchError>> {
+    futures::FutureExt::map(
+        diff3_collect_into(
+            repository,
+            source_branch,
+            source_revision,
+            target_branch,
+            target_revision,
+            path,
+            include_same,
+            auto_resolve,
+            graft_view,
+            link_settlement,
+            revision::Dropped,
+        ),
+        |collected| collected.map(|(diff, _)| diff),
+    )
+}
+
+/// `diff3_collect_with_graft`, also answering `resolved_sources`, extended with the source side's
+/// change of each conflict the auto-resolve resolves, in the order of the changes they resolve to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn diff3_collect_into<S: Extend<NodeChange>>(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+    path: Option<RelativePath>,
+    include_same: bool,
+    auto_resolve: bool,
+    graft_view: Option<Arc<crate::filter::Filter>>,
+    link_settlement: revision::LinkSettlement,
+    mut resolved_sources: S,
+) -> Result<(DiffResult, S), BranchError> {
     let (summary, items) = crate::util::collect_stream::collect_stream_with_summary(|tx| {
         diff3(
             repository,
@@ -5654,7 +5844,8 @@ pub async fn diff3_collect_with_graft(
         )
     })
     .await?;
-    Ok(revision::diff_result_from_summary_and_items(summary, items))
+    let diff = revision::diff_result_from_summary_and_items(summary, items, &mut resolved_sources);
+    Ok((diff, resolved_sources))
 }
 
 /// Where two branches meet according to their branch stacks.
@@ -6440,16 +6631,16 @@ async fn search_common_ancestor_from_merges(
     })
 }
 
-/// Send the event that begins a branch diff, reporting the resolved branches
-/// and revisions being compared. Sent before the diff runs, so it precedes
-/// the diff's own diagnostics in the event stream.
-pub fn dispatch_diff_events(
+/// Send the events of a branch diff: the resolved branches and revisions being compared, then
+/// each change and each conflict, each followed by what `follow` sends for it.
+pub(crate) async fn dispatch_diff_events(
     diff: &DiffResult,
     source_branch: BranchId,
     source_branch_name: &str,
     target_branch: BranchId,
     target_branch_name: &str,
-) {
+    follow: &impl diff::FollowDiffItem,
+) -> Result<(), BranchError> {
     event::LoreEvent::BranchDiffBegin(LoreBranchDiffBeginEventData {
         source_branch,
         source_branch_name: source_branch_name.into(),
@@ -6471,6 +6662,7 @@ pub fn dispatch_diff_events(
             change: LoreBranchDiffNodeData::new(change),
         })
         .send();
+        follow.follow_change(change).await?;
     }
 
     event::LoreEvent::BranchDiffChangeEnd(LoreBranchDiffChangeEndEventData::default()).send();
@@ -6486,9 +6678,11 @@ pub fn dispatch_diff_events(
             target_change: LoreBranchDiffNodeData::new(&conflict.1),
         })
         .send();
+        follow.follow_conflict(conflict).await?;
     }
 
     event::LoreEvent::BranchDiffConflictEnd(LoreBranchDiffConflictEndEventData::default()).send();
 
     event::LoreEvent::BranchDiffEnd(LoreBranchDiffEndEventData::default()).send();
+    Ok(())
 }

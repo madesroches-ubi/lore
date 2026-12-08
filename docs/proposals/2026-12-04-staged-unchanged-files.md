@@ -12,7 +12,7 @@ updated: 2026-12-07
 
 ## Summary
 
-A staged file is the user's marker that the file is part of the work in hand, but Lore can't stage a file that has no change, refuses to sync while anything is staged, drops a staged file that carries no change at commit, and refuses a merge, cherry-pick or revert while anything is staged. This proposal lets a user stage a file with no change (`lore stage --unchanged`), lists it in status as `M <path> (unchanged)`, carries the staged state through `lore sync` on the same branch, carries files staged as unchanged through a merge, cherry-pick and revert, and adds `lore commit --unchanged <release|keep>`, which drops the files that carry no change or leaves them staged against the new revision. It changes the C API structures of staging, of the commit, and of the status event. It's one decision, not four: a file staged as unchanged is of no use if the next sync refuses it or the next commit drops it, and the carry through a merge, cherry-pick and revert exists so that those commands don't refuse it either. No part alone keeps a file marked as being worked on. The sync carries every staged path, not only files staged as unchanged, for the same reason: a marked file that the user then edits and stages, or a stage with `--unchanged` that also stages the adds and deletes it finds, would otherwise stop the next sync again, and the user would have to learn which kinds of staged change a sync keeps and which it refuses. [ADR-00051](../developing/decisions/00051-staged-state-survives-a-sync-on-the-same-branch.md) records the decision.
+A staged file is the user's marker that the file is part of the work in hand, but Lore can't stage a file that has no change, refuses to sync while anything is staged, drops a staged file that carries no change at commit, and refuses a merge, cherry-pick or revert while anything is staged. This proposal lets a user stage a file with no change (`lore stage --unchanged`), lists it in status as `M <path> (unchanged)`, carries the staged state through `lore sync` on the same branch, carries files staged as unchanged through a merge, cherry-pick and revert, and adds `lore commit --unchanged <release|keep>`, which drops the files that carry no change or leaves them staged against the new revision. It changes the C API structures of staging, of the commit, and of the status event. It's one decision, not four: a file staged as unchanged is of no use if the next sync refuses it or the next commit drops it, and the carry through a merge, cherry-pick and revert exists so that those commands don't refuse it either. No part alone keeps a file marked as being worked on. The sync carries every staged path, not only files staged as unchanged, for the same reason: a marked file that the user then edits and stages, or a stage with `--unchanged` that also stages the adds and deletes it finds, would otherwise stop the next sync again, and the user would have to learn which kinds of staged change a sync keeps and which it refuses. [ADR-00062](../developing/decisions/00062-staged-state-survives-a-sync-on-the-same-branch.md) records the decision.
 
 ## Motivation
 
@@ -141,7 +141,7 @@ No new implications. The commands stage and read files the user's own tools alre
 
 ## Privacy Considerations
 
-Nothing new is stored beyond paths in the local staged state and the local merge carry, and no command sends anything new to a remote. New log lines name paths: `The incoming revision changes <path>, which is staged`, `Failed to keep <path> staged`, and `Failed to keep the move of <from> to <path> staged`. They reach the log file, and, where the user configures a `[telemetry]` table, the OTLP logger ([ADR-00050](../developing/decisions/00050-client-telemetry-uses-lore-owned-providers.md)), as the paths existing log lines name already do. The change adds no new kind of data to either, and doesn't change how logs are deleted or expire.
+Nothing new is stored beyond paths in the local staged state and the local merge carry, and no command sends anything new to a remote. New log lines name paths: `The incoming revision changes <path>, which is staged`, `Failed to keep <path> staged`, and `Failed to keep the move of <from> to <path> staged`. They reach the log file, and, where the user configures a `[telemetry]` table, the OTLP logger ([ADR-00060](../developing/decisions/00060-client-telemetry-uses-lore-owned-providers.md)), as the paths existing log lines name already do. The change adds no new kind of data to either, and doesn't change how logs are deleted or expire.
 
 ## Risks and Assumptions
 
@@ -172,7 +172,7 @@ Nothing new is stored beyond paths in the local staged state and the local merge
 
 ### A separate list of files being worked on
 
-*Rejected because:* a second record beside the staged state disagrees with it, and every command that changes one has to change the other. See [ADR-00051](../developing/decisions/00051-staged-state-survives-a-sync-on-the-same-branch.md).
+*Rejected because:* a second record beside the staged state disagrees with it, and every command that changes one has to change the other. See [ADR-00062](../developing/decisions/00062-staged-state-survives-a-sync-on-the-same-branch.md).
 
 ### Carry only files staged as unchanged through a sync on the same branch
 

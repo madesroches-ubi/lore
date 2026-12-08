@@ -1,5 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
+import ctypes
+
 import pytest
 from lore import Lore
 
@@ -7,6 +9,8 @@ from lore_ffi import (
     FILE_NOT_FOUND,
     HEADER_PATH,
     MIRRORED_STRUCTS,
+    LoreGlobalArgs,
+    LoreLibrary,
     header_enum_value,
     header_struct_fields,
 )
@@ -198,3 +202,25 @@ def test_file_audit_through_the_c_api_lets_a_caller_stop_reading_early(
         f"the caller stopped before the walk finished, so no completion event "
         f"arrived: {events}"
     )
+
+
+@pytest.mark.smoke
+def test_a_call_whose_token_is_cancelled_before_it_starts_completes_cancelled(
+    lore_library_path,
+):
+    """A C caller creates a token, cancels it before the call, and reads the
+    cancelled code; the token stays cancelled, and once destroyed it cancels
+    nothing. The token takes the padding after `stats`, so it adds nothing to
+    the structure."""
+    library = LoreLibrary(lore_library_path)
+    cancelled = header_enum_value("lore_error_code_t", "LORE_ERROR_CODE_CANCELLED")
+    assert LoreGlobalArgs.cancel_token.offset == LoreGlobalArgs.stats.offset + 4
+    assert LoreGlobalArgs.event_interval_ms.offset == LoreGlobalArgs.cancel_token.offset + 4
+
+    token = library.cancel_token_create()
+    assert token != 0, "zero is never a token"
+    library.cancel(token)
+    assert library.service_status(token) == cancelled
+    assert library.service_status(token) == cancelled, "a token stays cancelled"
+    library.cancel_token_destroy(token)
+    assert library.service_status(token) == 0, "a destroyed token cancels nothing"

@@ -87,4 +87,4 @@ A path is lockable when either side says so. A path inside a link or a layer is 
 
 - [`lore file attributes`](../reference/lore-cli-commands.md#lore-file-attributes) in the CLI command reference
 - [Write view filters and ignore files](write-view-filters-and-ignore-files.md) for the pattern syntax
-- [ADR-00049: `.loreattributes` marks the lockable files](../developing/decisions/00049-loreattributes-marks-the-lockable-files.md)
+- [ADR-00061: `.loreattributes` marks the lockable files](../developing/decisions/00061-loreattributes-marks-the-lockable-files.md)

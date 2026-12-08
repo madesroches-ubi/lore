@@ -121,6 +121,7 @@ use crate::file::reset::LoreFileResetBeginEventData;
 use crate::file::reset::LoreFileResetEndEventData;
 use crate::file::reset::LoreFileResetFileEventData;
 use crate::file::reset::LoreFileResetProgressEventData;
+use crate::file::unmergeable::LoreFileUnmergeableEventData;
 use crate::file::unstage::LoreFileUnstageBeginEventData;
 use crate::file::unstage::LoreFileUnstageEndEventData;
 use crate::file::unstage::LoreFileUnstageFileEventData;
@@ -173,6 +174,7 @@ use crate::metadata::clear::LoreMetadataClearRevisionEventData;
 use crate::notification::LoreNotificationBranchCreatedEventData;
 use crate::notification::LoreNotificationBranchDeletedEventData;
 use crate::notification::LoreNotificationBranchPushedEventData;
+use crate::notification::LoreNotificationRepositoryRenamedEventData;
 use crate::notification::LoreNotificationResourceLockedEventData;
 use crate::notification::LoreNotificationResourceUnlockedEventData;
 use crate::notification::LoreNotificationSubscribedEventData;
@@ -418,8 +420,8 @@ impl serde::Serialize for LoreBytes {
 /// A null pointer or zero length means no buffer is supplied, which is what a zero-initialized
 /// value says, as does a length no allocation can have.
 ///
-/// The memory must stay valid, and reach nobody else, until the call it is passed to completes: a
-/// synchronous call returns, and an asynchronous one delivers `END`. The buffers supplied by the
+/// The memory must stay valid, and reach nobody else, until the call it is passed to delivers
+/// `COMPLETE`, for a cancelled call as for any other. The buffers supplied by the
 /// items of one call must not overlap: the items run alongside each other, so two covering the same
 /// byte would write it at once.
 #[repr(C)]
@@ -1401,6 +1403,11 @@ pub enum LoreEvent {
     ScopeArchive(LoreScopeEventData),
     /// The scope of a branch, which a branch create and a branch info report.
     BranchScope(LoreBranchScopeEventData),
+    /// A notification that a repository was renamed.
+    NotificationRepositoryRenamed(LoreNotificationRepositoryRenamedEventData),
+    /// One file's unmergeability, and what decided it: one a show reports, or one a set gave a
+    /// decision, with the state the set leaves.
+    FileUnmergeable(LoreFileUnmergeableEventData),
     /// The attributes `.loreattributes` sets on a path.
     FileAttributes(LoreFileAttributesEventData),
 }

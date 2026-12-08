@@ -37,6 +37,8 @@ use super::instance::commit;
 use super::instance::commit_edits;
 use super::instance::create_branch;
 use super::instance::current;
+use super::instance::exclude;
+use super::instance::named;
 use super::instance::node_at;
 use super::instance::revision_state;
 use super::instance::run;
@@ -46,8 +48,10 @@ use super::instance::switch_to;
 use super::instance::sync_to;
 use super::instance::working_tree;
 use super::instance::write;
+use super::merge_deletions::delta_entries;
 use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::default_repository_creation_args;
+use crate::helper::forced_execution;
 use crate::helper::test_holding_context;
 use crate::paged_remote::PagedRemote;
 
@@ -617,6 +621,68 @@ async fn a_commit_keeps_or_releases_the_staged_unchanged_files() {
             let released = commit_with(CommitUnchanged::Release, "edited again").await;
             assert_ne!(released, kept);
             assert!(!is_staged(&instance, "b.txt").await);
+        },
+    )
+    .await;
+}
+
+/// A file the view keeps out, which a forced stage took from a working tree holding it as
+/// committed, carries no change: a commit of it alone that releases such files ends cleanly,
+/// makes no revision, and leaves it unstaged, and one that keeps them beside an edit makes the
+/// revision of the edit alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_stage_out_of_view_with_no_change_is_an_unchanged_file() {
+    run(
+        "a_forced_stage_out_of_view_with_no_change_is_an_unchanged_file",
+        &TREE,
+        |mut instance| async move {
+            let first = current(&instance).await;
+            exclude(&mut instance, "dir");
+            let commit_with = async |unchanged| {
+                write(&instance, "dir/c.txt", "dir/c.txt");
+                LORE_CONTEXT
+                    .scope(
+                        forced_execution(),
+                        file::stage::stage(
+                            instance.repository.clone(),
+                            &instance.write_token,
+                            named(&instance, "dir/c.txt"),
+                            Default::default(),
+                        ),
+                    )
+                    .await
+                    .expect("Failed to stage the file past the view");
+                assert!(is_staged(&instance, "dir/c.txt").await);
+                let mut options = CommitOptions::new("Commit".to_string());
+                options.unchanged = unchanged;
+                lore_revision::commit::commit_boxed(
+                    instance.repository.clone(),
+                    &instance.write_token,
+                    options,
+                )
+                .await
+            };
+
+            let released = commit_with(CommitUnchanged::Release)
+                .await
+                .expect("A commit of an unchanged file alone ends cleanly");
+            assert_eq!(released, first);
+            assert!(!is_staged(&instance, "dir/c.txt").await);
+
+            write(&instance, "a.txt", "edited");
+            stage(&instance, &instance.path.join("a.txt")).await;
+            let kept = commit_with(CommitUnchanged::Keep)
+                .await
+                .expect("The commit of the edit succeeds");
+            assert_ne!(kept, first);
+            let mut files: Vec<String> = delta_entries(&instance, kept)
+                .await
+                .into_iter()
+                .filter(|(_, _, _, is_file)| *is_file)
+                .map(|(_, path, _, _)| path)
+                .collect();
+            files.sort();
+            assert_eq!(files, vec!["a.txt"]);
         },
     )
     .await;

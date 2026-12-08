@@ -573,13 +573,7 @@ async fn created_path(
         .node_path_below(start.repository.clone(), created, start.node)
         .await
         .forward::<StageError>("Failed to resolve the path of a shared ancestor")?;
-    Ok(below.map(|below| {
-        if start.path.is_empty() {
-            below
-        } else {
-            RelativePath::new_from_clean_parts(start.path.as_str(), below.as_str())
-        }
-    }))
+    Ok(below.map(|below| start.path_below(&below)))
 }
 
 /// What a stage's targets name a child of, in a directory enclosing the current target.
@@ -1761,6 +1755,21 @@ pub async fn stage_promoted_moves_of_call(
         ),
     };
     stage_promoted_moves(repository, state.built_on(), state).await
+}
+
+/// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
+/// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
+/// queues one.
+pub(crate) async fn stage_queued_promoted_moves(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<(), StageError> {
+    if !state.holds_promoted_moves() {
+        return Ok(());
+    }
+    Box::pin(stage_promoted_moves_of_call(repository, state, None))
+        .await
+        .map(drop)
 }
 
 /// Stages the move of `directory`, marked dirty as moved, whole: it and each node below it that

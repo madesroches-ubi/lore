@@ -730,7 +730,8 @@ pub struct LoreRepositoryDeleteArgs {
     pub repository_url: LoreString,
 }
 
-/// Deletes a remote repository.
+/// Deletes a remote repository. With `offline` set in `globals`, fails with `NoRemote` before it
+/// contacts the remote.
 ///
 /// # Events
 ///
@@ -780,7 +781,8 @@ pub struct LoreRepositoryRenameArgs {
     pub name: LoreString,
 }
 
-/// Renames a remote repository. Its ID does not change.
+/// Renames a remote repository. Its ID does not change. With `offline` set in `globals`, a rename
+/// to a valid name fails with `NoRemote` before it contacts the remote.
 ///
 /// # Events
 ///
@@ -1441,7 +1443,9 @@ fn metadata_get_local(
 pub struct LoreRepositoryMetadataSetArgs {
     /// Metadata keys to set, positionally aligned with `values` and `formats`
     pub keys: LoreArray<LoreString>,
-    /// Values to set, one per key, encoded per the matching `formats` entry
+    /// Values to set, one per key, encoded per the matching `formats` entry. A value with the format
+    /// `LORE_METADATA_TYPE_BINARY` is the UTF-8 path of a file: Lore stores the file's content and
+    /// records its address as a `LORE_METADATA_TYPE_ADDRESS` value
     pub values: LoreArray<LoreString>,
     /// Value format/type for each key-value pair
     pub formats: LoreArray<LoreMetadataType>,

@@ -49,7 +49,11 @@ use crate::cli::EventCallbackExt;
 use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
 use crate::commands::auth;
+use crate::commands::file::FileDiffPatchArgs;
+use crate::commands::file::print_file_diff;
 use crate::commands::scope;
+use crate::eprintln;
+use crate::pager::Pager;
 use crate::println;
 use crate::progress_bar::ProgressBar;
 use crate::progress_bar::progress_debug;
@@ -148,7 +152,7 @@ impl From<&BranchSourceSpecifier> for LoreString {
             return name.into();
         }
 
-        println!(
+        eprintln!(
             "Use of --branch-id is deprecated, the branch name argument can now take an ID directly"
         );
         value.id.unwrap_or_default().to_string().into()
@@ -253,7 +257,8 @@ pub struct BranchMergeUnresolveArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -290,7 +295,8 @@ pub struct BranchMergeRestartArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -306,7 +312,8 @@ pub struct BranchMergeResolveArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -318,7 +325,8 @@ pub struct BranchMergeResolveSubcommandArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -345,6 +353,9 @@ pub struct BranchDiffArgs {
     /// Attempt to auto resolve conflicts if true
     #[clap(long, action)]
     auto_resolve: bool,
+
+    #[clap(flatten)]
+    patch: FileDiffPatchArgs,
 }
 
 #[derive(Args)]
@@ -775,7 +786,7 @@ fn handle_branch_info(globals: LoreGlobalArgs, args: &BranchInfoArgs) -> u8 {
             );
         }
         if !data.creator.is_empty() {
-            let names = auth::resolve_user_ids(globals, std::slice::from_ref(&data.creator));
+            let names = auth::resolve_user_ids(globals, vec![data.creator.clone()]);
             let creator = if let Some(creator) = names.get(&data.creator.to_string()) {
                 creator.clone()
             } else {
@@ -1748,7 +1759,15 @@ pub fn handle_branch_diff(globals: LoreGlobalArgs, args: &BranchDiffArgs) -> u8 
         target: LoreString::from(&args.target),
         path: LoreString::default(),
         auto_resolve: args.auto_resolve.into(),
+        file_diff: args.patch.file_diff.into(),
+        context_lines: args.patch.display.context,
+        ignore_whitespace_eol: args.patch.display.ignore_space_at_eol.into(),
+        ignore_whitespace_inline: args.patch.display.ignore_space_change.into(),
     };
+
+    let _pager = args.patch.file_diff.then(Pager::new);
+
+    let display_path = util::cwd_relativizer(&globals);
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
@@ -1823,6 +1842,12 @@ pub fn handle_branch_diff(globals: LoreGlobalArgs, args: &BranchDiffArgs) -> u8 
                     }
                 );
             }
+            LoreEvent::FileDiff(data) => print_file_diff(
+                data.path.as_str(),
+                data.patch.as_str(),
+                data.action,
+                &display_path,
+            ),
             LoreEvent::BranchDiffConflictEnd(_data) => {}
             LoreEvent::BranchDiffEnd(_data) => {}
             LoreEvent::Complete(_) => {}
@@ -1891,6 +1916,17 @@ pub fn handle_branch_unprotect(globals: LoreGlobalArgs, args: &BranchUnprotectAr
     return run_command(globals, unprotect_args.into(), callback) as u8;
 }
 
+/// Where an archive reaches the branch, in the local store or on the remote, as a dry run of
+/// `lore branch archive` prints it after the branch's name.
+fn archive_places(local: bool, remote: bool) -> &'static str {
+    match (local, remote) {
+        (true, true) => " locally and on the remote",
+        (true, false) => " locally",
+        (false, true) => " on the remote",
+        (false, false) => "",
+    }
+}
+
 pub fn handle_branch_archive(globals: LoreGlobalArgs, args: &BranchArchiveArgs) -> u8 {
     let archive_args = LoreBranchArchiveArgs {
         branch: LoreString::from(&args.branch),
@@ -1900,8 +1936,19 @@ pub fn handle_branch_archive(globals: LoreGlobalArgs, args: &BranchArchiveArgs) 
         include_links: u8::from(args.include_links),
     };
 
+    let dry_run = globals.dry_run();
+
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::BranchArchive(data) if dry_run => {
+                println!(
+                    "{}Would archive branch {}{}{}",
+                    CommonStyles::SUCCESS,
+                    data.name,
+                    archive_places(data.local != 0, data.remote != 0),
+                    anstyle::Reset
+                );
+            }
             LoreEvent::BranchArchive(data) => {
                 println!(
                     "{}Archived branch {}{}",
@@ -1991,7 +2038,7 @@ pub fn handle_branch_metadata_set(globals: LoreGlobalArgs, args: &BranchMetadata
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;

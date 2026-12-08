@@ -36,9 +36,10 @@ use super::session_tests::under_execution_context;
 /// `NotSupported`, as a remote that does not support the request; whether it fails every get on
 /// the first session it started, as a server that lost its sessions; the gate it holds each get at
 /// until as many as the gate takes are in; the content whose first get it holds for a
-/// notification; the time each get and each put takes to answer; whether it accepts puts, which it
-/// only records; and the refusal of the credentials it answers every get, verify and mutable load
-/// with.
+/// notification; the delay it answers each get after, counted as in flight, and each put after;
+/// whether it accepts puts, which it only records; the refusal of the credentials it answers
+/// every get, verify and mutable load with; and the switch that, while on, has it answer every
+/// get with an error, as a remote that stopped or fails.
 #[derive(Default)]
 pub(crate) struct Serving {
     pub(super) tampered: Option<Address>,
@@ -53,9 +54,26 @@ pub(crate) struct Serving {
     pub(super) delay: Option<std::time::Duration>,
     pub(super) accepts_puts: bool,
     pub(super) refusal: Option<ProtocolError>,
+    pub(super) stopped: Option<(Arc<AtomicBool>, ProtocolError)>,
 }
 
 impl Serving {
+    /// Serving everything, each get after `delay`, as a remote that far away answers.
+    pub(crate) fn delaying(delay: std::time::Duration) -> Self {
+        Self {
+            delay: Some(delay),
+            ..Self::default()
+        }
+    }
+
+    /// Serving everything while `stopped` is off, and answering every get `error` while it is on.
+    pub(crate) fn stopping(stopped: Arc<AtomicBool>, error: ProtocolError) -> Self {
+        Self {
+            stopped: Some((stopped, error)),
+            ..Self::default()
+        }
+    }
+
     /// Serving everything, holding the first get of the content `hash` until `released` is
     /// notified.
     pub(crate) fn holding(hash: Hash, released: Arc<tokio::sync::Notify>) -> Self {
@@ -112,6 +130,11 @@ impl lore_transport::Storage for ServingStorage {
     ) -> Result<(Fragment, Bytes), ProtocolError> {
         if let Some(refusal) = &self.serving.refusal {
             return Err(refusal.clone());
+        }
+        if let Some((stopped, error)) = &self.serving.stopped
+            && stopped.load(Ordering::SeqCst)
+        {
+            return Err(error.clone());
         }
         if self.serving.forgets_first_session && session_id == 1 {
             return Err(ProtocolError::internal(
@@ -258,8 +281,13 @@ impl ServingStorage {
         Ok((stored.fragment, payload))
     }
 
+    /// The gets the remote holds now.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
     /// The most gets the remote held at once.
-    pub(super) fn peak(&self) -> usize {
+    pub(crate) fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
 
