@@ -2216,5 +2216,3 @@ def test_sync_refuses_an_incoming_change_below_a_staged_directory_move(new_lore_
         assert f.read() == "f\n", "the refused sync should leave the moved file as it was"
     assert not clone.path_exists("src")
     _assert_staged(clone, "dst", "move", "src")
-
-
