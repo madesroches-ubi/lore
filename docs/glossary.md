@@ -794,13 +794,13 @@ Also see: view filter, lazy fetch.
 
 ### Stage
 
-To mark a file or directory for inclusion in the next committed revision (`lore stage`). Staging records the path, not its content, which is read when committing. Staging a directory includes only the files in it already marked dirty. With `--unchanged`, it walks the directory as `--scan` does, and also stages the files in it that have no change.
+To mark a file or directory for inclusion in the next committed revision (`lore stage`). Staging records the path, not its content, which is read when committing. Staging a directory includes only the files in it already marked dirty. With `--unchanged`, it walks the directory as `--scan` does, and stages every file in it the view and the ignore file take in: the files with no change, the edited files, and the adds and deletes it finds.
 
 Compare to: unstage, staged unchanged.
 
 ### Staged unchanged
 
-A staged modification of a file whose content and mode are the current revision's (`lore stage --unchanged`), which `lore status` lists as `M <path> (unchanged)`, telling it from the staged and current nodes without reading the file. It marks a file as being worked on without a change to commit; a commit hashes the file at commit time to decide whether it carries a change. It stays staged through `lore sync` on the same branch, through a merge, cherry-pick or revert, and through `lore commit --unchanged keep`, and `lore commit --unchanged release`, the default, drops it.
+A staged modification of a file whose content and mode are the current revision's (`lore stage --unchanged`), which `lore status` lists as `M <path> (unchanged)`. Status decides it each time it runs. A staged file whose staged size differs from the current revision's carries a change, and status reads no file for it. Status checks any other on disk, as `lore sync` does: its mode, then its size and recorded modified time, then a hash. It marks a file as being worked on without a change to commit; a commit hashes the file at commit time to decide whether it carries a change. It stays staged through `lore sync` on the same branch, through a merge, cherry-pick or revert, and through `lore commit --unchanged keep`, and `lore commit --unchanged release`, the default, drops it.
 
 Also see: stage, commit.
 
