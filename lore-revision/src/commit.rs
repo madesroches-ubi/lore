@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
@@ -878,7 +879,9 @@ async fn commit_staged_with_layers(
     let mut left = LeftToMark::default();
 
     let mut signature = current_revision;
-    let dropped = Arc::new(DroppedUnchanged::default());
+    let dropped = Arc::new(DroppedUnchanged::new(
+        options.unchanged == CommitUnchanged::Keep,
+    ));
     let mut released = false;
     if current_revision != staged_revision {
         lore_debug!(
@@ -888,9 +891,7 @@ async fn commit_staged_with_layers(
         );
         'parent: {
             let link_commits = Arc::default();
-            let modified_times = Arc::new(RecordedModifiedTimes::below(
-                operation.clock_floor(&repository).await,
-            ));
+            let modified_times = modified_times_below_clock(operation, &repository).await;
             let metadata_hash = state_staged.metadata_hash();
             let committed = match commit_staged_revision(
                 operation,
@@ -1051,9 +1052,7 @@ async fn commit_staged_with_layers(
         )
         .await?;
         let link_commits = Arc::default();
-        let layer_modified_times = Arc::new(RecordedModifiedTimes::below(
-            operation.clock_floor(&layer_repository).await,
-        ));
+        let layer_modified_times = modified_times_below_clock(operation, &layer_repository).await;
         let layer_result = commit_staged_revision(
             operation,
             layer_repository.clone(),
@@ -1149,6 +1148,17 @@ async fn commit_staged_with_layers(
     }
 
     Ok(signature)
+}
+
+/// A collector of the modified times a commit of `repository` records through `operation`, below
+/// the filesystem clock the operation reads for it ([`InstanceOperationImpl::clock_floor`]).
+async fn modified_times_below_clock(
+    operation: &InstanceOperationImpl,
+    repository: &RepositoryContext,
+) -> Arc<RecordedModifiedTimes> {
+    Arc::new(RecordedModifiedTimes::below(
+        operation.clock_floor(repository).await,
+    ))
 }
 
 /// What [`release_unchanged`] ends a commit with, beside the repository and its token.
@@ -1333,9 +1343,7 @@ async fn commit_layer_only(
     )
     .await?;
     let link_commits = Arc::default();
-    let layer_modified_times = Arc::new(RecordedModifiedTimes::below(
-        operation.clock_floor(&layer_state.repository).await,
-    ));
+    let layer_modified_times = modified_times_below_clock(operation, &layer_state.repository).await;
     let layer_signature = commit_staged_revision(
         operation,
         layer_state.repository.clone(),
@@ -1648,9 +1656,7 @@ async fn commit_link_only_moving(
         link_state_staged.revision()
     );
 
-    let link_modified_times = Arc::new(RecordedModifiedTimes::below(
-        operation.clock_floor(&link_repository).await,
-    ));
+    let link_modified_times = modified_times_below_clock(operation, &link_repository).await;
     let link_signature = commit_staged_revision(
         operation,
         link_repository.clone(),
@@ -1741,9 +1747,7 @@ async fn commit_link_only_moving(
 
         let child_previous =
             latest_to_replace(&child_repository, level.branch, &child_state, &level.mount).await?;
-        let child_modified_times = Arc::new(RecordedModifiedTimes::below(
-            operation.clock_floor(&child_repository).await,
-        ));
+        let child_modified_times = modified_times_below_clock(operation, &child_repository).await;
         let child_signature = commit_staged_revision(
             operation,
             child_repository.clone(),
@@ -4739,29 +4743,43 @@ pub(crate) struct Gone {
     unchanged: Option<Arc<DroppedUnchanged>>,
 }
 
-/// The paths of the staged files a commit found carry no change, which it dropped from the staged
-/// state: the content and the mode of each are the current revision's.
-#[derive(Default)]
+/// The staged files a commit found carry no change, which it dropped from the staged state: the
+/// content and the mode of each are the current revision's. Counted always, and their paths
+/// collected only for a commit that stages them again ([`CommitUnchanged::Keep`]).
 pub(crate) struct DroppedUnchanged {
-    paths: parking_lot::Mutex<Vec<RelativePath>>,
+    count: AtomicUsize,
+    paths: Option<parking_lot::Mutex<Vec<RelativePath>>>,
 }
 
 impl DroppedUnchanged {
-    fn push(&self, path: RelativePath) {
-        self.paths.lock().push(path);
+    /// A collector that counts the files, and collects their paths where `collect_paths` is set.
+    fn new(collect_paths: bool) -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            paths: collect_paths.then(parking_lot::Mutex::default),
+        }
+    }
+
+    fn push(&self, path: &RelativePath) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        if let Some(paths) = &self.paths {
+            paths.lock().push(path.clone());
+        }
     }
 
     /// The paths collected so far, which the collector no longer holds.
     fn take(&self) -> Vec<RelativePath> {
-        std::mem::take(&mut *self.paths.lock())
+        self.paths
+            .as_ref()
+            .map_or_else(Vec::new, |paths| std::mem::take(&mut *paths.lock()))
     }
 
     fn is_empty(&self) -> bool {
-        self.paths.lock().is_empty()
+        self.len() == 0
     }
 
     fn len(&self) -> usize {
-        self.paths.lock().len()
+        self.count.load(Ordering::Relaxed)
     }
 }
 
@@ -6780,7 +6798,7 @@ fn commit_file(
             lore_trace!("Reset staged flag on node {} {}", node_id, relative_path);
             state.node_clear_own(&block, node_id, OwnFlags::Change);
             if let Some(unchanged) = &unchanged {
-                unchanged.push(relative_path.clone());
+                unchanged.push(&relative_path);
             }
         }
 

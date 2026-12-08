@@ -1206,6 +1206,12 @@ pub(crate) async fn clear_carry_of_failed_merge(repository: &Arc<RepositoryConte
         if state_staged_opt.is_some_and(|state| state.is_merge_or_cherry_pick_or_revert()) {
             return Ok(());
         }
+        #[cfg(feature = "test-util")]
+        if crate::test_util::fails_at(repository.id, crate::test_util::FailPoint::ClearMergeCarry) {
+            return Err(MergeError::internal(
+                "Failed to clear the merge tracking carry at a test's fail point",
+            ));
+        }
         crate::merge_carry::delete(repository.clone())
             .await
             .forward::<MergeError>("clearing merge tracking carry")

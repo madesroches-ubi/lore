@@ -1310,8 +1310,10 @@ async fn refuse_staged_paths_the_revision_changes(
             .await
             .forward::<SyncError>("Failed to compare a staged path with the incoming revision")
     };
-    // Collected at the first staged directory delete or move, which alone reads it.
-    let mut incoming_changes: Option<Vec<NodeChange>> = None;
+    // Read at the first staged directory delete or move, which alone needs it.
+    // Boxed: read only for a staged directory delete or move, and held across every await of the
+    // loop.
+    let mut touched: Option<Box<state::staged_carry::TouchedDirectories>> = None;
     for staged in staged_paths {
         let refused = match &staged.kind {
             StagedKind::Modify => {
@@ -1335,27 +1337,27 @@ async fn refuse_staged_paths_the_revision_changes(
                     && (incoming(&staged.path).await? == IncomingChange::Modified
                         || (staged_node_is_directory(repository, state_current, &staged.path)
                             .await?
-                            && state::staged_carry::directory_changes_below(
-                                collected_incoming_changes(
-                                    repository,
-                                    states,
-                                    &mut incoming_changes,
-                                )
-                                .await?,
-                                &staged.path,
-                                true,
-                            )))
+                            && touched_staged_directories(
+                                repository,
+                                states,
+                                staged_paths,
+                                &mut touched,
+                            )
+                            .await?
+                            .below_deleted(&staged.path)))
             }
             StagedKind::Move { from } => {
                 incoming(from).await? != IncomingChange::None
                     || incoming(&staged.path).await? != IncomingChange::None
                     || (staged_node_is_directory(repository, state_current, from).await?
-                        && state::staged_carry::directory_changes_below(
-                            collected_incoming_changes(repository, states, &mut incoming_changes)
-                                .await?,
-                            from,
-                            false,
-                        ))
+                        && touched_staged_directories(
+                            repository,
+                            states,
+                            staged_paths,
+                            &mut touched,
+                        )
+                        .await?
+                        .at_or_below_moved(from))
             }
             StagedKind::AddDirectory => {
                 !forward_changes
@@ -1378,23 +1380,30 @@ async fn refuse_staged_paths_the_revision_changes(
     Ok(())
 }
 
-/// The changes the incoming revision makes against the current one, `states`, collected into
-/// `collected` on the first call and answered from it after.
-async fn collected_incoming_changes<'a>(
+/// The staged directories of `staged_paths` whose files the incoming revision changes against the
+/// current one, `states` ([`state::staged_carry::touched_staged_directories`]), read into
+/// `touched` on the first call and answered from it after.
+async fn touched_staged_directories<'a>(
     repository: &Arc<RepositoryContext>,
     states: (&Arc<State>, &Arc<State>),
-    collected: &'a mut Option<Vec<NodeChange>>,
-) -> Result<&'a [NodeChange], SyncError> {
-    if collected.is_none() {
-        *collected = Some(
-            state::staged_carry::incoming_changes(repository, states.0, states.1)
-                .await
-                .forward::<SyncError>(
-                    "Failed to compare the staged directories with the incoming revision",
-                )?,
-        );
+    staged_paths: &[state::staged_carry::StagedPath],
+    touched: &'a mut Option<Box<state::staged_carry::TouchedDirectories>>,
+) -> Result<&'a state::staged_carry::TouchedDirectories, SyncError> {
+    if touched.is_none() {
+        *touched = Some(Box::new(
+            state::staged_carry::touched_staged_directories(
+                repository,
+                states.0,
+                states.1,
+                staged_paths,
+            )
+            .await
+            .forward::<SyncError>(
+                "Failed to compare the staged directories with the incoming revision",
+            )?,
+        ));
     }
-    Ok(collected.as_deref().unwrap_or_default())
+    Ok(touched.get_or_insert_default())
 }
 
 /// Boxed version of [`sync`] for cross-crate use.

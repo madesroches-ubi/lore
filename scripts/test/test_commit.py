@@ -430,9 +430,9 @@ def test_failed_commit_records_no_modified_times(new_lore_repo):
     with repo.open_file(replaced, "w+b") as f:
         f.write(replaced_content)
 
-    # Read through the history: a status of a staged file that holds the committed content
-    # reads it, and records its modified time as the commit retry is to find it unrecorded.
-    revision_after = int(repo.revision_history(offline=True)[-1].revision)
+    revision_after = parse_jsonl(
+        repo.status(json=True, offline=True), "repositoryStatusRevision"
+    )[-1]["revisionNumber"]
     assert revision_after == revision_before, (
         "the failed commit must not have produced a revision, "
         f"was {revision_before}, now {revision_after}"
@@ -440,10 +440,7 @@ def test_failed_commit_records_no_modified_times(new_lore_repo):
 
     summary = parse_status_summary_json(repo.status(scan=True, json=True, offline=True))
     assert summary is not None, "scan must emit a repositoryStatusSummary event"
-    # The restored file is staged, so the run reads it once to tell it from a change and
-    # records its time, and the walk of the same run answers from that: one match is that.
-    # A time the failed commit took for the other file would be a second.
-    assert summary["mtimeMatches"] <= 1, (
+    assert summary["mtimeMatches"] == 0, (
         "no file may be answered by a modified time the failed commit took, as the working "
         f"copy is still on the revision before it, got {summary}"
     )

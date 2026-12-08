@@ -7909,7 +7909,7 @@ def test_sync_keeps_staged_add_flat(new_lore_repo):
 def test_sync_refuses_staged_modify_flat(new_lore_repo):
     """Sync to an earlier revision refuses while a staged edit sits on a file
     the revision changes: the staged modify and its content survive."""
-    from error_types import LoreException
+    from error_types import LocalChanges
 
     repo: Lore = new_lore_repo()
     commit_base(repo, {"mod.txt": "v1\n"})
@@ -7924,7 +7924,7 @@ def test_sync_refuses_staged_modify_flat(new_lore_repo):
         f.write("staged edit longer\n")
     repo.stage("mod.txt", offline=True)
 
-    with pytest.raises(LoreException):
+    with pytest.raises(LocalChanges):
         repo.sync(rev_v1, offline=True)
 
     after = get_status_files(repo)

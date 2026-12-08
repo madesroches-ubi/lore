@@ -7389,80 +7389,163 @@ pub(crate) async fn rebase_staged_anchor(
 
     // A failed rebase leaves no staged anchor: the old one was built on the revision the working
     // tree has just left, so putting it back would show the incoming changes as reverted.
-    let carried = async {
-        let rebased_signature = rebase_staged_state_in(
-            operation,
-            repository.clone(),
-            old_staged_signature,
-            new_current_signature,
-            DirtyWalkOptions {
-                skip_staged: carry_staged.is_some(),
-                force,
-            },
-            realized,
-            None,
-        )
-        .await?;
-
-        let mut skipped: Vec<RelativePath> = Vec::new();
-        let rebased_signature = match carry_staged {
-            Some((token, staged_paths)) if !staged_paths.is_empty() => {
-                let state_current =
-                    State::deserialize(repository.clone(), new_current_signature).await?;
-                let state = match rebased_signature {
-                    Some(signature) => {
-                        State::deserialize_staged(
-                            repository.clone(),
-                            signature,
-                            new_current_signature,
-                        )
-                        .await?
-                    }
-                    None => State::deserialize(repository.clone(), new_current_signature).await?,
-                };
-                let (signature, left) = Box::pin(staged_carry::restage_carried(
-                    &repository,
-                    token,
-                    operation,
-                    &state_current,
-                    &state,
-                    staged_paths,
-                ))
-                .await?;
-                skipped = left;
-                (signature != new_current_signature).then_some(signature)
-            }
-            _ => rebased_signature,
-        };
-
-        if let Some(rebased_signature) = rebased_signature {
-            crate::instance::store_staged_anchor(&repository, rebased_signature)
-                .await
-                .forward::<StateError>("Failed to serialize staged anchor")?;
+    let rebased_signature = match rebase_staged_state_in(
+        operation,
+        repository.clone(),
+        old_staged_signature,
+        new_current_signature,
+        DirtyWalkOptions {
+            skip_staged: carry_staged.is_some(),
+            force,
+        },
+        realized,
+        None,
+    )
+    .await
+    {
+        Ok(rebased_signature) => rebased_signature,
+        Err(err) => {
+            lore_warn!(
+                "Dropped the staged state, which could not be rebased onto the new revision: {err}"
+            );
+            return Err(err);
         }
+    };
 
-        // A path that could not be staged again is tracked as dirty: the dirty carry left it out as a
-        // staged node, so nothing else would.
-        if !skipped.is_empty() {
-            crate::file::dirty::dirty_relative_paths_in_operation(
-                operation,
-                repository.clone(),
-                skipped,
-                None,
-            )
+    let (rebased_signature, skipped) = match carry_staged {
+        Some((token, staged_paths)) if !staged_paths.is_empty() => {
+            match Box::pin(restage_onto(
+                &repository,
+                (token, operation),
+                new_current_signature,
+                rebased_signature,
+                staged_paths,
+            ))
             .await
-            .forward::<StateError>("Failed to keep the paths left unstaged dirty")?;
+            {
+                Ok((signature, skipped)) => (
+                    (signature != new_current_signature).then_some(signature),
+                    skipped,
+                ),
+                Err(err) => {
+                    return Err(Box::pin(keep_dirty_carry(
+                        &repository,
+                        operation,
+                        rebased_signature,
+                        staged_paths,
+                        err,
+                    ))
+                    .await);
+                }
+            }
         }
+        _ => (rebased_signature, Vec::new()),
+    };
 
-        Ok::<(), StateError>(())
-    }
-    .await;
-    if let Err(err) = &carried {
+    if let Some(rebased_signature) = rebased_signature
+        && let Err(err) = crate::instance::store_staged_anchor(&repository, rebased_signature)
+            .await
+            .forward::<StateError>("Failed to serialize staged anchor")
+    {
         lore_warn!(
             "Dropped the staged state, which could not be rebased onto the new revision: {err}"
         );
+        return Err(err);
     }
-    carried
+
+    // A path that could not be staged again is tracked as dirty: the dirty carry left it out as a
+    // staged node, so nothing else would.
+    if !skipped.is_empty() {
+        crate::file::dirty::dirty_relative_paths_in_operation(
+            operation,
+            repository.clone(),
+            skipped,
+            None,
+        )
+        .await
+        .forward::<StateError>("Failed to keep the paths left unstaged dirty")?;
+    }
+    Ok(())
+}
+
+/// Stages `staged_paths` again ([`staged_carry::restage_carried`]) on top of the dirty carry
+/// `rebased_signature` holds, or of `new_current_signature` where there is none, and answers the
+/// signature of the staged state with the paths left unstaged.
+async fn restage_onto(
+    repository: &Arc<RepositoryContext>,
+    (token, operation): (&RepositoryWriteToken, &Arc<InstanceOperationImpl>),
+    new_current_signature: Hash,
+    rebased_signature: Option<Hash>,
+    staged_paths: &[staged_carry::StagedPath],
+) -> Result<(Hash, Vec<RelativePath>), StateError> {
+    #[cfg(feature = "test-util")]
+    if crate::test_util::fails_at(repository.id, crate::test_util::FailPoint::RestageCarried) {
+        return Err(StateError::internal(
+            "Failed to stage the carried paths again at a test's fail point",
+        ));
+    }
+    let state_current = State::deserialize(repository.clone(), new_current_signature).await?;
+    let state = match rebased_signature {
+        Some(signature) => {
+            State::deserialize_staged(repository.clone(), signature, new_current_signature).await?
+        }
+        None => State::deserialize(repository.clone(), new_current_signature).await?,
+    };
+    staged_carry::restage_carried(
+        repository,
+        token,
+        operation,
+        &state_current,
+        &state,
+        staged_paths,
+    )
+    .await
+}
+
+/// Keeps what a sync can of a staged state whose paths could not be staged again on the new
+/// revision, which failed with `error`: the dirty carry, `rebased_signature`, as the staged
+/// anchor, and the carried paths tracked as dirty, a move's source with its destination, so that
+/// no staged change is lost without a mark. Answers `error`; a failure to keep them is logged.
+///
+/// Boxed by its caller, which takes it only on that failure.
+async fn keep_dirty_carry(
+    repository: &Arc<RepositoryContext>,
+    operation: &Arc<InstanceOperationImpl>,
+    rebased_signature: Option<Hash>,
+    staged_paths: &[staged_carry::StagedPath],
+    error: StateError,
+) -> StateError {
+    lore_warn!(
+        "Left the staged paths tracked as dirty, unstaged, as they could not be staged again on \
+         the new revision: {error}"
+    );
+    let kept = async {
+        if let Some(signature) = rebased_signature {
+            crate::instance::store_staged_anchor(repository, signature)
+                .await
+                .forward::<StateError>("Failed to serialize staged anchor")?;
+        }
+        let mut paths = Vec::with_capacity(staged_paths.len());
+        for staged in staged_paths {
+            if let staged_carry::StagedKind::Move { from } = &staged.kind {
+                paths.push(from.clone());
+            }
+            paths.push(staged.path.clone());
+        }
+        crate::file::dirty::dirty_relative_paths_in_operation(
+            operation,
+            repository.clone(),
+            paths,
+            None,
+        )
+        .await
+        .forward::<StateError>("Failed to keep the staged paths dirty")
+    }
+    .await;
+    if let Err(err) = kept {
+        lore_warn!("Failed to keep the staged paths tracked as dirty: {err}");
+    }
+    error
 }
 
 /// Where a layer's tree stands in the working tree: its names below `source` are held below
@@ -11741,8 +11824,8 @@ pub fn file_modified_against_node<'a>(
 /// [`file_modified_against_node`] reads it. A path that is no file, or that cannot be read, is no
 /// unchanged file.
 ///
-/// What status reports as unchanged, and what a sync and a commit drop or carry as such, is
-/// decided here.
+/// What a sync refuses or carries as a file staged as unchanged, and what a merge, a cherry-pick
+/// or a revert carries as one, is decided here.
 pub async fn file_unchanged_against_current(
     repository: &Arc<RepositoryContext>,
     current_node: &Node,

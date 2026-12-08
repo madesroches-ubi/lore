@@ -247,13 +247,6 @@ impl LoreRepositoryStatusFileEventData {
         ""
     }
 
-    pub fn unchanged_as_string_short(&self) -> &'static str {
-        if self.flag_unchanged != 0 {
-            return "(unchanged)";
-        }
-        ""
-    }
-
     pub fn conflict_as_string_short(&self) -> &'static str {
         if self.flag_conflict != 0 && self.flag_conflict_unresolved != 0 {
             return "!";

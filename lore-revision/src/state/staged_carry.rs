@@ -4,6 +4,7 @@
 //! holds, how each stands against the revision a sync moves to, and their staging again on top of
 //! that revision.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -14,7 +15,6 @@ use super::Node;
 use super::State;
 use super::StateError;
 use crate::change::FileAction;
-use crate::change::NodeChange;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::interface::LoreArray;
@@ -127,11 +127,14 @@ fn below_covered(covered: &HashSet<String>, path: &RelativePath) -> bool {
 }
 
 /// Adds to `carried` the files staged below the directory `staged` holds at `directory`, which was
-/// moved: a file added, or one whose content or mode differs from what `current` holds. The diff
-/// reports the move of the directory alone, and a move stages the directory without its children.
-/// What is staged only as moved with it needs nothing of its own. A file staged as deleted below it
-/// is carried as a delete, which [`restage_carried`] stages after the move, as nothing else
-/// marks it.
+/// moved: a file added or copied, one staged as modified, and one whose content or mode differs
+/// from what `current` holds. The diff reports the move of the directory alone. A file staged only
+/// as moved with it, which a stage of it as unchanged leaves as it is, needs nothing of its own:
+/// the move staged again covers it. A file staged as deleted below it is carried as a delete, which
+/// [`restage_carried`] stages after the move, as nothing else marks it.
+///
+/// A child that carries no staged flag holds nothing staged, below it neither, as the staged flag
+/// climbs to the ancestors: it is skipped before its name is read.
 async fn staged_files_below(
     repository: &Arc<RepositoryContext>,
     current: &Arc<State>,
@@ -148,42 +151,38 @@ async fn staged_files_below(
             .node_children_with_node(repository.clone(), parent_node)
             .await?
         {
-            if child.is_link() {
+            if child.is_link() || !child.is_staged() {
                 continue;
             }
-            if child.is_deleted() {
-                if child.is_staged() && child.is_file() {
-                    let name = staged.node_name_ref(repository.clone(), child_id).await?;
-                    carried.push(StagedPath {
-                        path: parent.join(&*name),
-                        kind: StagedKind::Delete,
-                    });
+            let kind = if child.is_deleted() {
+                if !child.is_file() {
+                    continue;
                 }
+                Some(StagedKind::Delete)
+            } else if child.is_directory() {
+                child.is_added().then_some(StagedKind::AddDirectory)
+            } else if child.is_added() || child.is_staged_copy() {
+                Some(StagedKind::Add)
+            } else if child.is_staged_modify() || {
+                let held = current.node(repository.clone(), child_id).await?;
+                held.address != child.address || held.mode != child.mode
+            } {
+                Some(StagedKind::Modify)
+            } else {
                 continue;
-            }
+            };
             let name = staged.node_name_ref(repository.clone(), child_id).await?;
             let path = parent.join(&*name);
             drop(name);
             if child.is_directory() {
-                if child.is_added() && child.is_staged() {
+                if let Some(kind) = kind {
                     carried.push(StagedPath {
                         path: path.clone(),
-                        kind: StagedKind::AddDirectory,
+                        kind,
                     });
                 }
                 pending.push((path, child_id));
-            } else if child.is_staged() {
-                let kind = if child.is_added() {
-                    StagedKind::Add
-                } else if current
-                    .node(repository.clone(), child_id)
-                    .await
-                    .is_ok_and(|held| held.address != child.address || held.mode != child.mode)
-                {
-                    StagedKind::Modify
-                } else {
-                    continue;
-                };
+            } else if let Some(kind) = kind {
                 carried.push(StagedPath { path, kind });
             }
         }
@@ -204,7 +203,9 @@ pub(crate) enum IncomingChange {
     Modified,
 }
 
-/// How `target` holds `path` against `current`, for a path that names a file.
+/// How `target` holds `path` against `current`. Two directories at the path count as the same,
+/// whatever they hold: the changes below a staged directory are read apart
+/// ([`touched_staged_directories`]).
 pub(crate) async fn incoming_change(
     repository: &Arc<RepositoryContext>,
     current: &Arc<State>,
@@ -232,14 +233,71 @@ pub(crate) async fn incoming_change(
     })
 }
 
-/// The changes `target` makes against `current`, for [`directory_changes_below`] to filter once
-/// per staged directory.
-pub(crate) async fn incoming_changes(
+/// The staged directory deletes and the sources of the staged directory moves whose files a sync
+/// target changes: what [`touched_staged_directories`] answers.
+#[derive(Default)]
+pub(crate) struct TouchedDirectories {
+    /// The lowercase paths of the directories staged as deleted, each with whether the target
+    /// changes something below it.
+    deleted: HashMap<String, bool>,
+    /// The lowercase paths of the directories staged as moved from, each with whether the target
+    /// changes it or something below it.
+    moved: HashMap<String, bool>,
+}
+
+impl TouchedDirectories {
+    /// Whether the target changes something below `directory`, staged as deleted. A file it
+    /// deletes there is no change, as the staged delete of the directory deletes it too.
+    pub(crate) fn below_deleted(&self, directory: &RelativePath) -> bool {
+        self.deleted
+            .get(directory.as_lowercase_str())
+            .is_some_and(|touched| *touched)
+    }
+
+    /// Whether the target moves or deletes `directory`, the source of a staged move, or changes
+    /// something below it.
+    pub(crate) fn at_or_below_moved(&self, directory: &RelativePath) -> bool {
+        self.moved
+            .get(directory.as_lowercase_str())
+            .is_some_and(|touched| *touched)
+    }
+}
+
+/// Which of the staged directory deletes and the sources of the staged directory moves of
+/// `staged_paths` the changes `target` makes against `current` touch: those whose files no staged
+/// path of their own stands for. A path of `staged_paths` that names a file is answered too, as
+/// touched by nothing below it, and the caller asks only for directories.
+///
+/// Reads one diff of the whole tree, which pairs a move out of a directory with its destination as
+/// a diff below the directory cannot, and looks each change's paths up among the directories by
+/// their ancestors, so the cost grows with the changes and not with the directories as well. Diffs
+/// nothing where `staged_paths` holds no delete and no move.
+pub(crate) async fn touched_staged_directories(
     repository: &Arc<RepositoryContext>,
     current: &Arc<State>,
     target: &Arc<State>,
-) -> Result<Vec<NodeChange>, StateError> {
-    super::diff_collect(
+    staged_paths: &[StagedPath],
+) -> Result<TouchedDirectories, StateError> {
+    let mut touched = TouchedDirectories::default();
+    for staged in staged_paths {
+        match &staged.kind {
+            StagedKind::Delete => {
+                touched
+                    .deleted
+                    .insert(staged.path.as_lowercase_str().to_owned(), false);
+            }
+            StagedKind::Move { from } => {
+                touched
+                    .moved
+                    .insert(from.as_lowercase_str().to_owned(), false);
+            }
+            _ => {}
+        }
+    }
+    if touched.deleted.is_empty() && touched.moved.is_empty() {
+        return Ok(touched);
+    }
+    let changes = super::diff_collect(
         repository.clone(),
         current.clone(),
         repository.clone(),
@@ -247,32 +305,29 @@ pub(crate) async fn incoming_changes(
         None,
         FilterMode::CHANGES,
     )
-    .await
-}
-
-/// Whether `changes`, those of [`incoming_changes`], touch anything below the directory
-/// `directory`, for a staged directory delete or move, whose files no staged path of their own
-/// stands for. A file the target deletes is no change when `ignore_deletes` is set, as the staged
-/// delete of the directory deletes it too. The directory itself counts as changed only when the
-/// target moves or deletes it, unless `ignore_deletes`.
-pub(crate) fn directory_changes_below(
-    changes: &[NodeChange],
-    directory: &RelativePath,
-    ignore_deletes: bool,
-) -> bool {
-    changes.iter().any(|change| {
-        if ignore_deletes && change.action == FileAction::Delete {
-            return false;
-        }
+    .await?;
+    for change in &changes {
         if change.action == FileAction::Keep && change.resolved_side().flags.is_directory() {
-            return false;
+            continue;
         }
-        let at_or_below = |path: &RelativePath| {
-            path.is_below_ignore_case(directory)
-                || (!ignore_deletes && path.as_lowercase_str() == directory.as_lowercase_str())
-        };
-        at_or_below(change.path()) || change.relocated_from().is_some_and(at_or_below)
-    })
+        let deletes = change.action == FileAction::Delete;
+        for path in std::iter::once(change.path()).chain(change.relocated_from()) {
+            let lowercase = path.as_lowercase_str();
+            if let Some(moved) = touched.moved.get_mut(lowercase) {
+                *moved = true;
+            }
+            for (at, _) in lowercase.match_indices('/') {
+                let ancestor = &lowercase[..at];
+                if let Some(moved) = touched.moved.get_mut(ancestor) {
+                    *moved = true;
+                }
+                if !deletes && let Some(deleted) = touched.deleted.get_mut(ancestor) {
+                    *deleted = true;
+                }
+            }
+        }
+    }
+    Ok(touched)
 }
 
 /// The node `state` holds at `path`, `None` where it holds none.
@@ -288,6 +343,41 @@ pub(crate) async fn node_at(
         return Ok(None);
     };
     Ok(Some(held.read().await?))
+}
+
+/// The options [`restage_carried`] stages a batch of carried paths with.
+#[derive(Clone, Copy)]
+enum BatchOptions {
+    /// An added directory, without its children.
+    WithoutChildren,
+    /// A file, unchanged or not.
+    Unchanged,
+    /// A path whose dirty files alone are taken.
+    DirtyOnly,
+    /// A path a scan finds deleted.
+    Scanned,
+}
+
+impl BatchOptions {
+    /// The options of the batch, from `unchanged`, the options of a carried file.
+    fn of(self, unchanged: StageOptions) -> StageOptions {
+        match self {
+            BatchOptions::WithoutChildren => StageOptions {
+                no_children: true,
+                ..unchanged
+            },
+            BatchOptions::Unchanged => unchanged,
+            BatchOptions::DirtyOnly => StageOptions {
+                unchanged: false,
+                ..unchanged
+            },
+            BatchOptions::Scanned => StageOptions {
+                unchanged: false,
+                scan: true,
+                ..unchanged
+            },
+        }
+    }
 }
 
 /// Stages `carried` again into `state`, the state staged on `state_current`, and answers the
@@ -346,10 +436,13 @@ pub(crate) async fn restage_carried(
     // staged again one path at a time, to skip the paths that cannot be staged and keep the
     // others.
     let mut whole: Vec<&RelativePath> = Vec::new();
-    // A move's destination and a delete are staged without `unchanged`, which would scan the
-    // directory in full and stage what lies there unstaged: a file on disk with no node, or a
-    // child added dirty only. Without it, a stage takes the dirty files only.
+    // A move's destination is staged without `unchanged`, which would scan the directory in full
+    // and stage what lies there unstaged: a file on disk with no node, or a child added dirty only.
+    // Without it, a stage takes the dirty files only.
     let mut dirty_only: Vec<&RelativePath> = Vec::new();
+    // A delete is staged with a scan and without `unchanged`: a directory staged as deleted is
+    // marked dirty nowhere, so only a scan finds it gone.
+    let mut deleted: Vec<&RelativePath> = Vec::new();
     let mut without_children: Vec<&RelativePath> = Vec::new();
     for staged in carried {
         if matches!(staged.kind, StagedKind::Move { .. }) && skipped.contains(&staged.path) {
@@ -367,7 +460,7 @@ pub(crate) async fn restage_carried(
                     .is_some()
                     || node_at(repository, state, &staged.path).await?.is_some()
                 {
-                    dirty_only.push(&staged.path);
+                    deleted.push(&staged.path);
                 }
             }
             StagedKind::Unsupported => {}
@@ -399,23 +492,15 @@ pub(crate) async fn restage_carried(
             .await,
         )
     };
-    for (batch, options) in [
-        (
-            without_children,
-            StageOptions {
-                no_children: true,
-                ..options
-            },
-        ),
-        (whole, options),
-        (
-            dirty_only,
-            StageOptions {
-                unchanged: false,
-                ..options
-            },
-        ),
+    // Each batch names its options rather than holding them, so the batches the loop holds across
+    // its stages stay small.
+    for (batch, batch_options) in [
+        (without_children, BatchOptions::WithoutChildren),
+        (whole, BatchOptions::Unchanged),
+        (dirty_only, BatchOptions::DirtyOnly),
+        (deleted, BatchOptions::Scanned),
     ] {
+        let options = batch_options.of(options);
         if batch.is_empty() || stage_batch(&batch, options).await?.is_ok() {
             continue;
         }

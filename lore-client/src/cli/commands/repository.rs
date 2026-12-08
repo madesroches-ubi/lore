@@ -746,15 +746,12 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
                     file.merged_as_string_short(),
                 );
             } else {
-                let suffix = [
-                    file.merged_as_string_short(),
-                    file.unchanged_as_string_short(),
-                ]
-                .iter()
-                .filter(|part| !part.is_empty())
-                .copied()
-                .collect::<Vec<_>>()
-                .join(" ");
+                let suffix = match (file.flag_merged != 0, file.flag_unchanged != 0) {
+                    (true, true) => "(M) (unchanged)",
+                    (true, false) => "(M)",
+                    (false, true) => "(unchanged)",
+                    (false, false) => "",
+                };
                 println!(
                     "{}{}{} {} {}",
                     color_code,

@@ -673,3 +673,66 @@ pub(crate) async fn commit_step(repository: RepositoryId, step: impl FnOnce() ->
         let _ = answered.await;
     }
 }
+
+/// A point where a test makes an operation of a repository fail, armed with [`fail_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailPoint {
+    /// A sync's carry of the staged state has deleted the old staged anchor and the dirty carry,
+    /// and not yet staged the carried paths again.
+    RestageCarried,
+    /// The clear of the merge carry a failed merge, cherry-pick or revert leaves behind.
+    ClearMergeCarry,
+}
+
+/// The fail points tests arm, each with its key and the repository it fails.
+static FAIL_POINTS: std::sync::Mutex<Vec<(usize, RepositoryId, FailPoint)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How many fail points [`FAIL_POINTS`] holds, read before the lock is taken.
+static FAIL_POINTS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// The key of the next fail point [`fail_at`] arms.
+static FAIL_POINT_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+/// Makes each operation of `repository` that reaches `point` fail there, in any of its tasks,
+/// while the guard it answers lives. Keyed by the repository, so tests with repositories of their
+/// own don't see each other's.
+#[must_use]
+pub fn fail_at(repository: RepositoryId, point: FailPoint) -> FailArmed {
+    let key = FAIL_POINT_KEYS.fetch_add(1, Ordering::Relaxed);
+    FAIL_POINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((key, repository, point));
+    FAIL_POINTS_LIVE.fetch_add(1, Ordering::AcqRel);
+    FailArmed(key)
+}
+
+/// Disarms a [`fail_at`] when dropped.
+pub struct FailArmed(usize);
+
+impl Drop for FailArmed {
+    fn drop(&mut self) {
+        let mut points = FAIL_POINTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let armed = points.len();
+        points.retain(|(key, _, _)| *key != self.0);
+        if points.len() != armed {
+            FAIL_POINTS_LIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Whether a test armed `point` for `repository` with [`fail_at`]. Answers at once where no test
+/// armed any.
+pub(crate) fn fails_at(repository: RepositoryId, point: FailPoint) -> bool {
+    if FAIL_POINTS_LIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    FAIL_POINTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|(_, armed, armed_point)| *armed == repository && *armed_point == point)
+}
