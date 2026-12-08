@@ -207,13 +207,15 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo mount -o remount,size=12G /dev/shm
 
-      # `uv run` installs the test dependencies from uv.lock.
+      # `uv run` installs the test dependencies from uv.lock. A fork leaves out
+      # the FUSE tests: fusermount3 can't hand back a mount on its hosted runners.
       - name: Smoke tests
         run: >
           uv run pytest scripts/test -m smoke -n 4
           --lore-client-binary release
           --lore-server-binary release
           ${{ matrix.basetemp-arg }}
+          ${{ github.repository != 'EpicGames/lore' && '--ignore=scripts/test/test_fuse.py' || '' }}
 
   # Reports one result for the jobs above so branch protection can require a
   # single check.
