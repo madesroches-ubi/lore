@@ -1256,6 +1256,7 @@ async fn staging_a_case_change_on_a_mount_reports_read_only() {
                 file_id: None,
                 no_children: false,
                 scan: false,
+                unchanged: false,
             },
         )
         .await;

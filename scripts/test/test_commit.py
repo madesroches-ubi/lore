@@ -7,6 +7,7 @@ import sys
 import pytest
 from error_types import LoreException
 from lore_parsers import (
+    find_status_entry,
     parse_commit_stats_json,
     parse_jsonl,
     parse_status_json,
@@ -437,11 +438,19 @@ def test_failed_commit_records_no_modified_times(new_lore_repo):
         f"was {revision_before}, now {revision_after}"
     )
 
-    summary = parse_status_summary_json(repo.status(scan=True, json=True, offline=True))
+    # The status checks both staged files on disk, and records the time of the restored one once
+    # a hash finds it unchanged, which its scan may then match: at most that file is answered by
+    # a time. The edited one is answered by a time only where the failed commit took one.
+    scanned = repo.status(scan=True, json=True, offline=True)
+    summary = parse_status_summary_json(scanned)
     assert summary is not None, "scan must emit a repositoryStatusSummary event"
-    assert summary["mtimeMatches"] == 0, (
+    assert summary["mtimeMatches"] <= 1, (
         "no file may be answered by a modified time the failed commit took, as the working "
         f"copy is still on the revision before it, got {summary}"
+    )
+    edited = find_status_entry(parse_status_json(scanned), committed)
+    assert edited is not None and edited["flagDirty"] and not edited["flagUnchanged"], (
+        f"the edit to {committed} must still show, got {edited}"
     )
 
     output = repo.commit(json=True, offline=True, stats=1)
@@ -906,3 +915,73 @@ def test_commit_of_a_merge_keeps_a_removed_directory_it_brought_a_file_into(
     repo.push()
     kept = ["d/y.txt", "o.txt"] if brought == "move" else ["d/y.txt", "m.txt", "o.txt"]
     assert sorted(repo.clone().read_files()) == kept
+
+
+def _staged_entry(repo: Lore, path: str) -> dict | None:
+    """The status entry of `path` where it is staged, `None` where it is not."""
+    entries = parse_status_json(repo.status(json=True, offline=True))
+    entry = find_status_entry(entries, path)
+    return entry if entry and entry["flagStaged"] else None
+
+
+@pytest.mark.smoke
+def test_commit_unchanged_release_drops_files_staged_as_unchanged(new_lore_repo):
+    """By default a commit drops the files staged as unchanged, and a commit of nothing else
+    ends without making a revision."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"same.txt": "same\n", "edited.txt": "one\n"})
+    base = repo.revision_history(offline=True)[0].signature
+
+    repo.stage("same.txt", unchanged=True, offline=True)
+    repo.commit("Nothing but unchanged", offline=True)
+    assert repo.revision_history(offline=True)[-1].signature == base
+    assert not _staged_entry(repo, "same.txt")
+
+    repo.write_files({"edited.txt": "edited, longer\n"})
+    repo.stage(["same.txt", "edited.txt"], unchanged=True, offline=True)
+    repo.commit("Edited", offline=True, unchanged="release")
+    assert repo.revision_history(offline=True)[-1].signature != base
+    assert "same.txt" not in repo.status(offline=True)
+
+
+@pytest.mark.smoke
+def test_commit_dry_run_reports_the_release_of_files_staged_as_unchanged(new_lore_repo):
+    """A dry-run commit of nothing but files staged as unchanged ends without making a revision
+    as the real commit does, and leaves them staged."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"same.txt": "same\n"})
+    base = repo.revision_history(offline=True)[-1].signature
+
+    repo.stage("same.txt", unchanged=True, offline=True)
+    repo.commit("Nothing but unchanged", dry_run=True, offline=True)
+    assert repo.revision_history(offline=True)[-1].signature == base
+    entry = _staged_entry(repo, "same.txt")
+    assert entry and entry["flagUnchanged"]
+
+    repo.commit("Nothing but unchanged", offline=True)
+    assert repo.revision_history(offline=True)[-1].signature == base
+    assert not _staged_entry(repo, "same.txt")
+
+
+@pytest.mark.smoke
+def test_commit_unchanged_keep_leaves_files_staged_against_the_new_revision(new_lore_repo):
+    """With `--unchanged keep` a commit leaves the files staged as unchanged staged, and a commit
+    of nothing else makes no revision."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"same.txt": "same\n", "edited.txt": "one\n"})
+    base = repo.revision_history(offline=True)[0].signature
+
+    repo.stage("same.txt", unchanged=True, offline=True)
+    with pytest.raises(LoreException):
+        repo.commit("Nothing", offline=True, unchanged="keep")
+    assert repo.revision_history(offline=True)[-1].signature == base
+
+    repo.write_files({"edited.txt": "edited, longer\n"})
+    repo.stage("edited.txt", offline=True)
+    repo.commit("Edited", offline=True, unchanged="keep")
+    assert repo.revision_history(offline=True)[-1].signature != base
+
+    entries = parse_status_json(repo.status(json=True, offline=True))
+    same = [entry for entry in entries if entry["path"] == "same.txt"]
+    assert same and same[0]["flagStaged"] and same[0]["flagUnchanged"]
+    assert not [entry for entry in entries if entry["path"] == "edited.txt"]

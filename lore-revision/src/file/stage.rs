@@ -1017,19 +1017,67 @@ pub async fn stage(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     paths: LoreArray<LoreString>,
+    options: StageOptions,
+) -> Result<Hash, StageError> {
+    stage_from(repository, token, paths, options, None).await
+}
+
+/// The states and the operation a caller that already holds them stages `paths` through, in place
+/// of the anchors a stage reads and the operation it opens.
+pub(crate) struct CarriedStage<'a> {
+    /// The operation the caller holds, which the stage reads the working tree through. A
+    /// filesystem holds one operation at a time, so the stage opens none of its own.
+    pub operation: &'a Arc<InstanceOperationImpl>,
+    /// The current revision's state, which no stage changes.
+    pub state_current: Arc<State>,
+    /// The state staged on the current revision, which each stage through this value changes in
+    /// place. A state read apart from `state_current`, even where nothing is staged yet.
+    pub state: Arc<State>,
+}
+
+/// [`stage`] of `paths` into the states a caller holds, over the operation it holds.
+///
+/// Reads and writes no staged anchor, serializes no state and sends no
+/// [`FileStageRevision`](event::LoreEvent::FileStageRevision) event: the caller serializes the
+/// state once its last stage has run, and stores the anchor from that signature. Answers the
+/// revision of the state in memory, which is not the signature of the staged state.
+pub(crate) async fn stage_carried(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    carried: CarriedStage<'_>,
+    paths: LoreArray<LoreString>,
+    options: StageOptions,
+) -> Result<Hash, StageError> {
+    stage_from(repository, token, paths, options, Some(carried)).await
+}
+
+/// [`stage`], from the anchors and through an operation of its own, or from `carried`.
+async fn stage_from(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
     mut options: StageOptions,
+    carried: Option<CarriedStage<'_>>,
 ) -> Result<Hash, StageError> {
     let forced = execution_context().globals().force();
     // A provider that holds its state finds every change below a path through its diff, so a
     // scan asked for resolves as a stage without one does, from what the diff marks, and walks
     // no directory the diff found unchanged. A forced stage still walks: it takes what the
-    // filters leave out of the diff, and restages what is unchanged. Over such a provider `scan`
-    // is therefore set for a forced stage alone, which is how the stage below tells the two apart.
-    options.scan = forced || (options.scan && !repository.file_system().holds_state());
-    let (state_current, state_staged, _branch) =
-        State::deserialize_current_and_staged(repository.clone())
-            .await
-            .forward::<StageError>("Failed to deserialize revision state")?;
+    // filters leave out of the diff, and restages what is unchanged. A stage of unchanged files
+    // takes them the same way, since a file the diff leaves out is the one it stages. Over such a
+    // provider `scan` is therefore set for a forced or unchanged stage alone, which is how the
+    // stage below tells the two apart.
+    options.scan =
+        forced || options.unchanged || (options.scan && !repository.file_system().holds_state());
+    let (state_current, state_staged) = if let Some(carried) = &carried {
+        (carried.state_current.clone(), Some(carried.state.clone()))
+    } else {
+        let (state_current, state_staged, _branch) =
+            State::deserialize_current_and_staged(repository.clone())
+                .await
+                .forward::<StageError>("Failed to deserialize revision state")?;
+        (state_current, state_staged)
+    };
     // Save the current revision before any modifications — the staged state
     // may share the same Arc<State> and modifications would change both.
     let current_revision = state_current.revision();
@@ -1074,7 +1122,7 @@ pub async fn stage(
 
     // One filesystem operation covers the whole stage: a layer or link at a subpath
     // is a subtree of the same filesystem and takes the operation its parent holds.
-    let walked = with_operation(repository.file_system(), async |operation| {
+    let mut walk_targets = async |operation: Arc<InstanceOperationImpl>| {
         let diff_discarded = operation.holds_state()
             && !options.scan
             && mark_through_provider_diff(
@@ -1195,8 +1243,11 @@ pub async fn stage(
                 .fetch_add(promoted, Ordering::Relaxed);
         }
         Ok::<_, StageError>((diff_discarded, main_count, staged_layers))
-    })
-    .await?;
+    };
+    let walked = match &carried {
+        Some(carried) => walk_targets(carried.operation.clone()).await?,
+        None => with_operation(repository.file_system(), walk_targets).await?,
+    };
     let (diff_discarded, main_count, staged_layers) = walked;
 
     let queued = discards.take();
@@ -1233,7 +1284,7 @@ pub async fn stage(
     if discarded && leaves_nothing_staged(&repository, &state, &link_tracker).await? {
         // A discard can leave nothing staged or dirty, which an unstage leaves with no staged
         // state at all.
-        if !execution_context().globals().dry_run() {
+        if carried.is_none() && !execution_context().globals().dry_run() {
             crate::instance::delete_staged_anchor(&repository)
                 .await
                 .forward::<StageError>("Failed to remove staged anchor")?;
@@ -1258,25 +1309,28 @@ pub async fn stage(
 
         state.reparent_onto(current_revision);
 
-        let signature = state
-            .serialize(repository.clone(), token)
-            .await
-            .forward::<StageError>("Failed to serialize staged revision state")?;
+        // A carried stage leaves the state in memory, for its caller to serialize once.
+        if carried.is_none() {
+            let signature = state
+                .serialize(repository.clone(), token)
+                .await
+                .forward::<StageError>("Failed to serialize staged revision state")?;
 
-        if signature != current_revision {
-            staged_revision = signature;
-            if !execution_context().globals().dry_run() {
-                crate::instance::store_staged_anchor(&repository, signature)
-                    .await
-                    .forward::<StageError>("Failed to serialize staged anchor")?;
+            if signature != current_revision {
+                staged_revision = signature;
+                if !execution_context().globals().dry_run() {
+                    crate::instance::store_staged_anchor(&repository, signature)
+                        .await
+                        .forward::<StageError>("Failed to serialize staged anchor")?;
+                }
             }
-        }
 
-        event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
-            repository: repository.id,
-            revision: signature,
-        })
-        .send();
+            event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
+                repository: repository.id,
+                revision: signature,
+            })
+            .send();
+        }
     }
 
     for (layer, layer_state) in layer_staged {
@@ -1992,6 +2046,63 @@ pub async fn stage_move(
         repository.path_for_display()
     );
 
+    let (state_current, state_staged, _branch) =
+        State::deserialize_current_and_staged(repository.clone())
+            .await
+            .forward::<StageError>("Failed to deserialize revision state")?;
+    // Save the current revision before any modifications — the staged state
+    // may share the same Arc<State> and modifications would change both.
+    let current_revision = state_current.revision();
+    let state = state_staged.unwrap_or(state_current);
+
+    stage_move_into(
+        &repository,
+        (current_revision, &state),
+        None,
+        (&from_path, &to_path),
+        options,
+    )
+    .await?;
+
+    state.reparent_onto(current_revision);
+
+    // Serialize new staged state
+    let signature = state
+        .serialize(repository.clone(), token)
+        .await
+        .forward::<StageError>("Failed to serialize staged revision state")?;
+    if !execution_context().globals().dry_run() {
+        crate::instance::store_staged_anchor(&repository, signature)
+            .await
+            .forward::<StageError>("Failed to serialize staged anchor")?;
+    }
+
+    event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
+        repository: repository.id,
+        revision: signature,
+    })
+    .send();
+
+    Ok(signature)
+}
+
+/// Stages the move of `from_path` to `to_path` into `state`, the state staged on the revision
+/// `current_revision`, which the working tree already holds moved. Neither serializes `state` nor
+/// stores an anchor, which its caller does once for the moves it stages.
+///
+/// The working tree is read through `operation` where given, which is the one operation its
+/// caller holds, and otherwise through one of its own.
+pub(crate) async fn stage_move_into(
+    repository: &Arc<RepositoryContext>,
+    (current_revision, state): (Hash, &Arc<State>),
+    operation: Option<&Arc<InstanceOperationImpl>>,
+    (from_path, to_path): (&RelativePath, &RelativePath),
+    options: StageOptions,
+) -> Result<(), StageError> {
+    let repository = repository.clone();
+    let state = state.clone();
+    let from_path = from_path.clone();
+    let to_path = to_path.clone();
     if from_path.as_str() == to_path.as_str() {
         return Err(StageError::internal("Cannot move a path to itself"));
     }
@@ -2008,15 +2119,6 @@ pub async fn stage_move(
         }
         .into());
     }
-
-    let (state_current, state_staged, _branch) =
-        State::deserialize_current_and_staged(repository.clone())
-            .await
-            .forward::<StageError>("Failed to deserialize revision state")?;
-    // Save the current revision before any modifications — the staged state
-    // may share the same Arc<State> and modifications would change both.
-    let current_revision = state_current.revision();
-    let state = state_staged.unwrap_or(state_current);
 
     // TODO(vri): UCS-18009 - Implement stage move for linked changes
     let from_node = node_outside_links(&state, &repository, from_path.as_str())
@@ -2062,7 +2164,7 @@ pub async fn stage_move(
     let mut parent_options = options;
     parent_options.no_children = true;
 
-    let parent_link = with_operation(repository.file_system(), async |operation| {
+    let stage_parent = async |operation: Arc<InstanceOperationImpl>| {
         let to_info = operation
             .file_info(&to_path)
             .await
@@ -2106,8 +2208,11 @@ pub async fn stage_move(
             None, // A move stages the parent alone, so it reaches no boundary
         ))
         .await
-    })
-    .await?;
+    };
+    let parent_link = match operation {
+        Some(operation) => stage_parent(operation.clone()).await?,
+        None => with_operation(repository.file_system(), stage_parent).await?,
+    };
     if parent_link.repository != repository.id {
         return Err(StageError::internal(format!(
             "The parent of the move's destination {to_path} lies in a linked repository, past \
@@ -2206,26 +2311,7 @@ pub async fn stage_move(
     let count = LoreFileStageCountData::new(stats.clone());
     event::LoreEvent::FileStageEnd(LoreFileStageEndEventData { count }).send();
 
-    state.reparent_onto(current_revision);
-
-    // Serialize new staged state
-    let signature = state
-        .serialize(repository.clone(), token)
-        .await
-        .forward::<StageError>("Failed to serialize staged revision state")?;
-    if !execution_context().globals().dry_run() {
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<StageError>("Failed to serialize staged anchor")?;
-    }
-
-    event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
-        repository: repository.id,
-        revision: signature,
-    })
-    .send();
-
-    Ok(signature)
+    Ok(())
 }
 
 /// Routing decision for a single stage path against the configured layer set.

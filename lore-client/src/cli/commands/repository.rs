@@ -746,13 +746,19 @@ pub fn handle_repository_status(globals: LoreGlobalArgs, args: &RepositoryStatus
                     file.merged_as_string_short(),
                 );
             } else {
+                let suffix = match (file.flag_merged != 0, file.flag_unchanged != 0) {
+                    (true, true) => "(M) (unchanged)",
+                    (true, false) => "(M)",
+                    (false, true) => "(unchanged)",
+                    (false, false) => "",
+                };
                 println!(
                     "{}{}{} {} {}",
                     color_code,
                     file.action_as_string_short(),
                     anstyle::Reset,
                     display_path(file.path.as_str(), file.r#type),
-                    file.merged_as_string_short(),
+                    suffix,
                 );
             }
         }

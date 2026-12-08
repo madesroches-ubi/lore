@@ -88,6 +88,7 @@ async fn a_restore_stages_a_node_staged_before_afresh() {
                     file_id: None,
                     no_children: false,
                     scan: true,
+                    unchanged: false,
                 },
                 Arc::default(),
                 Arc::new(Semaphore::new(4)),

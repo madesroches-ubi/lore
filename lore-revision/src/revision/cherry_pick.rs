@@ -157,117 +157,125 @@ pub(crate) async fn cherry_pick(
         return Err(MergeError::internal("Cannot merge a branch with itself"));
     }
 
-    // Refuse on actually-staged nodes; tolerate dirty-only tracking by
-    // snapshotting it into a `merge_carry` blob so it can be replayed
-    // against the eventual cherry-pick commit (see `commit_impl`).
-    // Cherry-pick commits set `parent_other = 0` (the source is recorded
-    // in `CHERRY_PICKED_FROM` metadata, not the parent chain), so the
-    // carry mirrors that for `take_matching` to fire.
-    branch::merge::check_and_capture_dirty_for_merge(
-        repository.clone(),
-        state_staged.as_ref(),
-        Hash::default(),
-        state_current.revision(),
-    )
-    .await?;
-
     // Check if a merge/cherry-pick is already in progress
     validate_merge_in_progress(repository.clone()).await?;
 
-    let target_revision = state_current.revision();
-
-    let source_state = State::deserialize(repository.clone(), revision)
-        .await
-        .forward::<MergeError>("deserializing source state")?;
-    let source_revision_number = source_state.revision_number();
-    let source_revision = source_state.revision();
-    let base_revision = source_state.parent_self();
-
-    lore_info!(
-        "Starting cherry-pick of revision {source_revision} onto revision {target_revision}"
-    );
-    event::LoreEvent::CherryPickStartBegin(LoreCherryPickStartBeginEventData {
-        branch: current_branch,
-        revision: source_revision,
-        revision_number: source_revision_number,
-    })
-    .send();
-
-    let include_same = true;
-    let diff = revision::diff3_collect(
-        repository.clone(),
-        base_revision,
-        source_revision,
-        target_revision,
-        None,
-        include_same,
-    )
-    .await
-    .forward::<MergeError>("running diff3 for cherry-pick")?;
-
-    let ApplyDiffResults {
-        signature,
-        conflicts,
-        state_staged,
-        stats,
-    } = branch::merge::apply_diff(
-        repository.clone(),
-        token,
-        diff,
-        NodeMapping::root(repository.clone(), state_current.clone()),
-        MergeType::CherryPick,
-        false,
-        current_branch,
-        &options.inherit_metadata,
-    )
-    .await?;
-
-    let has_conflicts = state_staged.is_conflict();
-
-    event::LoreEvent::CherryPickStartEnd(LoreCherryPickStartEndEventData {
-        stats: LoreRevisionSyncProgressEventData::new(&stats),
-        signature,
-        has_conflicts: has_conflicts as u8,
-    })
-    .send();
-
-    if has_conflicts {
-        emit_conflict_events(
+    let result: Result<Hash, MergeError> = async {
+        // Refuse on actually-staged nodes; tolerate dirty-only tracking by
+        // snapshotting it into a `merge_carry` blob so it can be replayed
+        // against the eventual cherry-pick commit (see `commit_impl`).
+        // Cherry-pick commits set `parent_other = 0` (the source is recorded
+        // in `CHERRY_PICKED_FROM` metadata, not the parent chain), so the
+        // carry mirrors that for `take_matching` to fire.
+        branch::merge::check_and_capture_dirty_for_merge(
             repository.clone(),
-            &state_staged,
-            &conflicts,
-            MergeType::CherryPick,
+            state_staged.as_ref(),
+            Hash::default(),
+            state_current.revision(),
         )
-        .await;
-    }
+        .await?;
 
-    let dry_run = execution_context().globals().dry_run();
-    let signature = if !has_conflicts && !dry_run && !options.no_commit {
-        let message = if options.message.is_empty() {
-            source_state
-                .revision_metadata(repository.clone())
-                .await
-                .forward::<MergeError>("loading source revision metadata")?
-                .message
-        } else {
-            options.message
-        };
-        let commit_options = CommitOptions {
-            message,
-            link_messages: std::collections::HashMap::new(),
-            link: None,
-            layer_messages: std::collections::HashMap::new(),
-            layer: None,
-        };
+        let target_revision = state_current.revision();
 
-        commit::commit_boxed(repository.clone(), token, commit_options)
+        let source_state = State::deserialize(repository.clone(), revision)
             .await
-            .forward::<MergeError>("committing cherry-pick")?
-    } else {
-        signature
-    };
+            .forward::<MergeError>("deserializing source state")?;
+        let source_revision_number = source_state.revision_number();
+        let source_revision = source_state.revision();
+        let base_revision = source_state.parent_self();
 
-    Ok(signature)
+        lore_info!(
+            "Starting cherry-pick of revision {source_revision} onto revision {target_revision}"
+        );
+        event::LoreEvent::CherryPickStartBegin(LoreCherryPickStartBeginEventData {
+            branch: current_branch,
+            revision: source_revision,
+            revision_number: source_revision_number,
+        })
+        .send();
+
+        let include_same = true;
+        let diff = revision::diff3_collect(
+            repository.clone(),
+            base_revision,
+            source_revision,
+            target_revision,
+            None,
+            include_same,
+        )
+        .await
+        .forward::<MergeError>("running diff3 for cherry-pick")?;
+
+        let ApplyDiffResults {
+            signature,
+            conflicts,
+            state_staged,
+            stats,
+        } = branch::merge::apply_diff(
+            repository.clone(),
+            token,
+            diff,
+            NodeMapping::root(repository.clone(), state_current.clone()),
+            MergeType::CherryPick,
+            false,
+            current_branch,
+            &options.inherit_metadata,
+        )
+        .await?;
+
+        let has_conflicts = state_staged.is_conflict();
+
+        event::LoreEvent::CherryPickStartEnd(LoreCherryPickStartEndEventData {
+            stats: LoreRevisionSyncProgressEventData::new(&stats),
+            signature,
+            has_conflicts: has_conflicts as u8,
+        })
+        .send();
+
+        if has_conflicts {
+            emit_conflict_events(
+                repository.clone(),
+                &state_staged,
+                &conflicts,
+                MergeType::CherryPick,
+            )
+            .await;
+        }
+
+        let dry_run = execution_context().globals().dry_run();
+        let signature = if !has_conflicts && !dry_run && !options.no_commit {
+            let message = if options.message.is_empty() {
+                source_state
+                    .revision_metadata(repository.clone())
+                    .await
+                    .forward::<MergeError>("loading source revision metadata")?
+                    .message
+            } else {
+                options.message
+            };
+            let commit_options = CommitOptions {
+                message,
+                link_messages: std::collections::HashMap::new(),
+                link: None,
+                layer_messages: std::collections::HashMap::new(),
+                layer: None,
+                unchanged: crate::commit::CommitUnchanged::Release,
+            };
+
+            commit::commit_boxed(repository.clone(), token, commit_options)
+                .await
+                .forward::<MergeError>("committing cherry-pick")?
+        } else {
+            signature
+        };
+
+        Ok(signature)
+    }
+    .await;
+    if result.is_err() {
+        branch::merge::clear_carry_of_failed_merge(&repository).await;
+    }
+    result
 }
 
 /// Boxed version of [`cherry_pick`] for cross-crate use.
@@ -282,15 +290,17 @@ pub fn cherry_pick_boxed(
 
 pub(crate) async fn cherry_pick_abort(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
 ) -> Result<(), MergeError> {
-    merge_abort(repository, MergeType::CherryPick).await
+    merge_abort(repository, token, MergeType::CherryPick).await
 }
 
 /// Boxed version of [`cherry_pick_abort`] for cross-crate use.
 pub fn cherry_pick_abort_boxed(
     repository: Arc<RepositoryContext>,
-) -> crate::BoxFuture<'static, Result<(), MergeError>> {
-    Box::pin(cherry_pick_abort(repository))
+    token: &RepositoryWriteToken,
+) -> crate::BoxFuture<'_, Result<(), MergeError>> {
+    Box::pin(cherry_pick_abort(repository, token))
 }
 
 pub(crate) async fn cherry_pick_restart(

@@ -3132,6 +3132,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
                     .await
@@ -3338,6 +3339,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
                     .await
@@ -3477,6 +3479,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
                     .await

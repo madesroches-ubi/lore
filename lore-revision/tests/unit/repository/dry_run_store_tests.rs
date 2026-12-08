@@ -92,6 +92,7 @@ async fn committed_repository(
             link: None,
             layer_messages: std::collections::HashMap::new(),
             layer: None,
+            unchanged: Default::default(),
         },
     )
     .await

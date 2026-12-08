@@ -140,6 +140,7 @@ mod tests {
                     file_id: None,
                     no_children: false,
                     scan: true,
+                    unchanged: false,
                 },
             )
             .await
@@ -156,6 +157,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 },
             )
             .await

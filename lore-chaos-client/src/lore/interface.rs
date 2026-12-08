@@ -178,6 +178,7 @@ impl LoreInterface {
                 paths: files,
                 case_change: 0,
                 scan: 1,
+                unchanged: 0,
             },
             Some(Box::new(move |event| error_and_log!(span, event))),
         ));

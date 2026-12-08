@@ -1198,6 +1198,19 @@ Commit the staged state
 * `--layer <LAYER>` — Commit only changes in this layer (mount path relative to repo root)
 * `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
   times
+* `--unchanged <mode>` — What to do with staged files that carry no change (see `lore stage --unchanged`).
+
+  `release` drops them from the staged state, and a commit that stages nothing else ends without creating a revision.
+  `keep` leaves them staged against the new revision. `keep` applies to the files of this repository only: a commit of a
+  layer or a link releases the files staged as unchanged in it.
+
+  Default value: `release`
+
+  Possible values:
+    - `release`:
+      Drop the files from the staged state
+    - `keep`:
+      Leave the files staged against the new revision
 
 ## `lore revision amend`
 
@@ -1746,7 +1759,7 @@ skipped. Mark files first with `lore file dirty` (or `lore status --scan` to rec
 `--scan` here to walk the filesystem and stage in one pass.
 
 Specific file paths are checked against the filesystem and staged if content differs from the current revision,
-regardless of their dirty flag.
+regardless of their dirty flag, or with `--unchanged` even if it does not.
 
 `--scan` walks the filesystem under the given paths, marks every detected modification/add/delete dirty, and stages them
 in one step.
@@ -1784,6 +1797,14 @@ in one step.
   Without `--scan`, directory staging stages only files already marked dirty under that directory — mark them first with
   `lore dirty <paths>`, or run `lore status --scan` to reconcile dirty flags across a tree. Single-file stage paths are
   always checked against the filesystem regardless of this flag.
+* `--unchanged` — Stage a file that has no change.
+
+  The file stays staged, and `lore status` lists it as `M <path> (unchanged)`, until a commit ends its staging, or it is
+  unstaged. A commit ends it once the file is committed with an edit, and `lore commit`, which releases unchanged files
+  by default, ends it while the file has none. With `lore commit --unchanged keep`, `keep` leaves the files that have no
+  change staged against the new revision. Staged files, unchanged or not, stay staged through `lore sync` on the same
+  branch. Staging a directory with `--unchanged` walks the filesystem under it, as `--scan` does, and stages every file
+  the view and the ignore file allow.
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 
 ## `lore file stage move`
@@ -2368,7 +2389,7 @@ performed; clean or unmarked files are skipped. Mark files first with `lore dirt
 in bulk), or pass `--scan` here to discover and stage in one pass.
 
 Specific file path: checked against the filesystem and staged if its on-disk content differs from the current revision,
-regardless of its dirty flag.
+regardless of its dirty flag, or with `--unchanged` even if it does not.
 
 `--scan`: forces a filesystem walk under the given paths, marks modified, added, and deleted files dirty, and stages
 them in one step. Use this when changes were made externally without going through `lore dirty`, or to recover after
@@ -2407,6 +2428,14 @@ losing track of dirty state.
   Without `--scan`, directory staging stages only files already marked dirty under that directory — mark them first with
   `lore dirty <paths>`, or run `lore status --scan` to reconcile dirty flags across a tree. Single-file stage paths are
   always checked against the filesystem regardless of this flag.
+* `--unchanged` — Stage a file that has no change.
+
+  The file stays staged, and `lore status` lists it as `M <path> (unchanged)`, until a commit ends its staging, or it is
+  unstaged. A commit ends it once the file is committed with an edit, and `lore commit`, which releases unchanged files
+  by default, ends it while the file has none. With `lore commit --unchanged keep`, `keep` leaves the files that have no
+  change staged against the new revision. Staged files, unchanged or not, stay staged through `lore sync` on the same
+  branch. Staging a directory with `--unchanged` walks the filesystem under it, as `--scan` does, and stages every file
+  the view and the ignore file allow.
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 
 ## `lore stage move`
@@ -2580,6 +2609,19 @@ Commit the staged revision
 * `--layer <LAYER>` — Commit only changes in this layer (mount path relative to repo root)
 * `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
   times
+* `--unchanged <mode>` — What to do with staged files that carry no change (see `lore stage --unchanged`).
+
+  `release` drops them from the staged state, and a commit that stages nothing else ends without creating a revision.
+  `keep` leaves them staged against the new revision. `keep` applies to the files of this repository only: a commit of a
+  layer or a link releases the files staged as unchanged in it.
+
+  Default value: `release`
+
+  Possible values:
+    - `release`:
+      Drop the files from the staged state
+    - `keep`:
+      Leave the files staged against the new revision
 
 ## `lore sync`
 

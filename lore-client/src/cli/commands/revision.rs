@@ -46,6 +46,7 @@ use lore::interface::LoreString;
 use lore::interface::metadata;
 use lore::remote::command::LoreCommand;
 use lore::revision;
+use lore::revision::LoreCommitUnchanged;
 use lore::revision::LoreRevisionFindArgs;
 use parking_lot::Mutex;
 
@@ -178,6 +179,33 @@ pub struct RevisionCommitArgs {
     /// Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple times.
     #[clap(long = "layer-message", num_args = 2, value_names = ["PATH", "MESSAGE"])]
     pub layer_messages: Vec<String>,
+    /// What to do with staged files that carry no change (see `lore stage --unchanged`).
+    ///
+    /// `release` drops them from the staged state, and a commit that stages nothing else ends
+    /// without creating a revision. `keep` leaves them staged against the new revision. `keep`
+    /// applies to the files of this repository only: a commit of a layer or a link releases the
+    /// files staged as unchanged in it.
+    #[clap(long, value_enum, value_name = "mode", default_value_t = CommitUnchangedMode::Release)]
+    pub unchanged: CommitUnchangedMode,
+}
+
+/// What `lore commit` does with staged files that carry no change.
+#[derive(clap::ValueEnum, Clone, Copy, Default, Debug)]
+pub enum CommitUnchangedMode {
+    /// Drop the files from the staged state
+    #[default]
+    Release,
+    /// Leave the files staged against the new revision
+    Keep,
+}
+
+impl From<CommitUnchangedMode> for LoreCommitUnchanged {
+    fn from(mode: CommitUnchangedMode) -> Self {
+        match mode {
+            CommitUnchangedMode::Release => Self::Release,
+            CommitUnchangedMode::Keep => Self::Keep,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -1173,6 +1201,7 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
         layer: LoreString::from(args.layer.as_deref().unwrap_or("")),
         layer_paths: LoreArray::from_vec(layer_paths),
         layer_messages: LoreArray::from_vec(layer_msgs),
+        unchanged: args.unchanged.into(),
     };
 
     let commit_entry_data: Arc<Mutex<Vec<RevisionEntryData>>> =

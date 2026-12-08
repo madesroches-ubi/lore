@@ -332,6 +332,20 @@ pub struct FileStageArgs {
     #[clap(long, action)]
     scan: bool,
 
+    /// Stage a file that has no change.
+    ///
+    /// The file stays staged, and `lore status` lists it as
+    /// `M <path> (unchanged)`, until a commit ends its staging, or it is
+    /// unstaged. A commit ends it once the file is committed with an edit, and
+    /// `lore commit`, which releases unchanged files by default, ends it while
+    /// the file has none. With `lore commit --unchanged keep`, `keep` leaves the
+    /// files that have no change staged against the new revision. Staged files,
+    /// unchanged or not, stay staged through `lore sync` on the same branch.
+    /// Staging a directory with `--unchanged` walks the filesystem under it, as
+    /// `--scan` does, and stages every file the view and the ignore file allow.
+    #[clap(long, action)]
+    unchanged: bool,
+
     #[clap(flatten)]
     paths: FilePathsTargetsArgs,
 
@@ -616,7 +630,8 @@ pub enum FileCommands {
     ///
     /// Specific file paths are checked against the filesystem and
     /// staged if content differs from the current revision,
-    /// regardless of their dirty flag.
+    /// regardless of their dirty flag, or with `--unchanged` even if it
+    /// does not.
     ///
     /// `--scan` walks the filesystem under the given paths, marks
     /// every detected modification/add/delete dirty, and stages them
@@ -1243,6 +1258,7 @@ pub fn handle_file_stage(globals: LoreGlobalArgs, args: &FileStageArgs) -> u8 {
             paths,
             case_change: args.case.clone().unwrap_or_default().to_core_arg(),
             scan: u8::from(args.scan),
+            unchanged: u8::from(args.unchanged),
         };
 
         return run_command(globals, stage_args.into(), callback) as u8;

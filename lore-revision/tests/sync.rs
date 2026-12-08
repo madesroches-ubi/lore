@@ -1129,6 +1129,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -1140,6 +1141,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let first_signature =
                     commit::commit_boxed(repository.clone(), &write_token, options)
@@ -1169,6 +1171,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -1180,6 +1183,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let second_signature =
                     commit::commit_boxed(repository.clone(), &write_token, options)

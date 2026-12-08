@@ -2030,3 +2030,191 @@ def test_sync_merge_of_divergent_history_tells_a_deleted_file_from_a_file_in_its
             clone.write_files({"base.txt": next_content})
             clone.stage(["base.txt"])
             clone.commit("Next", local=True)
+
+
+def _status_text(repo: Lore) -> str:
+    return repo.status(offline=True)
+
+
+@pytest.mark.smoke
+def test_stage_unchanged_is_listed_as_unchanged_in_status(new_lore_repo):
+    """A file staged with no change is reported as `M <path> (unchanged)`, and the JSON status
+    carries the `flagUnchanged` bit, which a file staged with a change does not."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"same.txt": "same\n", "edited.txt": "one\n"})
+
+    repo.stage("same.txt", offline=True)
+    assert "same.txt" not in _status_text(repo), "an unchanged file is not staged by default"
+
+    repo.write_files({"edited.txt": "edited\n"})
+    repo.stage(["same.txt", "edited.txt"], unchanged=True, offline=True)
+
+    text = _status_text(repo)
+    assert f"M {to_posix('same.txt')} (unchanged)" in text.replace("\\", "/")
+    assert "edited.txt (unchanged)" not in text.replace("\\", "/")
+
+    entries = parse_status_json(repo.status(json=True, offline=True))
+    same = find_status_entry(entries, "same.txt")
+    edited = find_status_entry(entries, "edited.txt")
+    assert same is not None and same["flagStaged"] and same["flagUnchanged"]
+    assert edited is not None and edited["flagStaged"] and not edited["flagUnchanged"]
+
+
+@pytest.mark.smoke
+def test_file_staged_as_unchanged_survives_a_sync_on_the_same_branch(new_lore_repo):
+    """A file staged as unchanged stays staged, and unchanged, through a sync to a newer
+    revision of the branch that does not change it."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"mine.txt": "mine\n", "other.txt": "one\n"})
+    clone: Lore = repo.clone()
+    clone.stage("mine.txt", unchanged=True)
+
+    repo.write_commit_push("Edit other", {"other.txt": "two, longer\n"})
+    clone.sync()
+
+    with clone.open_file("other.txt") as f:
+        assert f.read() == "two, longer\n", "the sync should bring the incoming change"
+    entries = parse_status_json(clone.status(json=True, offline=True))
+    mine = find_status_entry(entries, "mine.txt")
+    assert mine is not None, "the staged file should survive the sync"
+    assert mine["flagStaged"] and mine["flagUnchanged"]
+    assert "mine.txt (unchanged)" in _status_text(clone).replace("\\", "/")
+
+
+@pytest.mark.smoke
+def test_sync_carries_a_staged_edit_and_refuses_an_incoming_change_to_it(new_lore_repo):
+    """A file staged with an edit stays staged through a sync that does not change it, and an
+    incoming change to it is refused as one to a modified file is."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"mine.txt": "mine\n", "other.txt": "one\n"})
+    clone: Lore = repo.clone()
+    clone.write_files({"mine.txt": "my staged edit\n"})
+    clone.stage("mine.txt")
+
+    repo.write_commit_push("Edit other", {"other.txt": "two, longer\n"})
+    clone.sync()
+    entries = parse_status_json(clone.status(json=True, offline=True))
+    mine = find_status_entry(entries, "mine.txt")
+    assert mine is not None and mine["flagStaged"] and not mine["flagUnchanged"]
+
+    repo.write_commit_push("Edit mine", {"mine.txt": "incoming, longer\n"})
+    with pytest.raises(LocalChanges):
+        clone.sync()
+    with clone.open_file("mine.txt") as f:
+        assert f.read() == "my staged edit\n"
+
+
+def _staged_entry(repo: Lore, path: str) -> dict | None:
+    return find_status_entry(parse_status_json(repo.status(json=True, offline=True)), path)
+
+
+def _assert_staged(repo: Lore, path: str, action: str, from_path: str | None = None) -> dict:
+    entry = _staged_entry(repo, path)
+    assert entry is not None, f"{path} should still be tracked"
+    assert entry["flagStaged"], f"{path} should be staged, got {entry}"
+    assert entry["action"] == action, f"{path} should be staged as {action}, got {entry}"
+    if from_path is not None:
+        assert to_posix(entry["fromPath"]) == from_path, f"{path} should come from {from_path}"
+    return entry
+
+
+@pytest.mark.smoke
+def test_sync_carries_a_staged_file_move(new_lore_repo):
+    """A staged file move stays a staged move, with its source, through a sync that does not
+    change either path, and the working tree keeps the rename."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"old.txt": "movable\n", "other.txt": "one\n"})
+    clone: Lore = repo.clone()
+    clone.move("old.txt", "new.txt")
+    clone.file_stage_move("old.txt", "new.txt", offline=True)
+
+    repo.write_commit_push("Edit other", {"other.txt": "two, longer\n"})
+    clone.sync()
+
+    with clone.open_file("other.txt") as f:
+        assert f.read() == "two, longer\n"
+    assert not clone.path_exists("old.txt")
+    with clone.open_file("new.txt") as f:
+        assert f.read() == "movable\n"
+    _assert_staged(clone, "new.txt", "move", "old.txt")
+
+
+@pytest.mark.smoke
+def test_sync_carries_a_staged_directory_move(new_lore_repo):
+    """A staged directory move stays staged through a sync that does not change it."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(
+        "Base", {"src/a.txt": "a\n", "src/b.txt": "b\n", "other.txt": "one\n"}
+    )
+    clone: Lore = repo.clone()
+    clone.move("src", "dst")
+    clone.file_stage_move("src", "dst", offline=True)
+    # A file created under the destination after the move was staged stays unstaged.
+    clone.write_files({"dst/new.txt": "new\n"})
+
+    repo.write_commit_push("Edit other", {"other.txt": "two, longer\n"})
+    clone.sync()
+
+    assert not clone.path_exists("src")
+    with clone.open_file("dst/a.txt") as f:
+        assert f.read() == "a\n"
+    _assert_staged(clone, "dst", "move", "src")
+    entry = _staged_entry(clone, "dst/new.txt")
+    assert entry is None or not entry["flagStaged"], f"dst/new.txt should stay unstaged: {entry}"
+
+
+@pytest.mark.smoke
+def test_sync_carries_a_staged_directory_add(new_lore_repo):
+    """A staged added directory and its file stay staged through a sync."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"other.txt": "one\n"})
+    clone: Lore = repo.clone()
+    clone.write_files({"fresh/x.txt": "x\n"})
+    clone.stage("fresh", offline=True)
+
+    repo.write_commit_push("Edit other", {"other.txt": "two, longer\n"})
+    clone.sync()
+
+    with clone.open_file("fresh/x.txt") as f:
+        assert f.read() == "x\n"
+    _assert_staged(clone, "fresh/x.txt", "add")
+
+
+@pytest.mark.smoke
+def test_sync_refuses_an_incoming_change_below_a_staged_directory_delete(new_lore_repo):
+    """A file the revision edits below a directory staged as deleted refuses the sync, which
+    would otherwise recreate the file and turn the delete into an unchanged modify."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"dir/f.txt": "f\n", "other.txt": "one\n"})
+    clone: Lore = repo.clone()
+    clone.rmtree("dir")
+    clone.stage(".", scan=True, offline=True)
+    _assert_staged(clone, "dir", "delete")
+
+    repo.write_commit_push("Edit below", {"dir/f.txt": "incoming, longer\n"})
+    with pytest.raises(LocalChanges):
+        clone.sync()
+
+    assert not clone.path_exists("dir"), "the refused sync should leave the directory deleted"
+    _assert_staged(clone, "dir", "delete")
+
+
+@pytest.mark.smoke
+def test_sync_refuses_an_incoming_change_below_a_staged_directory_move(new_lore_repo):
+    """A file the revision edits below the source of a staged directory move refuses the sync."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"src/f.txt": "f\n", "other.txt": "one\n"})
+    clone: Lore = repo.clone()
+    clone.move("src", "dst")
+    clone.file_stage_move("src", "dst", offline=True)
+
+    repo.write_commit_push("Edit below", {"src/f.txt": "incoming, longer\n"})
+    with pytest.raises(LocalChanges):
+        clone.sync()
+
+    with clone.open_file("dst/f.txt") as f:
+        assert f.read() == "f\n", "the refused sync should leave the moved file as it was"
+    assert not clone.path_exists("src")
+    _assert_staged(clone, "dst", "move", "src")
+
+

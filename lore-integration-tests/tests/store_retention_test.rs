@@ -299,6 +299,7 @@ async fn stage(repository: &Path) {
             paths: LoreArray::from_vec(vec![LoreString::from(".")]),
             case_change: 0,
             scan: 1,
+            unchanged: 0,
         },
         None,
     )

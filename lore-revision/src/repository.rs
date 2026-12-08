@@ -4886,6 +4886,7 @@ pub async fn branch_switch(
                     branch_signature,
                     false,
                     false,
+                    None,
                 )
                 .await
                 .forward::<RepositoryError>("Failed to rebase staged anchor")

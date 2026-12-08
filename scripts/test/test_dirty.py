@@ -3294,3 +3294,113 @@ def _dirty_entries(repo: Lore) -> list[tuple[str, str, str]]:
         for entry in get_status_files(repo)
         if entry.get("flagDirty")
     )
+
+
+# ===========================================================================
+# Merge, cherry-pick and revert with files staged as unchanged
+# ===========================================================================
+
+
+def _prepare_unchanged_carry(repo: Lore, operation: str):
+    """Commit a base, leave `unchanged.txt` staged with `--unchanged`, and return the start and
+    abort callables of `operation`, which brings `incoming.txt` in (or takes it out)."""
+    with repo.open_file("unchanged.txt", "w+") as f:
+        f.write("unchanged\n")
+    with repo.open_file("base.txt", "w+") as f:
+        f.write("base\n")
+    repo.stage(scan=True, offline=True)
+    repo.commit("base", offline=True)
+
+    if operation == "revert":
+        with repo.open_file("incoming.txt", "w+") as f:
+            f.write("incoming\n")
+        repo.stage("incoming.txt", offline=True)
+        repo.commit("add incoming", offline=True)
+        source = repo.revision_history(1, offline=True)[0].signature
+    else:
+        repo.branch_create("feature", offline=True)
+        with repo.open_file("incoming.txt", "w+") as f:
+            f.write("incoming\n")
+        repo.stage("incoming.txt", offline=True)
+        repo.commit("add incoming", offline=True)
+        source = repo.revision_history(1, offline=True)[0].signature
+        repo.branch_switch("main", offline=True)
+
+    repo.stage("unchanged.txt", unchanged=True, offline=True)
+
+    if operation == "merge":
+        return (
+            lambda no_commit: repo.branch_merge_start("feature", no_commit=no_commit, offline=True),
+            lambda: repo.branch_merge_abort(offline=True),
+        )
+    if operation == "cherry-pick":
+        return (
+            lambda no_commit: repo.revision_cherry_pick(source, no_commit=no_commit, offline=True),
+            lambda: repo.revision_cherry_pick_abort(offline=True),
+        )
+    return (
+        lambda no_commit: repo.revision_revert(source, no_commit=no_commit, offline=True),
+        lambda: repo.revision_revert_abort(offline=True),
+    )
+
+
+def _assert_staged_unchanged(repo: Lore, path: str, context: str):
+    entry = find_status_entry(get_status_files(repo), path)
+    assert entry is not None, f"{path} should still be tracked {context}"
+    assert entry["flagStaged"] is True and entry["flagUnchanged"] is True, (
+        f"{path} should be staged as unchanged {context}, got {entry}"
+    )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("operation", ["merge", "cherry-pick", "revert"])
+def test_merge_family_keeps_a_file_staged_as_unchanged_through_commit(new_lore_repo, operation):
+    """A file staged with `--unchanged` is tolerated by a merge, cherry-pick or revert, and is
+    staged as unchanged again once the operation commits."""
+    repo: Lore = new_lore_repo()
+    start, _abort = _prepare_unchanged_carry(repo, operation)
+
+    start(False)
+
+    incoming = find_status_entry(get_status_files(repo), "incoming.txt")
+    assert incoming is None or not incoming["flagStaged"], "the operation should have committed"
+    assert os.path.exists(os.path.join(repo.path, "incoming.txt")) == (operation != "revert")
+    _assert_staged_unchanged(repo, "unchanged.txt", f"after the {operation} committed")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("operation", ["merge", "cherry-pick", "revert"])
+def test_merge_family_keeps_a_file_staged_as_unchanged_through_abort(new_lore_repo, operation):
+    """A file staged with `--unchanged` is staged as unchanged again once a merge, cherry-pick or
+    revert left uncommitted is aborted."""
+    repo: Lore = new_lore_repo()
+    start, abort = _prepare_unchanged_carry(repo, operation)
+
+    start(True)
+    abort()
+
+    _assert_staged_unchanged(repo, "unchanged.txt", f"after the {operation} was aborted")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("operation", ["merge", "cherry-pick", "revert"])
+def test_merge_family_refuses_another_staged_change_beside_an_unchanged_file(
+    new_lore_repo, operation
+):
+    """A merge, cherry-pick or revert is refused where a file staged with a change stands beside
+    the one staged as unchanged, and both stay staged."""
+    from error_types import LoreException
+
+    repo: Lore = new_lore_repo()
+    start, _abort = _prepare_unchanged_carry(repo, operation)
+    with repo.open_file("base.txt", "w+") as f:
+        f.write("base, edited\n")
+    repo.stage("base.txt", offline=True)
+
+    with pytest.raises(LoreException) as excinfo:
+        start(False)
+    assert "Cannot merge with staged state" in str(excinfo.value)
+
+    _assert_staged_unchanged(repo, "unchanged.txt", "after the refused operation")
+    entry = find_status_entry(get_status_files(repo), "base.txt")
+    assert entry is not None and entry["flagStaged"] is True and entry["flagUnchanged"] is False

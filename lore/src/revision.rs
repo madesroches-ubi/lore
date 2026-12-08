@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
+use lore_macro::ValidateText;
 use lore_revision::branch::merge::MergeError;
 use lore_revision::commit::CommitError;
 use lore_revision::commit::CommitOptions;
+use lore_revision::commit::CommitUnchanged;
 use lore_revision::find::FindError;
 use lore_revision::find::FindOptions;
 use lore_revision::interface::LoreArray;
@@ -41,6 +43,38 @@ use crate::interface::LoreString;
 use crate::util::convert_user_paths;
 use crate::util::path_messages;
 
+/// What a commit does with the staged files that carry no change.
+/// cbindgen:prefix-with-name
+/// cbindgen:rename-all=ScreamingSnakeCase
+#[repr(C)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Debug,
+    Default,
+    ValidateText,
+    bitcode::Encode,
+    bitcode::Decode,
+    lore_macro::WireSchema,
+)]
+pub enum LoreCommitUnchanged {
+    /// Drop the files from the staged state, and report how many where the commit makes no revision
+    #[default]
+    Release = 0,
+    /// Leave the files staged against the new revision
+    Keep = 1,
+}
+
+impl From<LoreCommitUnchanged> for CommitUnchanged {
+    fn from(value: LoreCommitUnchanged) -> Self {
+        match value {
+            LoreCommitUnchanged::Release => Self::Release,
+            LoreCommitUnchanged::Keep => Self::Keep,
+        }
+    }
+}
+
 /// Arguments for committing staged changes into a new revision.
 #[repr(C)]
 #[derive(
@@ -69,6 +103,9 @@ pub struct LoreRevisionCommitArgs {
     pub layer_paths: LoreArray<LoreString>,
     /// Array of messages corresponding to each layer path (parallel array with `layer_paths`)
     pub layer_messages: LoreArray<LoreString>,
+    /// What to do with the staged files that carry no change: 0 = release them, 1 = keep them
+    /// staged against the new revision
+    pub unchanged: LoreCommitUnchanged,
 }
 
 /// Commits all staged changes to the current branch as a new revision.
@@ -139,6 +176,7 @@ fn commit_local(
                 link_messages,
                 layer,
                 layer_messages,
+                unchanged: args.unchanged.into(),
             };
 
             // Enable upload to remote during commit unless offline or local
@@ -1240,7 +1278,9 @@ fn cherry_pick_abort_local(
         callback,
         args,
         cherry_pick_abort,
-        move |repository, _token, _args| revision::cherry_pick::cherry_pick_abort_boxed(repository),
+        move |repository, token, _args| async move {
+            revision::cherry_pick::cherry_pick_abort_boxed(repository, &token).await
+        },
     )
 }
 
@@ -1557,7 +1597,9 @@ fn revert_abort_local(
         callback,
         args,
         revert_abort,
-        move |repository, _token, _args| revision::revert::revert_abort_boxed(repository),
+        move |repository, token, _args| async move {
+            revision::revert::revert_abort_boxed(repository, &token).await
+        },
     )
 }
 

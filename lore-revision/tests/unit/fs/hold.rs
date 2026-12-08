@@ -380,6 +380,7 @@ async fn a_move_out_of_the_view_stays_in_view() {
                 file_id: None,
                 no_children: false,
                 scan: true,
+                unchanged: false,
             },
         )
         .await
@@ -804,6 +805,7 @@ async fn a_local_edit_in_a_directory_the_target_moves_refuses_the_hold() {
                 file_id: None,
                 no_children: false,
                 scan: true,
+                unchanged: false,
             },
         )
         .await

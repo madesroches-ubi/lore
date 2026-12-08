@@ -68,6 +68,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -200,6 +201,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -311,6 +313,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -376,6 +379,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -407,6 +411,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -499,6 +504,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -604,6 +610,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -713,6 +720,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -854,6 +862,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -956,6 +965,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2104,6 +2114,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2211,6 +2222,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2298,6 +2310,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2358,6 +2371,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2418,6 +2432,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2454,6 +2469,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2526,6 +2542,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2573,6 +2590,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2637,6 +2655,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2673,6 +2692,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -2759,6 +2779,7 @@ mod tests {
                     file_id: None,
                     no_children: false,
                     scan,
+                    unchanged: false,
                 };
 
                 let subdir = path.join("src");
@@ -2886,6 +2907,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3001,6 +3023,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3146,6 +3169,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3260,6 +3284,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3288,6 +3313,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3350,6 +3376,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3399,6 +3426,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3500,6 +3528,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3544,6 +3573,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3655,6 +3685,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -3799,6 +3830,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -5323,6 +5355,7 @@ mod tests {
                 file_id: None,
                 no_children: false,
                 scan: true,
+                unchanged: false,
             },
         )
         .await
@@ -5527,6 +5560,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: false,
+                        unchanged: false,
                     },
                 )
                 .await

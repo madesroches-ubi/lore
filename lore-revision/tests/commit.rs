@@ -94,6 +94,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -105,6 +106,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let signature = commit::commit_boxed(repository.clone(), &write_token, options)
                     .await
@@ -227,6 +229,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -238,6 +241,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let _signature = commit::commit_boxed(repository.clone(), &write_token, options)
                     .await
@@ -362,6 +366,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -373,6 +378,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 commit::commit_boxed(repository.clone(), &write_token, options)
                     .await
@@ -466,6 +472,7 @@ mod tests {
                         file_id: None,
                         no_children: false,
                         scan: true,
+                        unchanged: false,
                     },
                 )
                 .await
@@ -477,6 +484,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let callback: lore_revision::interface::LoreEventCallback = None;
                 let dry_run = Arc::new(ExecutionContext::new_client_with_user_id(
@@ -576,6 +584,7 @@ mod tests {
                     link: None,
                     layer_messages: std::collections::HashMap::new(),
                     layer: None,
+                    unchanged: lore_revision::commit::CommitUnchanged::Release,
                 };
                 let result = commit::commit_boxed(repository.clone(), &write_token, options).await;
                 assert!(result.is_err(), "commit without staged changes should fail");
@@ -652,6 +661,7 @@ mod tests {
                 file_id: None,
                 no_children: false,
                 scan: true,
+                unchanged: false,
             },
         )
         .await

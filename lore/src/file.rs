@@ -494,6 +494,10 @@ pub struct LoreFileStageArgs {
     /// Walk directory paths recursively on the filesystem, as the global `force` argument also
     /// does (no effect on file paths)
     pub scan: u8,
+    /// Stage a file that has no change as a modification with no change, which stays staged
+    /// through a sync and a commit that keeps it. A directory path walks as with `scan`, and
+    /// the ignore file and the view still apply
+    pub unchanged: u8,
 }
 
 /// Stages one or more files for inclusion in the next commit.
@@ -568,6 +572,7 @@ fn stage_local(
                 file_id: None,
                 no_children: false,
                 scan: args.scan != 0,
+                unchanged: args.unchanged != 0,
             };
 
             file::stage::stage(repository, &token, args.paths, options).await
@@ -694,6 +699,7 @@ fn stage_move_local(
                 file_id: None,
                 no_children: false,
                 scan: true,
+                unchanged: false,
             };
 
             file::stage::stage_move(repository, &token, from, to, options).await
