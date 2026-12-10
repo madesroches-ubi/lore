@@ -37,6 +37,78 @@ pub async fn test_store_create() -> Result<
         .await
 }
 
+/// Stores `content` as raw chunks of `chunk_size` bytes and a fragment list naming them,
+/// returning the address of the list: content as a fragmented payload, as it was written under
+/// the old 64 KiB chunking threshold.
+#[allow(dead_code)]
+pub async fn store_as_legacy_chunks(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    context: lore_base::types::Context,
+    content: &[u8],
+    chunk_size: usize,
+) -> lore_base::types::Address {
+    let chunks: Vec<&[u8]> = content.chunks(chunk_size).collect();
+
+    // Store each chunk as a raw fragment
+    let mut refs = Vec::with_capacity(chunks.len());
+    let mut offset: u64 = 0;
+    for chunk in &chunks {
+        let chunk_bytes = bytes::Bytes::copy_from_slice(chunk);
+        let hash = lore_base::types::Hash::hash_buffer(chunk);
+        let address = lore_base::types::Address { hash, context };
+        let fragment = lore_base::types::Fragment {
+            flags: lore_base::types::FragmentFlags::PayloadStoredLocal.bits(),
+            size_payload: chunk.len() as u32,
+            size_content: chunk.len() as u64,
+        };
+        lore_revision::immutable::store_raw(
+            repository.clone(),
+            address,
+            fragment,
+            chunk_bytes,
+            true,
+            false,
+        )
+        .await
+        .expect("Failed to store chunk fragment");
+
+        refs.push(lore_base::types::FragmentReference {
+            hash,
+            offset_content: offset,
+        });
+        offset += chunk.len() as u64;
+    }
+
+    // Serialize the fragment reference list to bytes
+    let list_bytes: Vec<u8> = zerocopy::IntoBytes::as_bytes(refs.as_slice()).to_vec();
+    let list_bytes = bytes::Bytes::from(list_bytes);
+    let list_hash = lore_base::types::Hash::hash_buffer(list_bytes.as_ref());
+
+    // Store the fragment list with PayloadFragmented flag
+    let list_address = lore_base::types::Address {
+        hash: list_hash,
+        context,
+    };
+    let list_fragment = lore_base::types::Fragment {
+        flags: lore_base::types::FragmentFlags::PayloadStoredLocal.bits()
+            | lore_base::types::FragmentFlags::PayloadFragmented.bits(),
+        size_payload: list_bytes.len() as u32,
+        size_content: content.len() as u64,
+    };
+    lore_revision::immutable::store_raw(
+        repository.clone(),
+        list_address,
+        list_fragment,
+        list_bytes,
+        true,
+        false,
+    )
+    .await
+    .expect("Failed to store fragment list");
+
+    list_address
+}
+
 #[allow(dead_code)]
 pub fn default_repository_creation_args(
     immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
