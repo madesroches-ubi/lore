@@ -13048,15 +13048,24 @@ pub async fn collect_fragments(
         let tracker = tracker.clone();
         async move {
             // Safe to filter these directly to only contain not uploaded fragments, we don't
-            // use it as input to any other collection
+            // use it as input to any other collection. The walk only gathers the addresses, so
+            // that one `collect_new_addresses` call bounds the lookups' tasks whatever the number
+            // of files, and content at several paths is looked up once.
             tracker
                 .clone()
-                .time_step(
-                    CollectStep::NewFiles,
-                    collect_new_file_fragments(
-                        repository, state_from, state_to, ROOT_NODE, ROOT_NODE, collection, tracker,
-                    ),
-                )
+                .time_step(CollectStep::NewFiles, async move {
+                    let mut addresses = collect_changed_file_addresses(
+                        repository.clone(),
+                        state_from,
+                        state_to,
+                        ROOT_NODE,
+                        ROOT_NODE,
+                    )
+                    .await?;
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                    collect_new_addresses(repository, &addresses, collection, tracker).await
+                })
                 .await
         }
     });
@@ -13437,19 +13446,18 @@ pub async fn collect_fragments(
     Ok(fragments)
 }
 
-/// The file content under `node_to` in `state_to` that `node_from` in `state_from` does not hold at
-/// the same path.
+/// The addresses of the files under `node_to` in `state_to` that `node_from` in `state_from` does
+/// not hold at the same path, in no particular order: an address appears once for each such path
+/// that holds it.
 ///
 /// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
 /// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
-async fn collect_new_file_fragments(
+async fn collect_changed_file_addresses(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_to: Arc<State>,
     node_from: NodeID,
     node_to: NodeID,
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
     let (from, to) = join!(
         state_from.collect_children_unsorted(
@@ -13472,6 +13480,7 @@ async fn collect_new_file_fragments(
 
     let mut tasks = JoinSet::new();
     let mut failure = None;
+    let mut file_addresses = vec![];
     let mut from_index = 0;
     let cancellation = CancellationCheck::current();
     for to_named_node in to.children {
@@ -13507,34 +13516,22 @@ async fn collect_new_file_fragments(
 
         if !from_node_id.is_valid_node_id() || modified {
             if to_node.is_file() {
-                let repository = to.repository.clone();
-                let address = [to_node.address];
-                let tracker = tracker.clone();
-                lore_spawn!(tasks, async move {
-                    collect_new_addresses(repository, &address, collection, tracker).await
-                });
+                file_addresses.push(to_node.address);
             } else {
-                let repository = to.repository.clone();
-                let state_from = from.state.clone();
-                let state_to = to.state.clone();
-                let tracker = tracker.clone();
-                lore_spawn!(tasks, async move {
-                    collect_new_file_fragments_recurse(
-                        repository,
-                        state_from,
-                        state_to,
+                lore_spawn!(
+                    tasks,
+                    collect_changed_file_addresses_recurse(
+                        to.repository.clone(),
+                        from.state.clone(),
+                        to.state.clone(),
                         from_node_id,
                         to_node_id,
-                        collection,
-                        tracker,
                     )
-                    .await
-                });
+                );
             }
         }
     }
 
-    let mut new_addresses = vec![];
     while let Some(result) = tasks.join_next().await {
         match result
             .internal("Task failure")
@@ -13542,7 +13539,7 @@ async fn collect_new_file_fragments(
             .flatten()
         {
             Ok(mut address) => {
-                new_addresses.append(&mut address);
+                file_addresses.append(&mut address);
             }
             Err(err) => {
                 failure = failure.or(Some(err));
@@ -13555,20 +13552,18 @@ async fn collect_new_file_fragments(
     }
     check_cancelled()?;
 
-    Ok(new_addresses)
+    Ok(file_addresses)
 }
 
-fn collect_new_file_fragments_recurse(
+fn collect_changed_file_addresses_recurse(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_to: Arc<State>,
     node_from: NodeID,
     node_to: NodeID,
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
 ) -> Pin<Box<dyn Future<Output = Result<Vec<Address>, StateError>> + Send + 'static>> {
-    Box::pin(collect_new_file_fragments(
-        repository, state_from, state_to, node_from, node_to, collection, tracker,
+    Box::pin(collect_changed_file_addresses(
+        repository, state_from, state_to, node_from, node_to,
     ))
 }
 
@@ -13716,6 +13711,10 @@ async fn collect_new_revision_metadata_fragments(
 /// The addresses among `addresses`, and among the fragments the lists of them name, that
 /// `collection` keeps. An address the local store holds no entry for is collected alone, unless
 /// [`Collection::Recovery`] finds the remote holds it as a list.
+///
+/// A call keeps at most [`StoreRequestTracker::lookup_tasks`] tasks alive, and each fragment list
+/// it finds is collected by a nested call with a cap of its own: up to the cap squared when every
+/// address is a list of fragments that are not lists themselves.
 async fn collect_new_addresses(
     repository: Arc<RepositoryContext>,
     addresses: &[Address],
@@ -13724,7 +13723,7 @@ async fn collect_new_addresses(
 ) -> Result<Vec<Address>, StateError> {
     let mut new_addresses = Vec::with_capacity(addresses.len());
 
-    const MAX_TASKS: usize = 1000;
+    let max_tasks = tracker.lookup_tasks().get();
     let mut task = JoinSet::new();
     let cancellation = CancellationCheck::current();
     for address in addresses {
@@ -13807,7 +13806,7 @@ async fn collect_new_addresses(
             }
         });
 
-        while task.len() > MAX_TASKS {
+        while task.len() >= max_tasks {
             if let Some(result) = task.join_next().await
                 && let Some(mut address) = result.internal("Task failure")?
             {
