@@ -581,6 +581,19 @@ pub trait Authentication: Send + Sync {
         resource_ids: &[&str],
         correlation_id: &str,
     ) -> Result<AuthorizationToken, ProtocolError>;
+
+    /// Starts an interactive authentication session that a browser on this
+    /// machine completes, polled like [`Self::start_auth_session`]'s. A backend
+    /// without such a flow opens its usual session.
+    async fn start_browser_auth_session(
+        &self,
+        auth_url: &str,
+        client_state: &str,
+        correlation_id: &str,
+    ) -> Result<AuthSession, ProtocolError> {
+        self.start_auth_session(auth_url, client_state, correlation_id)
+            .await
+    }
 }
 
 /// Client-side directory lookup between user IDs and display names.

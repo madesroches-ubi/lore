@@ -74,7 +74,7 @@ pub struct AuthLoginArgs {
     /// Server URL
     #[clap(value_name = "remote-url")]
     remote_url: Option<String>,
-    /// Avoid opening a browser to login
+    /// Log in with a device code instead of opening a browser
     #[clap(long = "no-browser")]
     no_browser: bool,
     /// Keep the stored login instead of logging in again while its session is valid

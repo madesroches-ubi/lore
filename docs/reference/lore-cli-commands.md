@@ -2224,7 +2224,7 @@ Authenticate the CLI
   a value given here is visible to other users in the process table and is kept in the shell history
 * `--auth-url <AUTH_URL>` — Auth service URL with scheme (e.g. `ucs-auth://auth.example.com`). Required when logging in
   with `--token` outside a repository without a remote-url
-* `--no-browser` — Avoid opening a browser to login
+* `--no-browser` — Log in with a device code instead of opening a browser
 * `--reuse-session` — Keep the stored login instead of logging in again while its session is valid
 
 ## `lore auth info`
@@ -2358,7 +2358,7 @@ Authenticate the CLI
   a value given here is visible to other users in the process table and is kept in the shell history
 * `--auth-url <AUTH_URL>` — Auth service URL with scheme (e.g. `ucs-auth://auth.example.com`). Required when logging in
   with `--token` outside a repository without a remote-url
-* `--no-browser` — Avoid opening a browser to login
+* `--no-browser` — Log in with a device code instead of opening a browser
 * `--reuse-session` — Keep the stored login instead of logging in again while its session is valid
 
 ## `lore link`

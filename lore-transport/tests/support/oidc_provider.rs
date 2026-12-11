@@ -134,6 +134,7 @@ pub fn document(issuer: &str, endpoint_base: &str) -> serde_json::Value {
         "device_authorization_endpoint": format!("{endpoint_base}/device"),
         "revocation_endpoint": format!("{endpoint_base}/revoke"),
         "end_session_endpoint": format!("{endpoint_base}/logout"),
+        "authorization_endpoint": format!("{endpoint_base}/authorize"),
     })
 }
 

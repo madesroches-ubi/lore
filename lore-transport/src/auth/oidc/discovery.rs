@@ -35,6 +35,9 @@ pub struct DiscoveryDocument {
     pub revocation_endpoint: Option<String>,
     pub end_session_endpoint: Option<String>,
     pub token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    /// Not held to the rule above: the authorization code grant checks it, so a provider whose
+    /// endpoint breaks it keeps the other grants.
+    pub authorization_endpoint: Option<String>,
 }
 
 /// Why a discovery document was not fetched or not accepted.

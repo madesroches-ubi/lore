@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod authorization_code;
 mod client_credentials;
 mod device;
 mod discovery;

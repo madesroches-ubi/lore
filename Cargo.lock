@@ -2428,6 +2428,7 @@ dependencies = [
  "quinn-proto",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-native-certs",
  "serde",
