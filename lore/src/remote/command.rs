@@ -203,7 +203,6 @@ pub enum LoreCommand {
     ScopeArchive(crate::scope::LoreScopeArchiveArgs),
     FileUnmergeableSet(crate::file::LoreFileUnmergeableSetArgs),
     FileUnmergeableShow(crate::file::LoreFileUnmergeableShowArgs),
-    FileAttributes(crate::file::LoreFileAttributesArgs),
 }
 
 impl LoreCommand {

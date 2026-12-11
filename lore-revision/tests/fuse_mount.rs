@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use lore_base::runtime::LORE_CONTEXT;
 use lore_fuse::skip_without_fuse;
-use lore_revision::attributes::RulePair;
 use lore_revision::fs::fuse::inode::ROOT_INO;
 use lore_revision::fs::fuse::mount_manager::StopHook;
 use lore_revision::fs::fuse::mount_manager::StopStep;
@@ -33,7 +32,6 @@ use lore_revision::global::external_dir::setting::Setting;
 use lore_revision::instance::InstanceId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::repository::DOT_LORE;
-use lore_revision::repository::DOT_LOREATTRIBUTES;
 use lore_revision::repository::DOT_LOREIGNORE;
 use lore_revision::repository::DOT_URC;
 use lore_revision::repository::DOT_URCIGNORE;
@@ -49,7 +47,6 @@ use lore_revision::repository::load_repository_config_from_dot_dir;
 use lore_revision::revision::sync::SyncOptions;
 use lore_revision::shared_store::get_shared_store_path_for_repo;
 use lore_revision::state::State;
-use lore_revision::util::path::RelativePath;
 use lore_storage::local::store_lock::StoreLock;
 
 #[path = "support/fuse_service.rs"]

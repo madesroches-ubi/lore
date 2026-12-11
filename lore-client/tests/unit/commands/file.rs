@@ -5,9 +5,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use lore::interface::Hash;
-use lore::interface::LoreArray;
-use lore::interface::LoreFileAttribute;
-use lore::interface::LoreFileAttributesEventData;
 use lore::interface::LoreFileAuditEventData;
 use lore::interface::LoreFileAuditOutcome;
 use lore::interface::LoreMetadata;
@@ -17,7 +14,6 @@ use lore::interface::Partition;
 use lore::interface::metadata;
 use lore_client::commands::file::AuditAttribution;
 use lore_client::commands::file::FileAuditArgs;
-use lore_client::commands::file::attributes_lines;
 use lore_client::commands::file::audit_args;
 use lore_client::commands::file::audit_attribution;
 use lore_client::commands::file::audit_date;
@@ -644,88 +640,4 @@ fn the_two_spellings_of_the_setting_cannot_both_be_given() {
     ]);
 
     assert!(result.is_err(), "expected the two flags to conflict");
-}
-
-fn attribute(staged: bool, key: &str, set: bool, line: u32, pattern: &str) -> LoreFileAttribute {
-    LoreFileAttribute {
-        staged: u8::from(staged),
-        key: LoreString::from(key),
-        set: u8::from(set),
-        line,
-        pattern: LoreString::from(pattern),
-    }
-}
-
-fn attributes_event(
-    path: &str,
-    current_rules: bool,
-    staged_rules: bool,
-    attributes: Vec<LoreFileAttribute>,
-) -> LoreFileAttributesEventData {
-    LoreFileAttributesEventData {
-        path: LoreString::from(path),
-        directory: 0,
-        excluded: 0,
-        lockable: u8::from(
-            attributes
-                .iter()
-                .any(|attribute| attribute.set != 0 && attribute.key.as_str() == "lockable"),
-        ),
-        current_rules: u8::from(current_rules),
-        staged_rules: u8::from(staged_rules),
-        attributes: LoreArray::from_vec(attributes),
-    }
-}
-
-#[test]
-fn attributes_lines_show_each_side_with_the_line_that_decided_it() {
-    let event = attributes_event(
-        "Maps/a.uasset",
-        true,
-        true,
-        vec![
-            attribute(false, "lockable", true, 1, "*.uasset"),
-            attribute(false, "colour", false, 4, "/Maps/"),
-            attribute(true, "lockable", false, 2, "/Maps/a.uasset"),
-        ],
-    );
-    assert_eq!(
-        attributes_lines(&event),
-        [
-            "Maps/a.uasset:",
-            "  lockable: yes",
-            "  current:",
-            "    lockable (line 1: *.uasset)",
-            "    -colour (line 4: /Maps/)",
-            "  staged:",
-            "    -lockable (line 2: /Maps/a.uasset)",
-        ]
-    );
-}
-
-#[test]
-fn attributes_lines_tell_a_missing_file_from_a_path_nothing_matches() {
-    let event = attributes_event("plain.txt", true, false, Vec::new());
-    assert_eq!(
-        attributes_lines(&event),
-        [
-            "plain.txt:",
-            "  lockable: no",
-            "  current: no attribute set",
-            "  staged: no .loreattributes",
-        ]
-    );
-}
-
-#[test]
-fn attributes_lines_report_an_excluded_path_without_attributes() {
-    let mut event = attributes_event("vendor/a.uasset", true, true, Vec::new());
-    event.excluded = 1;
-    let lines = attributes_lines(&event);
-    assert_eq!(
-        lines.len(),
-        2,
-        "the path and the one line that excludes it: {lines:?}"
-    );
-    assert_eq!(lines[0], "vendor/a.uasset:");
 }

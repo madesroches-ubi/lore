@@ -2016,8 +2016,6 @@ pub const CONFIG: &str = "config.toml";
 pub const SERVICE: &str = "service";
 pub const DOT_URCIGNORE: &str = ".urcignore";
 pub const DOT_LOREIGNORE: &str = ".loreignore";
-/// The committed file at the repository root that sets attributes, such as `lockable`, on paths.
-pub const DOT_LOREATTRIBUTES: &str = ".loreattributes";
 /// The instance's own ignore rules, in its Lore directory. They only exclude, and are never
 /// committed.
 pub const INSTANCE_IGNORE: &str = "ignore";

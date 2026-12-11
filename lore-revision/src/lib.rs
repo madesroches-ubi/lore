@@ -11,7 +11,6 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub mod anchor;
-pub mod attributes;
 pub mod auth;
 pub mod branch;
 pub mod change;

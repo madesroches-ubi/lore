@@ -6,7 +6,6 @@
 //! second time in test mode. A test that needs a process of its own goes in a
 //! separate `tests/*.rs` file instead.
 
-mod attributes;
 mod auth;
 mod branch;
 /// The operations, model and racers of the branch races, shared with the exhaustive races of
