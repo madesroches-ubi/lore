@@ -275,7 +275,6 @@ const EVENT_TAGS: &[(&str, i64)] = &[
     ("LORE_EVENT_BRANCH_SCOPE", 260),
     ("LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED", 261),
     ("LORE_EVENT_FILE_UNMERGEABLE", 262),
-    ("LORE_EVENT_FILE_ATTRIBUTES", 263),
 ];
 
 /// The text of a file of the workspace, at `path` from the workspace root.

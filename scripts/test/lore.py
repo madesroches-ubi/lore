@@ -1799,13 +1799,6 @@ class Lore:
             **kwargs,
         )
 
-    def file_attributes(
-        self,
-        paths: str | list[str] | Path | list[Path],
-        **kwargs: Unpack[GlobalOptions],
-    ):
-        return self.run(["file", "attributes"] + self._fix_paths(paths), **kwargs)
-
     def file_history(
         self,
         path: str | None = None,

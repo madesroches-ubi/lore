@@ -133,7 +133,3 @@ syscalls
 [Tt]iering
 worktree
 worktrees
-lockability
-unmergeability
-unmergeable
-unsets

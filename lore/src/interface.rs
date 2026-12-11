@@ -72,8 +72,6 @@ pub type LoreFileResetProgressEventData =
 pub type LoreFileResetCountData = lore_revision::file::reset::LoreFileResetCountData;
 pub type LoreFileUnstageCountData = lore_revision::file::unstage::LoreFileUnstageCountData;
 pub type LoreFileAuditEventData = lore_revision::file::audit::LoreFileAuditEventData;
-pub type LoreFileAttributesEventData = lore_revision::file::attributes::LoreFileAttributesEventData;
-pub type LoreFileAttribute = lore_revision::file::attributes::LoreFileAttribute;
 pub type LoreScopeEventData = lore_revision::scope::remote::LoreScopeEventData;
 pub type LoreBranchScopeEventData = lore_revision::branch::scope_report::LoreBranchScopeEventData;
 pub type LoreFileAuditOutcome = lore_revision::file::audit::LoreFileAuditOutcome;
@@ -3688,75 +3686,6 @@ pub extern "C" fn lore_file_dump(
 pub extern "C" fn lore_file_dump_async(
     globals: &LoreGlobalArgs,
     args: &LoreFileDumpArgs,
-    callback: LoreEventCallbackConfig,
-) {
-    run_asynchronously(globals, args, callback, dispatch_command);
-}
-
-pub type LoreFileAttributesArgs = crate::file::LoreFileAttributesArgs;
-
-/// Report the attributes the repository's root `.loreattributes` sets on each path, with the line
-/// that decided each. The current revision's `.loreattributes` and the working tree's, where it is
-/// staged, are reported apart. A path inside a link or a layer is reported excluded, with no
-/// attributes.
-///
-/// This call does not take a cancel yet.
-///
-/// # Events
-///
-/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
-///
-/// ## Standard Events
-///
-/// These events are emitted by all interface functions:
-///
-/// | Tag | Data Type | Description |
-/// |-----|-----------|-------------|
-/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
-/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
-///
-/// ## File Events
-///
-/// | Tag | Data Type | Description |
-/// |-----|-----------|-------------|
-/// | `LORE_EVENT_FILE_ATTRIBUTES` | `lore_file_attributes_event_data_t` | Emitted for each path with its attributes and the lines that decided them |
-#[unsafe(no_mangle)]
-pub extern "C" fn lore_file_attributes(
-    globals: &LoreGlobalArgs,
-    args: &LoreFileAttributesArgs,
-    callback: LoreEventCallbackConfig,
-) -> i32 {
-    run_synchronously(globals, args, callback, run_command)
-}
-
-/// Asynchronous version of `lore_file_attributes`.
-///
-/// This call does not take a cancel yet.
-///
-/// # Events
-///
-/// Events are delivered via the callback as `lore_event_t`. Use the `tag` field to identify the event type.
-///
-/// ## Standard Events
-///
-/// These events are emitted by all interface functions:
-///
-/// | Tag | Data Type | Description |
-/// |-----|-----------|-------------|
-/// | `LORE_EVENT_LOG` | `lore_log_event_data_t` | Diagnostic messages throughout execution |
-/// | `LORE_EVENT_COMPLETE` | `lore_complete_event_data_t` | Always emitted at the end; `status` is `0` on success or the error code on failure |
-/// | `LORE_EVENT_END` | `lore_end_event_data_t` | Always emitted after `COMPLETE` to signal callback termination |
-///
-/// ## File Events
-///
-/// | Tag | Data Type | Description |
-/// |-----|-----------|-------------|
-/// | `LORE_EVENT_FILE_ATTRIBUTES` | `lore_file_attributes_event_data_t` | Emitted for each path with its attributes and the lines that decided them |
-#[unsafe(no_mangle)]
-pub extern "C" fn lore_file_attributes_async(
-    globals: &LoreGlobalArgs,
-    args: &LoreFileAttributesArgs,
     callback: LoreEventCallbackConfig,
 ) {
     run_asynchronously(globals, args, callback, dispatch_command);

@@ -1304,23 +1304,6 @@ pub async fn mount_intermediate_at(
         .await
         .expect("Serializing the linked tree failed");
 
-    mount_link_at(repository, mount, linked_id, revision, staged).await;
-}
-
-/// Mounts at `mount` in `repository`'s staged tree a link to the repository `linked_id` at
-/// `revision`, which the store need not hold. The tree is stored as staged on the revision the
-/// instance is on.
-#[allow(dead_code)]
-pub async fn mount_link_at(
-    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
-    mount: &str,
-    linked_id: lore_revision::lore::RepositoryId,
-    revision: lore_base::types::Hash,
-    staged: bool,
-) {
-    let token = repository
-        .try_write_token()
-        .expect("The repository was opened for writing");
     let tree = next_tree(repository).await;
     let (directory, name) = mount.rsplit_once('/').unwrap_or(("", mount));
     let directory = tree
