@@ -532,7 +532,13 @@ def test_an_expired_login_is_refreshed_without_interaction(oidc_env, make_repo):
     seed_and_commit(repo)
     repo.push()
 
-    expected = {"grant_type": REFRESH_TOKEN_GRANT, "client_id": provider.client_id}
+    # The server advertises default scopes, so each refresh asks for the
+    # login's scope.
+    expected = {
+        "grant_type": REFRESH_TOKEN_GRANT,
+        "client_id": provider.client_id,
+        "scope": "openid offline_access",
+    }
     assert refreshes(provider) == [
         {**expected, "refresh_token": first},
         {**expected, "refresh_token": second},

@@ -67,9 +67,9 @@ async fn refresh(
         .await
 }
 
-/// RFC 6749 §6 for a public client: the grant, the refresh token and the client ID, and no
-/// scope, so the provider grants the login's. The answer carries the new access token and the
-/// rotated refresh token.
+/// RFC 6749 §6 for a public client: the grant, the refresh token, the client ID, and the
+/// scope of an interactive login, since the server advertises default scopes. The answer
+/// carries the new access token and the rotated refresh token.
 #[tokio::test]
 async fn the_refresh_token_is_traded_for_a_new_token_and_its_successor() {
     let provider = provider(token_response).await;
@@ -85,7 +85,11 @@ async fn the_refresh_token_is_traded_for_a_new_token_and_its_successor() {
         Some(REFRESH_TOKEN)
     );
     assert_eq!(form.get("client_id").map(String::as_str), Some(CLIENT_ID));
-    assert_eq!(form.len(), 3, "{form:?}");
+    assert_eq!(
+        form.get("scope").map(String::as_str),
+        Some("openid offline_access")
+    );
+    assert_eq!(form.len(), 4, "{form:?}");
     assert!(requests[0].header("authorization").is_none());
 
     assert_eq!(
@@ -96,6 +100,26 @@ async fn the_refresh_token_is_traded_for_a_new_token_and_its_successor() {
     assert_eq!(authn.lifetime_ms, Some(300_000));
     assert_eq!(authn.refresh_token.as_deref(), Some("refresh-2"));
     assert_eq!(authn.scope.as_deref(), Some("openid offline_access"));
+}
+
+/// Without default scopes from the server, no scope is sent (§6), so the provider grants the
+/// login's whatever grant made it.
+#[tokio::test]
+async fn no_scope_is_sent_without_default_scopes() {
+    let provider = provider(token_response).await;
+    let oidc = Oidc {
+        scopes: Vec::new(),
+        ..oidc(&provider.issuer)
+    };
+
+    OidcAuthentication::new(oidc)
+        .refresh_authentication(&oidc::endpoint(&provider.issuer), REFRESH_TOKEN, "corr")
+        .await
+        .expect("the refresh succeeds");
+
+    let form = provider.requests_to("/token")[0].form();
+    assert_eq!(form.get("scope"), None, "{form:?}");
+    assert_eq!(form.len(), 3, "{form:?}");
 }
 
 fn now_ms() -> u64 {
@@ -165,6 +189,17 @@ async fn a_refused_refresh_token_is_not_authenticated() {
     let refused = refresh(&provider)
         .await
         .expect_err("the refresh token is refused");
+
+    assert!(refused.is_not_authenticated(), "{refused}");
+}
+
+/// `invalid_scope` refuses a scope the login was never granted, so only a new login, which asks
+/// for it, helps.
+#[tokio::test]
+async fn a_refused_scope_is_not_authenticated() {
+    let provider = provider(|_| refusal("invalid_scope")).await;
+
+    let refused = refresh(&provider).await.expect_err("the scope is refused");
 
     assert!(refused.is_not_authenticated(), "{refused}");
 }
