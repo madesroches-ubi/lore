@@ -116,7 +116,7 @@ pub struct Oidc {
     pub issuer: String,
     /// The public client ID presented to the provider.
     pub client_id: String,
-    /// Default scopes to request at an interactive (device) login, and on a refresh. Empty leaves the choice to the client.
+    /// Default scopes to request at an interactive login, in a browser or with a device code, and on a refresh. Empty leaves the choice to the client.
     pub scopes: Vec<String>,
     /// Whether a client takes the OIDC path by default rather than `auth_url`.
     pub preferred: bool,

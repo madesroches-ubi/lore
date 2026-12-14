@@ -43,6 +43,7 @@ use crate::event;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_info;
+use crate::lore_warn;
 
 #[error_set]
 pub enum LoginError {
@@ -298,11 +299,12 @@ pub fn with_client_credentials_boxed<'a>(
 
 /// Authenticates interactively via a browser-based login flow.
 ///
-/// Connects to the remote URL's auth endpoint, starts an auth session, and
-/// either opens the login URL in a browser or emits it as an
-/// [`LoreEvent::AuthUrl`] event when `no_browser` is set. The event is also
-/// emitted, browser or not, when the session has a code for the user to
-/// enter or confirm. Polls the auth
+/// Connects to the remote URL's auth endpoint, starts an auth session, emits
+/// its login URL as an [`LoreEvent::AuthUrl`] event, with the code when the
+/// session has one for the user to enter or confirm, and opens the URL in a
+/// browser unless `no_browser` is set. Without `no_browser`, the session is
+/// one a browser on this machine completes where the backend offers one, as
+/// [`open_session`] describes. Polls the auth
 /// service at the cadence the session sets until the user approves the
 /// login, reporting each wait as a [`LoreEvent::AuthPending`] event, and
 /// fails when the session ends without one.
@@ -368,28 +370,29 @@ pub async fn interactive(
     // already expired.
     lore_debug!("Authenticating using {auth_url}");
     let started = Instant::now();
-    let session = auth_impl
-        .start_auth_session(&auth_url, &client_state, &correlation_id)
-        .await
-        .forward::<InteractiveLoginError>("starting auth session")?;
+    let session = open_session(
+        &*auth_impl,
+        &auth_url,
+        &client_state,
+        &correlation_id,
+        no_browser,
+        |url| open::that(url),
+    )
+    .await
+    .forward::<InteractiveLoginError>("starting auth session")?;
 
     // Neither the session code, which redeems the approval, nor the login
     // URL, which may embed the user code, goes to the log.
     lore_debug!("Login session opened, valid for {:?}", session.expires_in);
 
-    if !no_browser {
-        open::that(session.login_url.as_str()).internal("opening authentication URL")?;
-    }
-    // The URL goes to the caller when no browser opens it, and the code
-    // whenever there is one: the page may ask the user to confirm it (RFC
-    // 8628 §3.3.1), and only the caller can show it.
-    if no_browser || !session.user_code.is_empty() {
-        event::LoreEvent::AuthUrl(LoreAuthUrlEventData {
-            url: (&session.login_url).into(),
-            user_code: (&session.user_code).into(),
-        })
-        .send();
-    }
+    // The URL always goes to the caller, for when the browser does not
+    // open, with the code whenever there is one: the page may ask the user
+    // to confirm it (RFC 8628 §3.3.1), and only the caller can show it.
+    event::LoreEvent::AuthUrl(LoreAuthUrlEventData {
+        url: (&session.login_url).into(),
+        user_code: (&session.user_code).into(),
+    })
+    .send();
 
     // 3. Poll at the session's cadence until approved, denied or expired
     let authn = poll_interactive_session(
@@ -539,4 +542,41 @@ async fn poll_interactive_session(
         }
         sleep(interval).await;
     }
+}
+
+/// Opens the interactive login's session. With `no_browser`, it is the
+/// backend's usual session, and nothing is opened. Otherwise it is the session
+/// a browser on this machine completes where the backend offers one, opened
+/// with `open`. A browser that fails to open does not fail the login: a
+/// session with a code to show is kept, since the user can enter the code from
+/// another machine, and one without a code, which only a browser here can
+/// complete, is replaced by the usual session.
+#[lore_macro::test_pub]
+async fn open_session(
+    auth: &dyn Authentication,
+    auth_url: &str,
+    client_state: &str,
+    correlation_id: &str,
+    no_browser: bool,
+    open: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Result<AuthSession, ProtocolError> {
+    if no_browser {
+        return auth
+            .start_auth_session(auth_url, client_state, correlation_id)
+            .await;
+    }
+    let session = auth
+        .start_browser_auth_session(auth_url, client_state, correlation_id)
+        .await?;
+    let Err(error) = open(&session.login_url) else {
+        return Ok(session);
+    };
+    // The kind only: the error can name the launcher's command line, which
+    // holds the URL and its `state`.
+    lore_warn!("Could not open a browser for the login: {}", error.kind());
+    if !session.user_code.is_empty() {
+        return Ok(session);
+    }
+    auth.start_auth_session(auth_url, client_state, correlation_id)
+        .await
 }

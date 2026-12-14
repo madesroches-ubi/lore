@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //! Authentication against an `OpenID` Connect provider.
 
+pub mod authorization_code;
 pub mod client_credentials;
 pub mod device;
 pub mod discovery;
@@ -238,7 +239,9 @@ pub fn issuer(endpoint: &str) -> &str {
 /// server names. Bound to that advertisement at selection, since the endpoint string alone
 /// names the issuer and not the client.
 ///
-/// The interactive login is the device authorization grant (RFC 8628), a login with an
+/// The interactive login is the authorization code grant with PKCE (RFC 6749 §4.1, RFC 7636)
+/// where it may open a browser and the provider advertises an authorization endpoint, else
+/// the device authorization grant (RFC 8628), a login with an
 /// external credential the token exchange (RFC 8693), a login as a registered confidential
 /// client the client credentials grant (RFC 6749 §4.4), a new access token for a login the
 /// refresh token grant (RFC 6749 §6), and authorization for a partition the token exchange
@@ -323,6 +326,9 @@ impl Authentication for OidcAuthentication {
         _correlation_id: &str,
     ) -> Result<AuthSessionPoll, ProtocolError> {
         let document = self.discover(auth_url).await?;
+        if authorization_code::is_session(session_code) {
+            return authorization_code::poll(&self.oidc, &document, session_code).await;
+        }
         device::poll(&self.oidc, &document, session_code).await
     }
 
@@ -403,5 +409,26 @@ impl Authentication for OidcAuthentication {
             exchange::Target::Resources(resource_ids.iter().map(|id| id.to_string()).collect())
         });
         self.authorize(auth_url, authn_token, target).await
+    }
+
+    /// The authorization code grant when the provider advertises an authorization endpoint
+    /// and the loopback listener binds, else the device grant.
+    async fn start_browser_auth_session(
+        &self,
+        auth_url: &str,
+        client_state: &str,
+        correlation_id: &str,
+    ) -> Result<AuthSession, ProtocolError> {
+        let document = self.discover(auth_url).await?;
+        if document.authorization_endpoint.is_some() {
+            match authorization_code::authorize(&self.oidc, &document) {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    lore_warn!("OIDC browser login unavailable, using the device grant: {error}");
+                }
+            }
+        }
+        self.start_auth_session(auth_url, client_state, correlation_id)
+            .await
     }
 }
