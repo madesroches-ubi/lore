@@ -4,7 +4,7 @@
 the file is refused until the first user pushes and the second syncs."""
 
 import pytest
-from error_types import LoreException
+from error_types import BRANCH_ADVANCED, LoreException
 from lore_server import allocate_free_port, generate_server_config, lore_local_server
 
 from lore import Lore
@@ -47,8 +47,9 @@ def test_staging_an_unmergeable_file_takes_its_lock(
 
     # Bob can't stage the file while Alice holds it, and the failure leaves no lock of his.
     bob.write_files({"a.bin": "three"})
-    with pytest.raises(LoreException):
+    with pytest.raises(LoreException) as refused:
         bob.stage("a.bin", identity="bob")
+    assert refused.value.returncode not in (None, 0, BRANCH_ADVANCED)
     assert alice.lock_status("a.bin", identity="bob")[0].owner == "alice"
 
     # The push releases Alice's lock.
@@ -57,8 +58,9 @@ def test_staging_an_unmergeable_file_takes_its_lock(
     assert not alice.lock_status("a.bin", identity="alice")
 
     # Bob is behind the branch on the file, so his stage is refused until he syncs.
-    with pytest.raises(LoreException):
+    with pytest.raises(LoreException) as refused:
         bob.stage("a.bin", identity="bob")
+    assert refused.value.returncode == BRANCH_ADVANCED
     assert not bob.lock_status("a.bin", identity="bob")
     bob.sync(reset=True, identity="bob")
     bob.write_files({"a.bin": "three"})
@@ -102,3 +104,59 @@ def test_a_link_pin_bump_replacing_a_file_with_a_directory_pushes_and_locks_noth
     assert parent.branch_info().local_latest == parent.branch_info().remote_latest
     held = [lock.file for lock in parent.lock_query(identity="alice")]
     assert not [file for file in held if "vendor" in file], held
+
+
+@pytest.mark.smoke
+def test_a_push_with_nothing_to_publish_still_sweeps(
+    new_lore_repo, unsigned_identity_remote_url
+):
+    """A lock taken by hand on a file that isn't staged is freed by the next push of the
+    branch, even where the push has nothing to publish."""
+    alice: Lore = new_lore_repo(
+        "StageLocksSweepEmpty", remote_url=unsigned_identity_remote_url
+    )
+    alice.write_commit_push(None, {"a.bin": "one"})
+    alice.repository_metadata_set(["unmergeable", "bin"], identity="alice")
+
+    assert len(alice.lock_acquire("a.bin", identity="alice").acquired) == 1
+    assert alice.lock_status("a.bin", identity="alice")[0].owner == "alice"
+
+    alice.push(identity="alice")
+
+    assert not alice.lock_status("a.bin", identity="alice")
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("force", [False, True])
+def test_an_online_restore_frees_the_locks_of_the_files_it_discards(
+    new_lore_repo, unsigned_identity_remote_url, force
+):
+    """A restore pushes a revision to the current branch, and that push sweeps: the staged
+    file it discards is freed at once, with or without `--force`."""
+    alice: Lore = new_lore_repo(
+        f"StageLocksRestore{force}", remote_url=unsigned_identity_remote_url
+    )
+    alice.write_commit_push(None, {"a.bin": "one", "b.bin": "one", "c.bin": "one"})
+    alice.repository_metadata_set(["unmergeable", "bin"], identity="alice")
+    first = alice.branch_info().local_latest
+    alice.write_files({"a.bin": "two"})
+    alice.stage("a.bin", identity="alice")
+    alice.commit(identity="alice")
+    alice.push(identity="alice")
+    if force:
+        # An unpushed commit on top of the head, which the restore discards with `--force`.
+        alice.write_files({"c.bin": "local"})
+        alice.stage("c.bin", identity="alice")
+        alice.commit(identity="alice")
+        assert alice.lock_status("c.bin", identity="alice")[0].owner == "alice"
+    alice.sync(first, identity="alice", force=force)
+
+    alice.write_files({"b.bin": "edited"})
+    alice.stage("b.bin", identity="alice")
+    assert alice.lock_status("b.bin", identity="alice")[0].owner == "alice"
+
+    alice.revision_restore("Restore", force=force, identity="alice")
+
+    assert not alice.lock_status("b.bin", identity="alice")
+    if force:
+        assert not alice.lock_status("c.bin", identity="alice")

@@ -4,7 +4,7 @@
 
 import os
 import pytest
-from error_types import INVALID_ARGUMENTS, ImproperArgumentsError, LoreException
+from error_types import INVALID_ARGUMENTS, NOT_CONNECTED, ImproperArgumentsError, LoreException
 from lore_parsers import parse_jsonl, parse_status_json
 
 from lore import Lore
@@ -115,15 +115,15 @@ def test_a_path_the_staged_revision_lacks_is_refused(new_lore_repo):
 
 @pytest.mark.smoke
 def test_an_offline_decision_that_needs_a_lock_is_refused_and_changes_nothing(new_lore_repo):
-    """`set` offline on a file whose change takes its lock is refused with a message that names the
-    file, and `show` and `status` are as they were."""
+    """`set` offline on a file whose change takes its lock is refused as not connected, and `show`
+    and `status` are as they were."""
     repo: Lore = new_lore_repo()
     repo.write_commit_push("Initial commit", {"a.txt": "a\n"})
     before_status = repo.status(json=True, offline=True)
 
     with pytest.raises(LoreException) as refused:
         repo.file_unmergeable("set", ["a.txt"], offline=True)
-    assert "a.txt is unmergeable, and taking its lock needs the server" in str(refused.value)
+    assert refused.value.returncode == NOT_CONNECTED
 
     assert _shown(repo, ["a.txt"], offline=True) == {"a.txt": (False, "neither")}
     assert repo.status(json=True, offline=True) == before_status

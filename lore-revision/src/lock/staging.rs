@@ -4,8 +4,10 @@
 //!
 //! Staging a lockable file takes its lock: [`store_staged_anchor_locked`] stores a staged anchor
 //! after taking the locks of what the staged state holds, so no file is staged without its lock.
-//! The lock is released when the work is pushed or abandoned: a [`Release`] reads which of the
-//! candidate paths the caller holds, before the change is persisted, and frees them after it.
+//! A lock is freed by reset and unstage, which abandon a file at once (a [`Release`] reads which of
+//! the candidate paths the caller holds, before the change is persisted, and frees them after it),
+//! and by a push, whose sweep ([`sweep_after_push`]) frees the caller's locks on the branch whose
+//! file is no longer pending in the instance.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -44,6 +46,7 @@ use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
+use crate::runtime::check_cancelled;
 use crate::state::State;
 use crate::state::StateError;
 use crate::state::staged_carry::IncomingChange;
@@ -303,7 +306,7 @@ impl TouchedNodes {
     }
 
     /// Records that the command changed the directory `id` and everything below it, of the state
-    /// of the state `repository` reads.
+    /// `repository` reads.
     pub fn subtree(&self, repository: &RepositoryContext, id: NodeID) {
         self.record(repository, Touched::Subtree(id));
     }
@@ -695,32 +698,38 @@ pub fn owned_by_caller(owner: &str, identity: &str) -> bool {
 /// The locks the caller holds on a set of paths, read from the lock service and not yet released.
 #[derive(Debug, Default)]
 pub struct HeldLocks {
-    resources: Vec<lock::LockResource>,
+    /// The locks, each with the owner the read found.
+    locks: Vec<LockData>,
+    /// The one owner the read kept the locks of, where it was made for that owner alone
+    /// ([`held_by_owner`]); `None` where it kept the caller's ([`owned_by_caller`]).
+    owner: Option<String>,
+    /// The caller's identity at the read ([`caller_identity`]).
+    identity: String,
 }
 
 impl HeldLocks {
     /// Whether the caller holds none of the paths' locks.
     pub fn is_empty(&self) -> bool {
-        self.resources.is_empty()
+        self.locks.is_empty()
     }
 
     /// How many locks the caller holds.
     pub fn len(&self) -> usize {
-        self.resources.len()
+        self.locks.len()
     }
 
     /// Drops the locks on the paths `keep` names, which are compared ignoring case.
     pub fn retain_unless(&mut self, keep: &std::collections::HashSet<String>) {
-        self.resources
-            .retain(|resource| !keep.contains(&resource.description.to_lowercase()));
+        self.locks
+            .retain(|lock| !keep.contains(&lock.resource.description.to_lowercase()));
     }
 
     /// The paths whose lock the caller holds, sorted.
     pub fn paths(&self) -> Vec<String> {
         let mut paths = self
-            .resources
+            .locks
             .iter()
-            .map(|resource| resource.description.clone())
+            .map(|lock| lock.resource.description.clone())
             .collect::<Vec<_>>();
         paths.sort();
         paths
@@ -728,13 +737,56 @@ impl HeldLocks {
 
     /// Releases the locks. A batch whose unlock fails, which on some stores happens where one of
     /// its locks vanished or changed owner since it was read, is read again and sent once more with
-    /// the locks the caller still holds. Answers the paths released. Releases nothing under a dry
-    /// run.
+    /// the locks the caller still holds (those of the owner the read was made for, where it was
+    /// made for one). Answers the paths released. Releases nothing under a dry run.
+    ///
+    /// The caller's locks recorded as [`UNKNOWN_OWNER`], where its identity is another, go in
+    /// batches of their own, since a server that trusts unsigned identities may refuse to free
+    /// them: their refusal doesn't keep the identity's locks. Both are sent whatever the other's
+    /// outcome, and the first failure is returned.
     pub async fn release(
         self,
         repository: &Arc<RepositoryContext>,
     ) -> Result<Vec<String>, ReleaseError> {
-        if self.resources.is_empty() || execution_context().globals().dry_run() {
+        if self.owner.is_some() || self.identity == UNKNOWN_OWNER {
+            return self.release_with(repository, true).await;
+        }
+        let (unknown, own): (Vec<_>, Vec<_>) = self
+            .locks
+            .into_iter()
+            .partition(|lock| lock.owner == UNKNOWN_OWNER);
+        let owned_by = |locks, owner: &str| Self {
+            locks,
+            owner: Some(owner.to_string()),
+            identity: self.identity.clone(),
+        };
+        let unknown = owned_by(unknown, UNKNOWN_OWNER);
+        let own = owned_by(own, &self.identity)
+            .release_with(repository, true)
+            .await;
+        let unknown = unknown.release_with(repository, true).await;
+        let mut released = own?;
+        released.extend(unknown?);
+        released.sort();
+        Ok(released)
+    }
+
+    /// [`Self::release`] that sends each batch once, with no status read and no retry, and returns
+    /// the first error without logging it as one: for locks a server may refuse to free, whose
+    /// refusal the caller expects.
+    pub async fn release_quietly(
+        self,
+        repository: &Arc<RepositoryContext>,
+    ) -> Result<Vec<String>, ReleaseError> {
+        self.release_with(repository, false).await
+    }
+
+    async fn release_with(
+        self,
+        repository: &Arc<RepositoryContext>,
+        retry_failed: bool,
+    ) -> Result<Vec<String>, ReleaseError> {
+        if self.locks.is_empty() || execution_context().globals().dry_run() {
             return Ok(Vec::new());
         }
         let remote = repository
@@ -743,13 +795,17 @@ impl HeldLocks {
             .forward::<ReleaseError>("Unable to release lock while offline")?;
         let identity = caller_identity(&remote).await;
         let size = lock_batch_size(&remote.environment);
-        let total = self.resources.len().div_ceil(size);
+        let total = self.locks.len().div_ceil(size);
 
         let mut batches: JoinSet<Result<Vec<lock::LockResource>, ReleaseError>> = JoinSet::new();
-        for batch in self.resources.chunks(size) {
-            let batch = batch.to_vec();
+        for batch in self.locks.chunks(size) {
+            let batch = batch
+                .iter()
+                .map(|lock| lock.resource.clone())
+                .collect::<Vec<_>>();
             let remote = remote.clone();
             let identity = identity.clone();
+            let owner = self.owner.clone();
             let repository_id = repository.id;
             lore_spawn!(batches, async move {
                 let service = remote
@@ -760,6 +816,9 @@ impl HeldLocks {
                     })?;
                 match service.unlock(&batch).await {
                     Ok(released) => Ok(released),
+                    Err(error) if !retry_failed => {
+                        Err(error).forward::<ReleaseError>("Failed to release the lock")
+                    }
                     Err(error) => {
                         lore_debug!("Unlocking a batch failed, reading it again: {error}");
                         let still_held = service
@@ -767,7 +826,10 @@ impl HeldLocks {
                             .await
                             .forward::<ReleaseError>("Failed to fetch lock status")?
                             .into_iter()
-                            .filter(|lock| owned_by_caller(&lock.owner, &identity))
+                            .filter(|lock| match &owner {
+                                Some(owner) => lock.owner == *owner,
+                                None => owned_by_caller(&lock.owner, &identity),
+                            })
                             .map(|lock| lock.resource)
                             .collect::<Vec<_>>();
                         if still_held.is_empty() {
@@ -792,12 +854,14 @@ impl HeldLocks {
             }
         }
         task_error?;
-        let (released, succeeded, first_error) = fold_batch_results(results, self.resources.len());
+        let (released, succeeded, first_error) = fold_batch_results(results, self.locks.len());
         if succeeded < total {
-            lore_error!(
-                "Failed to lock-release {} batch(es) out of {total}",
-                total - succeeded
-            );
+            if retry_failed {
+                lore_error!(
+                    "Failed to lock-release {} batch(es) out of {total}",
+                    total - succeeded
+                );
+            }
             return Err(
                 first_error.unwrap_or_else(|| ReleaseError::internal("Failed to release the lock"))
             );
@@ -823,16 +887,30 @@ pub async fn held_by_caller(
     branch: BranchId,
     paths: &[RelativePath],
 ) -> Result<HeldLocks, ReleaseError> {
-    held_by_caller_naming(repository, branch, paths, paths.first()).await
+    held_by_caller_naming(repository, branch, paths, paths.first(), None).await
+}
+
+/// [`held_by_caller`] for the locks `owner` holds exactly, whoever the caller is: a lock another
+/// owner took, or one a tokenless caller took again as [`UNKNOWN_OWNER`], is left out. The sweep
+/// after a push reads the locks it queried for an owner so.
+pub async fn held_by_owner(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    paths: &[RelativePath],
+    owner: &str,
+) -> Result<HeldLocks, ReleaseError> {
+    held_by_caller_naming(repository, branch, paths, paths.first(), Some(owner)).await
 }
 
 /// [`held_by_caller`], where an unusable remote is reported against `named`, the path that needs
-/// its lock, rather than the first of `paths`.
+/// its lock, rather than the first of `paths`, and where `owner`, if given, is the only owner whose
+/// locks are kept in place of the caller's.
 async fn held_by_caller_naming(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     paths: &[RelativePath],
     named: Option<&RelativePath>,
+    owner: Option<&str>,
 ) -> Result<HeldLocks, ReleaseError> {
     let resources = paths
         .iter()
@@ -898,11 +976,15 @@ async fn held_by_caller_naming(
         );
     }
     Ok(HeldLocks {
-        resources: locks
+        locks: locks
             .into_iter()
-            .filter(|lock| owned_by_caller(&lock.owner, &identity))
-            .map(|lock| lock.resource)
+            .filter(|lock| match owner {
+                Some(owner) => lock.owner == owner,
+                None => owned_by_caller(&lock.owner, &identity),
+            })
             .collect(),
+        owner: owner.map(str::to_string),
+        identity,
     })
 }
 
@@ -954,6 +1036,8 @@ struct NeedsLock {
     repository: Arc<RepositoryContext>,
     extensions: ExtensionList,
     local: bool,
+    /// [`holds_no_locks`], read once, since offline it reads the repository config.
+    holds_no_locks: bool,
 }
 
 impl NeedsLock {
@@ -964,6 +1048,7 @@ impl NeedsLock {
             repository: repository.clone(),
             extensions: ExtensionList::Unread,
             local: execution_context().globals().offline_or_local(),
+            holds_no_locks: holds_no_locks(repository),
         }
     }
 
@@ -980,7 +1065,7 @@ impl NeedsLock {
         path: &RelativePath,
         sides: &[Option<&Node>],
     ) -> Result<bool, StateError> {
-        if holds_no_locks(&self.repository) {
+        if self.holds_no_locks {
             return Ok(false);
         }
         let mut unavailable = false;
@@ -1038,8 +1123,8 @@ fn list_unavailable(path: &RelativePath) -> StateError {
 }
 
 /// Whether the remote latest revision of the branch changed any of `paths` since the revision the
-/// workspace is on, so that the content staged for them is stale. Skipped for a remote latest the
-/// workspace is ahead of, or one that a pending merge brings in already.
+/// instance is on, so that the content staged for them is stale. Skipped for a remote latest the
+/// instance is ahead of, or one that a pending merge brings in already.
 async fn stale_paths(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
@@ -1064,7 +1149,9 @@ async fn stale_paths(
     if !staged.parent_other().is_zero() {
         sources.push(staged.parent_other());
     }
-    if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await
+    if let Some(carry) = crate::merge_carry::load(repository.clone())
+        .await
+        .forward_any::<AcquireError>("reading the pending merge carry")?
         && !carry.parent_other.is_zero()
     {
         sources.push(carry.parent_other);
@@ -1077,7 +1164,7 @@ async fn stale_paths(
             crate::history::find_branch_point(repository.clone(), latest, *source)
                 .await
                 .forward_any::<AcquireError>(
-                    "comparing the remote latest revision with the workspace",
+                    "comparing the remote latest revision with the instance",
                 )?;
         if remote_history.is_empty() {
             return Ok(None);
@@ -1088,9 +1175,7 @@ async fn stale_paths(
     } else {
         crate::history::find_branch_point(repository.clone(), latest, current_revision)
             .await
-            .forward_any::<AcquireError>(
-                "comparing the remote latest revision with the workspace",
-            )?
+            .forward_any::<AcquireError>("comparing the remote latest revision with the instance")?
     };
     let ancestor = State::deserialize(repository.clone(), ancestor)
         .await
@@ -1120,7 +1205,7 @@ async fn stale_paths(
 /// they are, and a file it holds is asked for again without effect. The stage fails where another
 /// owner holds a lock, where the lock service can't be reached, where a file left to the extension
 /// list can't be told because the list can't be read, and where the remote branch changed a locked
-/// file after the revision the workspace is on, which is `BranchAdvanced`; the locks it newly took
+/// file after the revision the instance is on, which is `BranchAdvanced`; the locks it newly took
 /// are released again then. A dry run takes none. Answers `None` where nothing is locked.
 pub async fn take_stage_locks(
     repository: &Arc<RepositoryContext>,
@@ -1154,7 +1239,7 @@ pub async fn take_stage_locks(
     lock_files(repository, &staged, (current_revision, branch), &changed).await
 }
 
-/// Locks the unmergeable files of `files`, which change from the revision the workspace is on to
+/// Locks the unmergeable files of `files`, which change from the revision the instance is on to
 /// `staged`, as [`take_stage_locks`] describes.
 async fn lock_files(
     repository: &Arc<RepositoryContext>,
@@ -1177,7 +1262,7 @@ async fn lock_files(
         Ok(Some(path)) => {
             locks.release(repository).await;
             lore_info!(
-                "{} changed on the remote branch after the revision the workspace is on",
+                "{} changed on the remote branch after the revision the instance is on",
                 path.as_str()
             );
             Err(BranchAdvanced.into())
@@ -1533,9 +1618,10 @@ pub async fn changed_files(
     Ok(paths)
 }
 
-/// The locks a command releases once its change is persisted: those the caller holds on its
-/// candidate paths, read before the change, so that a lock service that can't be reached fails the
-/// command before it changes anything.
+/// The locks a command frees once its change is persisted: those the caller holds on its
+/// candidate paths. A reset or an unstage reads them before the change, so that a lock service that
+/// can't be reached fails the command before it changes anything; the sweep after a push reads
+/// them after it, and a failure is only a warning ([`sweep_after_push`]).
 #[derive(Debug, Default)]
 pub struct Release {
     held: HeldLocks,
@@ -1548,32 +1634,14 @@ impl Release {
     }
 
     /// Drops the locks on the files the repository still holds as staged, dirty or carried by a
-    /// pending merge once the change has landed, which the release leaves alone. Reads the
-    /// repository's anchors as they stand.
-    pub async fn retain_unpending(
-        &mut self,
-        repository: &Arc<RepositoryContext>,
-    ) -> Result<(), StateError> {
-        self.retain_unpending_in(repository, None).await
-    }
-
-    /// [`Self::retain_unpending`] for a release whose every held path is at or below `roots`, or is
-    /// one where `single_node` is set, which lists only what is at or below them
-    /// ([`pending_files_under`]).
+    /// pending merge, which the release leaves alone. Every held path is at or below `roots`, or
+    /// is one where `single_node` is set: only what is at or below them is listed
+    /// ([`pending_files_under`]). Reads the repository's anchors as they stand.
     pub async fn retain_unpending_under(
         &mut self,
         repository: &Arc<RepositoryContext>,
         roots: &[RelativePath],
         single_node: bool,
-    ) -> Result<(), StateError> {
-        self.retain_unpending_in(repository, Some((roots, single_node)))
-            .await
-    }
-
-    async fn retain_unpending_in(
-        &mut self,
-        repository: &Arc<RepositoryContext>,
-        scope: Option<(&[RelativePath], bool)>,
     ) -> Result<(), StateError> {
         if self.held.is_empty() {
             return Ok(());
@@ -1581,23 +1649,13 @@ impl Release {
         let (current, staged, _) =
             State::deserialize_current_and_staged(repository.clone()).await?;
         let staged = staged.unwrap_or_else(|| current.clone());
-        let pending = match scope {
-            None => {
-                let mut pending = pending_files(repository, &current, &staged).await?;
-                pending.extend(carried_unchanged(repository).await);
-                pending
-            }
-            Some((roots, single_node)) => {
-                let mut pending =
-                    pending_files_under(repository, &current, &staged, roots, single_node).await?;
-                pending.extend(under_roots(
-                    carried_unchanged(repository).await,
-                    roots,
-                    single_node,
-                ));
-                pending
-            }
-        };
+        let mut pending =
+            pending_files_under(repository, &current, &staged, roots, single_node).await?;
+        pending.extend(under_roots(
+            carried_unchanged(repository).await?,
+            roots,
+            single_node,
+        ));
         let mut pending = pending
             .into_iter()
             .map(|path| path.as_lowercase_str().to_string())
@@ -1624,27 +1682,11 @@ impl Release {
         self.held.paths()
     }
 
-    /// Reads which of `candidates` the caller holds on `branch`, as the first step of a release.
-    /// Does nothing, and reaches no server, for no candidate or where no candidate is unmergeable
-    /// on either side ([`NeedsLock`]), which works offline.
-    pub async fn prepare(
-        repository: &Arc<RepositoryContext>,
-        branch: BranchId,
-        candidates: Vec<RelativePath>,
-    ) -> Result<Self, ReleaseError> {
-        let candidates = dedup(candidates);
-        if candidates.is_empty() || execution_context().globals().dry_run() {
-            return Ok(Self::default());
-        }
-        let Some(needing) = first_needing_lock(repository, &candidates).await? else {
-            return Ok(Self::default());
-        };
-        let held = held_by_caller_naming(repository, branch, &candidates, Some(&needing)).await?;
-        Ok(Self { held })
-    }
-
-    /// [`Self::prepare`] for candidates an unpushed local commit may keep, which stay unlocked: the
-    /// unpushed changes are read only once a candidate needs its lock.
+    /// Reads which of `candidates` the caller holds on `branch`, as the first step of a release,
+    /// for candidates an unpushed local commit may keep, which stay unlocked: the unpushed changes
+    /// are read only once a candidate needs its lock. Does nothing, and reaches no server, for no
+    /// candidate or where no candidate is unmergeable on either side ([`NeedsLock`]), which works
+    /// offline.
     pub async fn prepare_keeping_unpushed(
         repository: &Arc<RepositoryContext>,
         branch: BranchId,
@@ -1667,30 +1709,9 @@ impl Release {
         let Some(needing) = first_needing_lock(repository, &candidates).await? else {
             return Ok(Self::default());
         };
-        let held = held_by_caller_naming(repository, branch, &candidates, Some(&needing)).await?;
+        let held =
+            held_by_caller_naming(repository, branch, &candidates, Some(&needing), None).await?;
         Ok(Self { held })
-    }
-
-    /// Reads which of the locks on every file the workspace holds as staged, dirty or carried by a
-    /// pending merge on `branch` the caller holds, for a command that discards the staged state:
-    /// a forced or reset sync, a restore, a forced or reset branch switch. A file an unpushed
-    /// local commit changes keeps its lock.
-    pub async fn prepare_discarded(
-        repository: &Arc<RepositoryContext>,
-        branch: BranchId,
-    ) -> Result<Self, ReleaseError> {
-        if execution_context().globals().dry_run() {
-            return Ok(Self::default());
-        }
-        let (current, staged, _) = State::deserialize_current_and_staged(repository.clone())
-            .await
-            .forward_any::<ReleaseError>("reading the revisions")?;
-        let staged = staged.unwrap_or_else(|| current.clone());
-        let mut pending = pending_files(repository, &current, &staged)
-            .await
-            .forward_any::<ReleaseError>("listing the staged files")?;
-        pending.extend(carried_unchanged(repository).await);
-        Self::prepare_keeping_unpushed(repository, branch, pending).await
     }
 
     /// Frees the locks. A failure is a warning, since the change it follows has landed.
@@ -1700,13 +1721,33 @@ impl Release {
         }
         let count = self.held.len();
         match self.held.release(repository).await {
-            Ok(_) => lore_info!("Released {count} lock(s)"),
+            Ok(paths) => log_released(&paths),
             Err(error) => lore_warn!(
                 "The change landed, but releasing its {count} lock(s) failed; `lore lock release` \
                  frees them: {error}"
             ),
         }
     }
+
+    /// [`Self::apply`] for locks a server may refuse to free, such as those it records as
+    /// [`UNKNOWN_OWNER`] where it trusts unsigned identities: the batches are sent once, and a
+    /// failure is logged at debug level.
+    pub async fn apply_quietly(self, repository: &Arc<RepositoryContext>) {
+        if self.held.is_empty() {
+            return;
+        }
+        let count = self.held.len();
+        match self.held.release_quietly(repository).await {
+            Ok(paths) => log_released(&paths),
+            Err(error) => lore_debug!("Releasing {count} lock(s) failed: {error}"),
+        }
+    }
+}
+
+/// Reports how many locks a release freed, and their paths at debug level.
+fn log_released(paths: &[String]) {
+    lore_info!("Released {} lock(s)", paths.len());
+    lore_debug!("Released the locks of: {}", paths.join(", "));
 }
 
 /// `paths` without a repeat, as spelled: a case-only rename holds a lock on each spelling.
@@ -2254,11 +2295,45 @@ async fn dirty_files_under(
 
 /// The paths the pending merge carry stages again as unchanged files, which are neither staged nor
 /// dirty until the merge is committed or aborted yet still hold their locks.
-pub async fn carried_unchanged(repository: &Arc<RepositoryContext>) -> Vec<RelativePath> {
-    match crate::merge_carry::load(repository.clone()).await {
-        Ok(Some(carry)) => crate::merge_carry::staged_unchanged_paths(&carry),
-        _ => Vec::new(),
-    }
+pub async fn carried_unchanged(
+    repository: &Arc<RepositoryContext>,
+) -> Result<Vec<RelativePath>, StateError> {
+    let carry = crate::merge_carry::load(repository.clone())
+        .await
+        .forward_any::<StateError>("reading the pending merge carry")?;
+    Ok(carry.map_or_else(Vec::new, |carry| {
+        crate::merge_carry::staged_unchanged_paths(&carry)
+    }))
+}
+
+/// Reads which of the locks on the files a reset or an unstage of `roots` abandons the caller
+/// holds, before the command changes anything: the files staged or dirty at or below a path, and
+/// those a pending merge carry stages again as unchanged, minus those an unpushed local commit
+/// changes. Returns the release and the carried paths.
+pub async fn prepare_abandoned_release(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    (current, staged): (&Arc<State>, &Arc<State>),
+    roots: &[RelativePath],
+    single_node: bool,
+) -> Result<(Release, Vec<RelativePath>), ReleaseError> {
+    let mut candidates = if execution_context().globals().dry_run() || holds_no_locks(repository) {
+        Vec::new()
+    } else {
+        pending_files_under(repository, current, staged, roots, single_node)
+            .await
+            .forward_any::<ReleaseError>("listing the staged files")?
+    };
+    let carried = under_roots(
+        carried_unchanged(repository)
+            .await
+            .forward_any::<ReleaseError>("listing the files the pending merge carries")?,
+        roots,
+        single_node,
+    );
+    candidates.extend(carried.iter().cloned());
+    let release = Release::prepare_keeping_unpushed(repository, branch, candidates).await?;
+    Ok((release, carried))
 }
 
 /// The paths of `paths` at or below one of `roots`, or equal to one where `single_node` is set.
@@ -2349,105 +2424,133 @@ pub async fn acquire_incoming(
     Ok(Some(StageLocks { branch, taken }))
 }
 
-/// The files `staged` removes from their place against `current`: those a staged path deletes or
-/// moves away, the files below a directory included.
-pub(crate) async fn removed_files(
-    repository: &Arc<RepositoryContext>,
-    current: &Arc<State>,
-    staged: &[crate::state::staged_carry::StagedPath],
-) -> Result<Vec<RelativePath>, StateError> {
-    let mut paths = Vec::new();
-    for staged_path in staged {
-        let source = match &staged_path.kind {
-            StagedKind::Delete => &staged_path.path,
-            StagedKind::Move { from } => from,
-            _ => continue,
-        };
-        for (file, _) in files_at_or_below(repository, current, source).await? {
-            paths.push(file);
-        }
-    }
-    Ok(paths)
+/// Whether the sweep after a push of `branch` runs: the repository has a working tree, and the
+/// instance is on `branch`. A push of another branch, and a push with no instance, can't tell what
+/// is pending in the instance.
+#[lore_macro::test_pub]
+async fn sweeps_branch(repository: &Arc<RepositoryContext>, branch: BranchId) -> bool {
+    repository.require_path().is_ok()
+        && crate::instance::load_current_anchor(repository)
+            .await
+            .is_ok_and(|(_, current)| current == branch)
 }
 
-/// Releases, after a push, the locks the caller holds on the files the revisions `accepted` the
-/// remote took on `branch` change, each against its first parent, and on `extra`, the files other
-/// work made abandoned or published. A file that is still staged, dirty or carried by a pending
-/// merge in the workspace, which is checked only where the workspace is on `branch`, keeps its
-/// lock.
+/// Frees, after a push of `branch`, the locks the caller holds on `branch` whose file is no longer
+/// pending in the instance: not staged, not dirty, not carried by a pending merge, and not changed
+/// by a revision still unpushed. Runs only where the instance is on `branch` ([`sweeps_branch`]).
 ///
-/// The files are the union over the revisions, so a file changed in one and changed back in a
-/// later one is released. A failure is a warning: the push has landed, and `lore lock release`
-/// frees what is left.
-pub async fn release_pushed(
-    repository: &Arc<RepositoryContext>,
-    branch: BranchId,
-    accepted: &[Hash],
-    extra: Vec<RelativePath>,
-) {
-    if (accepted.is_empty() && extra.is_empty()) || execution_context().globals().dry_run() {
+/// The sweep catches the locks the push published, the files a sync, a switch, a restore or a
+/// commit dropped, and any lock that leaked. A failure is a warning: the push has ended, whether it
+/// landed or not, and `lore lock release` frees what is left. A cancelled call sweeps nothing:
+/// the next push does.
+pub async fn sweep_after_push(repository: &Arc<RepositoryContext>, branch: BranchId) {
+    if execution_context().globals().dry_run()
+        || check_cancelled().is_err()
+        || !sweeps_branch(repository, branch).await
+    {
         return;
     }
-    if let Err(error) = release_pushed_inner(repository, branch, accepted, extra).await {
+    if let Err(error) = sweep_after_push_inner(repository, branch).await {
         lore_warn!(
-            "The push landed, but releasing the locks of the files it published failed; `lore lock \
-             release` frees them: {error}"
+            "The push ended, but freeing the locks the instance no longer holds failed; \
+             `lore lock release` frees them: {error}"
         );
     }
 }
 
-async fn release_pushed_inner(
+/// [`sweep_after_push`] that returns the failure: the locks of the caller's identity, then those
+/// recorded as [`UNKNOWN_OWNER`] where the identity is another, each as a [`Release`] of its own
+/// since a server may refuse to free the latter and a failed batch frees nothing in it. A failure
+/// of the first doesn't skip the second, and the first is returned.
+#[lore_macro::test_pub]
+async fn sweep_after_push_inner(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
-    accepted: &[Hash],
-    extra: Vec<RelativePath>,
 ) -> Result<(), ReleaseError> {
-    let mut paths: HashMap<String, RelativePath> = HashMap::new();
-    for revision in accepted {
-        let state = State::deserialize(repository.clone(), *revision)
-            .await
-            .forward_any::<ReleaseError>("reading a pushed revision")?;
-        for path in changed_files(repository, state.parent_self(), *revision)
-            .await
-            .forward_any::<ReleaseError>("listing the files a pushed revision changes")?
-        {
-            paths.insert(path.as_str().to_string(), path);
-        }
-    }
-    for path in extra {
-        paths.insert(path.as_str().to_string(), path);
-    }
-    if paths.is_empty() {
+    if holds_no_locks(repository) {
         return Ok(());
     }
-    // A workspace on the pushed branch keeps the locks of what it still has staged, dirty or
-    // carried.
-    if repository.require_path().is_ok()
-        && let Ok((_, workspace_branch)) = crate::instance::load_current_anchor(repository).await
-        && workspace_branch == branch
-    {
-        let (current, staged, _) = State::deserialize_current_and_staged(repository.clone())
-            .await
-            .forward_any::<ReleaseError>("reading the workspace")?;
-        let staged = staged.unwrap_or_else(|| current.clone());
-        let mut pending = pending_files(repository, &current, &staged)
-            .await
-            .forward_any::<ReleaseError>("listing the staged files")?;
-        pending.extend(carried_unchanged(repository).await);
-        for path in pending {
-            paths.remove(path.as_str());
-        }
+    let remote = repository
+        .remote()
+        .await
+        .forward::<ReleaseError>("Unable to read the locks while offline")?;
+    let identity = caller_identity(&remote).await;
+    let mut unpushed = None;
+    let mut outcome = sweep_owner(repository, branch, &identity, &mut unpushed, false).await;
+    if identity != UNKNOWN_OWNER {
+        let unknown = sweep_owner(repository, branch, UNKNOWN_OWNER, &mut unpushed, true).await;
+        outcome = outcome.and(unknown);
     }
-    let paths = paths.into_values().collect::<Vec<_>>();
-    if paths.is_empty() {
+    outcome
+}
+
+/// Frees the locks `owner` holds on `branch` whose file is no longer pending, where `quietly`
+/// logs a refusal at debug level ([`Release::apply_quietly`]). `unpushed` is read once for the
+/// sweep, where an owner holds a lock.
+async fn sweep_owner(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    owner: &str,
+    unpushed: &mut Option<UnpushedChanges>,
+    quietly: bool,
+) -> Result<(), ReleaseError> {
+    let remote = repository
+        .remote()
+        .await
+        .forward::<ReleaseError>("Unable to read the locks while offline")?;
+    let listed = remote
+        .lock(repository.id)
+        .await
+        .forward_with::<ReleaseError, _>(|| {
+            format!("Failed to connect to remote {}", remote.remote_url())
+        })?
+        .query(Some(branch), Some(owner), None)
+        .await
+        .forward::<ReleaseError>("Failed to query the locks the caller holds")?;
+    if listed.is_empty() {
         return Ok(());
     }
-    let held = held_by_caller(repository, branch, &paths).await?;
-    if held.is_empty() {
+    if unpushed.is_none() {
+        *unpushed = Some(
+            UnpushedChanges::load(repository, branch)
+                .await
+                .forward_any::<ReleaseError>("reading the unpushed changes of the branch")?,
+        );
+    }
+    let Some(unpushed) = unpushed.as_ref() else {
+        return Ok(());
+    };
+    let candidates = dedup(
+        listed
+            .iter()
+            .filter_map(|lock| {
+                RelativePath::new_from_initial_path(lock.resource.description.as_str()).ok()
+            })
+            .filter(|path| !unpushed.keeps(path))
+            .collect(),
+    );
+    if candidates.is_empty() {
         return Ok(());
     }
-    let count = held.len();
-    held.release(repository).await?;
-    lore_info!("Released {count} lock(s)");
+    // The owner index is eventually consistent: a lock it lists may be gone, or someone else's now,
+    // and a batch naming one frees nothing, so what is held is read from the locks themselves.
+    let mut release = Release {
+        held: held_by_owner(repository, branch, &candidates, owner).await?,
+    };
+    let held = release
+        .held
+        .paths()
+        .iter()
+        .filter_map(|path| RelativePath::new_from_initial_path(path).ok())
+        .collect::<Vec<_>>();
+    release
+        .retain_unpending_under(repository, &held, true)
+        .await
+        .forward_any::<ReleaseError>("listing the files still pending")?;
+    if quietly {
+        release.apply_quietly(repository).await;
+    } else {
+        release.apply(repository).await;
+    }
     Ok(())
 }

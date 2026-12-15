@@ -8,6 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_revision::branch;
@@ -16,8 +17,10 @@ use lore_revision::commit::CommitUnchanged;
 use lore_revision::file::unmergeable::LoreUnmergeableDecision;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
-use lore_revision::lock::staging::Release;
-use lore_revision::lock::staging::release_pushed;
+use lore_revision::lock::staging::UNKNOWN_OWNER;
+use lore_revision::lock::staging::sweep_after_push;
+use lore_revision::lock::staging::sweep_after_push_inner;
+use lore_revision::lock::staging::sweeps_branch;
 use lore_revision::repository::CONFIG;
 use lore_revision::repository::DOT_LORE;
 use lore_revision::repository::RepositoryContext;
@@ -27,6 +30,8 @@ use lore_transport::ProtocolError;
 
 use super::held::CALLER;
 use super::held::FakeLocks;
+use super::held::locking_repository;
+use super::held::resource;
 use super::staging::committed_locking_repository;
 use super::staging::connect_locks;
 use super::staging::held;
@@ -41,7 +46,7 @@ use crate::helper::test_file_write;
 use crate::refusal::RefusingRevision;
 use crate::refusal::reopened;
 
-/// The revision the workspace is on and its branch.
+/// The revision the instance is on and its branch.
 async fn anchor(repository: &Arc<RepositoryContext>) -> (Hash, BranchId) {
     lore_revision::instance::load_current_anchor_boxed(repository)
         .await
@@ -147,8 +152,8 @@ async fn an_offline_stage_of_an_unmergeable_file_fails_and_stages_nothing() {
     .await;
 }
 
-/// A push releases the locks of the files it published and keeps those the workspace still holds
-/// staged.
+/// The sweep after a push frees the locks of the files the push published and keeps those the
+/// instance still holds staged.
 #[tokio::test]
 async fn a_push_releases_the_published_files_and_keeps_the_staged_ones() {
     crate::helper::in_execution(async {
@@ -159,20 +164,20 @@ async fn a_push_releases_the_published_files_and_keeps_the_staged_ones() {
         test_file_write(&root.join("b.bin"), b"b");
         stage_paths(&repository, &root, &["a.bin", "b.bin"], true, false).await;
         commit(&repository).await;
-        let (revision, branch_id) = anchor(&repository).await;
+        let (_, branch_id) = anchor(&repository).await;
         test_file_write(&root.join("a.bin"), b"a2");
         stage_paths(&repository, &root, &["a.bin"], true, false).await;
         assert_eq!(held(&locks), names(&["a.bin", "b.bin"]));
+        mark_pushed(&repository).await;
 
-        release_pushed(&repository, branch_id, &[revision], Vec::new()).await;
+        sweep_after_push(&repository, branch_id).await;
 
         assert_eq!(held(&locks), names(&["a.bin"]));
     })
     .await;
 }
 
-/// A case-only rename holds a lock on each spelling, and its push releases both.
-#[allow(clippy::disallowed_methods)] // A test fixture in its own temporary directory.
+/// A case-only rename holds a lock on each spelling, and the sweep after its push frees both.
 #[tokio::test]
 async fn a_push_releases_both_spellings_of_a_case_only_rename() {
     crate::helper::in_execution(async {
@@ -181,64 +186,39 @@ async fn a_push_releases_both_spellings_of_a_case_only_rename() {
         let root = tempdir.to_path_buf();
         let (_, branch_id) = anchor(&repository).await;
         std::fs::rename(root.join("A.bin"), root.join("a.bin")).expect("rename");
-        lore_revision::file::stage::stage_move(
-            repository.clone(),
-            repository
-                .try_write_token()
-                .expect("The repository was opened for writing"),
-            root.join("A.bin").to_string_lossy().into_owned(),
-            root.join("a.bin").to_string_lossy().into_owned(),
-            lore_revision::stage::StageOptions {
-                case_change: lore_revision::stage::StageCaseChange::Rename,
-                scan: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("Stage move failed");
+        stage_case_rename(&repository, &root).await;
         assert_eq!(held(&locks), names(&["A.bin", "a.bin"]));
         commit(&repository).await;
-        let (revision, _) = anchor(&repository).await;
+        mark_pushed(&repository).await;
 
-        release_pushed(&repository, branch_id, &[revision], Vec::new()).await;
-
-        assert!(held(&locks).is_empty());
-    })
-    .await;
-}
-
-/// A push releases the extra paths it is given, with the files its revisions changed.
-#[tokio::test]
-async fn a_push_releases_the_extra_paths_it_is_given() {
-    crate::helper::in_execution(async {
-        let locks = Arc::new(FakeLocks::default());
-        let (repository, tempdir, _remote) = locking_instance(locks.clone()).await;
-        let root = tempdir.to_path_buf();
-        test_file_write(&root.join("a.bin"), b"a");
-        stage_paths(&repository, &root, &["a.bin"], true, false).await;
-        commit(&repository).await;
-        test_file_write(&root.join("b.bin"), b"b");
-        stage_paths(&repository, &root, &["b.bin"], true, false).await;
-        commit(&repository).await;
-        let (revision, branch_id) = anchor(&repository).await;
-        assert_eq!(held(&locks), names(&["a.bin", "b.bin"]));
-
-        // The revision changes only b.bin: a.bin is released as an extra path.
-        release_pushed(
-            &repository,
-            branch_id,
-            &[revision],
-            vec![relative_path("a.bin")],
-        )
-        .await;
+        sweep_after_push(&repository, branch_id).await;
 
         assert!(held(&locks).is_empty());
     })
     .await;
 }
 
-/// A file an unpushed commit changes keeps its lock where a command discards its staged work, and
-/// gives it up once the commit counts as pushed.
+/// Stages the rename of `A.bin` to `a.bin`, already made in the working tree.
+async fn stage_case_rename(repository: &Arc<RepositoryContext>, root: &Path) {
+    lore_revision::file::stage::stage_move(
+        repository.clone(),
+        repository
+            .try_write_token()
+            .expect("The repository was opened for writing"),
+        root.join("A.bin").to_string_lossy().into_owned(),
+        root.join("a.bin").to_string_lossy().into_owned(),
+        lore_revision::stage::StageOptions {
+            case_change: lore_revision::stage::StageCaseChange::Rename,
+            scan: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Stage move failed");
+}
+
+/// A file an unpushed commit changes keeps its lock through the sweep, which frees it once the
+/// commit counts as pushed.
 #[tokio::test]
 async fn the_unpushed_commit_guard_keeps_the_lock_until_the_push() {
     crate::helper::in_execution(async {
@@ -248,20 +228,270 @@ async fn the_unpushed_commit_guard_keeps_the_lock_until_the_push() {
         test_file_write(&root.join("a.bin"), b"a");
         stage_paths(&repository, &root, &["a.bin"], true, false).await;
         commit(&repository).await;
-        test_file_write(&root.join("a.bin"), b"a2");
-        stage_paths(&repository, &root, &["a.bin"], true, false).await;
         let (_, branch_id) = anchor(&repository).await;
 
-        let guarded = Release::prepare_discarded(&repository, branch_id)
-            .await
-            .expect("preparing the release");
-        assert!(guarded.is_empty(), "the commit isn't pushed");
+        sweep_after_push(&repository, branch_id).await;
+        assert_eq!(held(&locks), names(&["a.bin"]), "the commit isn't pushed");
 
         mark_pushed(&repository).await;
-        let freed = Release::prepare_discarded(&repository, branch_id)
+        sweep_after_push(&repository, branch_id).await;
+        assert!(held(&locks).is_empty());
+    })
+    .await;
+}
+
+/// Holds `path`'s lock on `branch` for the caller, as `lore lock acquire` takes it.
+fn hold_by_hand(locks: &FakeLocks, branch: BranchId, path: &str) {
+    locks.hold(resource(branch, path), CALLER);
+}
+
+/// A staged case-only rename keeps the lock of both spellings through the sweep, and a lock taken
+/// by hand on a file that isn't pending is freed.
+#[tokio::test]
+async fn the_sweep_keeps_the_locks_of_a_staged_case_only_rename() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, tempdir) =
+            committed_without_locks(&locks, &[("A.bin", b"a"), ("free.bin", b"f")]).await;
+        let root = tempdir.to_path_buf();
+        let (_, branch_id) = anchor(&repository).await;
+        std::fs::rename(root.join("A.bin"), root.join("a.bin")).expect("rename");
+        stage_case_rename(&repository, &root).await;
+        hold_by_hand(&locks, branch_id, "free.bin");
+        assert_eq!(held(&locks), names(&["A.bin", "a.bin", "free.bin"]));
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(held(&locks), names(&["A.bin", "a.bin"]));
+    })
+    .await;
+}
+
+/// A staged move keeps the lock of its source and of its destination through the sweep.
+#[tokio::test]
+async fn the_sweep_keeps_the_locks_of_a_staged_move() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, tempdir) =
+            committed_without_locks(&locks, &[("m.bin", b"m"), ("free.bin", b"f")]).await;
+        let root = tempdir.to_path_buf();
+        let (_, branch_id) = anchor(&repository).await;
+        stage_move(&repository, &root, "m.bin", "n.bin").await;
+        hold_by_hand(&locks, branch_id, "free.bin");
+        assert_eq!(held(&locks), names(&["free.bin", "m.bin", "n.bin"]));
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(held(&locks), names(&["m.bin", "n.bin"]));
+    })
+    .await;
+}
+
+/// A staged delete keeps its lock through the sweep.
+#[tokio::test]
+async fn the_sweep_keeps_the_lock_of_a_staged_delete() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, tempdir) =
+            committed_without_locks(&locks, &[("d.bin", b"d"), ("free.bin", b"f")]).await;
+        let root = tempdir.to_path_buf();
+        let (_, branch_id) = anchor(&repository).await;
+        std::fs::remove_file(root.join("d.bin")).expect("deleting the file");
+        stage_paths(&repository, &root, &["d.bin"], true, false).await;
+        hold_by_hand(&locks, branch_id, "free.bin");
+        assert_eq!(held(&locks), names(&["d.bin", "free.bin"]));
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(held(&locks), names(&["d.bin"]));
+    })
+    .await;
+}
+
+/// A dirty file below a directory that isn't dirty keeps its lock through the sweep, as does a
+/// carried unchanged file, and a never-pending file below the same directory is freed.
+#[tokio::test]
+async fn the_sweep_keeps_the_locks_of_a_dirty_and_of_a_carried_file() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, tempdir) = committed_without_locks(
+            &locks,
+            &[("dir/a.bin", b"a"), ("dir/free.bin", b"f"), ("c.bin", b"c")],
+        )
+        .await;
+        let root = tempdir.to_path_buf();
+        let (revision, branch_id) = anchor(&repository).await;
+        test_file_write(&root.join("dir/a.bin"), b"a2");
+        lore_revision::file::dirty::dirty(
+            repository.clone(),
+            path_arguments(&root, &["dir/a.bin"]),
+        )
+        .await
+        .expect("Dirty failed");
+        lore_revision::merge_carry::store(
+            repository.clone(),
+            revision,
+            Hash::default(),
+            &[lore_revision::merge_carry::CarriedPath::staged_unchanged(
+                relative_path("c.bin"),
+            )],
+        )
+        .await
+        .expect("storing the carry");
+        hold_by_hand(&locks, branch_id, "dir/a.bin");
+        hold_by_hand(&locks, branch_id, "dir/free.bin");
+        hold_by_hand(&locks, branch_id, "c.bin");
+        assert_eq!(held(&locks), names(&["c.bin", "dir/a.bin", "dir/free.bin"]));
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(held(&locks), names(&["c.bin", "dir/a.bin"]));
+    })
+    .await;
+}
+
+/// The sweep sends only the caller's locks: another owner's is left alone, and a lock the owner
+/// query lists but the status read finds gone is skipped without failing the batch of the others.
+#[tokio::test]
+async fn the_sweep_skips_a_listed_lock_that_is_gone_and_another_owners_lock() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, _tempdir) =
+            committed_without_locks(&locks, &[("a.bin", b"a"), ("b.bin", b"b")]).await;
+        let (_, branch_id) = anchor(&repository).await;
+        hold_by_hand(&locks, branch_id, "a.bin");
+        hold_by_hand(&locks, branch_id, "b.bin");
+        locks.hold(resource(branch_id, "other.bin"), "other");
+        locks.list_stale(resource(branch_id, "gone.bin"), CALLER);
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(
+            locks.holders(),
+            vec![("other.bin".to_string(), "other".to_string())]
+        );
+    })
+    .await;
+}
+
+/// A sweep that fails, here for a lock service whose every query fails, is a warning: it returns,
+/// and the locks stay.
+#[tokio::test]
+async fn a_failed_sweep_returns_and_leaves_the_locks() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, _tempdir) = committed_without_locks(&locks, &[("a.bin", b"a")]).await;
+        let (_, branch_id) = anchor(&repository).await;
+        hold_by_hand(&locks, branch_id, "a.bin");
+        locks.fail_query();
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(held(&locks), names(&["a.bin"]));
+        assert!(locks.calls().contains(&"query"));
+    })
+    .await;
+}
+
+/// The sweep after a cancelled push frees nothing and makes no lock call: the call stops, and the
+/// next push sweeps.
+#[tokio::test]
+async fn a_cancelled_push_sweeps_nothing() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, _tempdir) = committed_without_locks(&locks, &[("a.bin", b"a")]).await;
+        let (_, branch_id) = anchor(&repository).await;
+        hold_by_hand(&locks, branch_id, "a.bin");
+        let cancellation = lore_revision::runtime::Cancellation::new();
+        cancellation.cancel();
+        let cancelled = Arc::new(
+            lore_revision::interface::ExecutionContext::new_client_with_user_id(
+                LoreGlobalArgs::default(),
+                lore_revision::relay::EventDispatcher::no_dispatch(),
+                CALLER.to_string(),
+            )
+            .with_cancellation(cancellation),
+        );
+
+        let before = locks.calls();
+        LORE_CONTEXT
+            .scope(cancelled, sweep_after_push(&repository, branch_id))
+            .await;
+
+        assert_eq!(held(&locks), names(&["a.bin"]));
+        assert_eq!(locks.calls(), before, "no lock call");
+    })
+    .await;
+}
+
+/// The sweep runs for the branch the instance is on, and for no branch of a repository with no
+/// working tree, which can't tell what is pending. A sweep that lists no lock reads no instance.
+#[tokio::test]
+async fn the_sweep_runs_only_for_the_current_branch_of_an_instance() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, _tempdir) = committed_without_locks(&locks, &[("a.bin", b"a")]).await;
+        let (_, branch_id) = anchor(&repository).await;
+        assert!(sweeps_branch(&repository, branch_id).await);
+        assert!(!sweeps_branch(&repository, BranchId::from(uuid::Uuid::now_v7())).await);
+
+        let (without_path, _remote) = locking_repository(locks.clone()).await;
+        assert!(!sweeps_branch(&without_path, branch_id).await);
+        sweep_after_push_inner(&without_path, branch_id)
             .await
-            .expect("preparing the release");
-        assert_eq!(freed.paths(), names(&["a.bin"]));
+            .expect("no lock listed, so no instance is read");
+    })
+    .await;
+}
+
+/// On a server that trusts unsigned identities, the `<unknown>` locks refuse their unlock with
+/// `LockNotOwned`: that doesn't keep the identity's own locks, which are a batch of their own, and
+/// the refused batch isn't retried.
+#[tokio::test]
+async fn a_refused_unknown_owner_batch_doesnt_keep_the_callers_locks() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, _tempdir) = committed_without_locks(&locks, &[("a.bin", b"a")]).await;
+        let (_, branch_id) = anchor(&repository).await;
+        hold_by_hand(&locks, branch_id, "a.bin");
+        locks.hold(resource(branch_id, "u.bin"), UNKNOWN_OWNER);
+        locks.refuse_unknown_owner();
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(
+            locks.holders(),
+            vec![("u.bin".to_string(), UNKNOWN_OWNER.to_string())]
+        );
+        let unlocks = locks
+            .calls()
+            .iter()
+            .filter(|call| **call == "unlock")
+            .count();
+        assert_eq!(unlocks, 2, "one unlock per release, no retry");
+    })
+    .await;
+}
+
+/// A path the identity's query lists but the status read finds held as `<unknown>` is left out of
+/// the identity's batch, so that the refusal of the lock doesn't keep the identity's other locks.
+#[tokio::test]
+async fn the_identitys_sweep_leaves_out_a_lock_re_taken_as_unknown() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, _tempdir) = committed_without_locks(&locks, &[("a.bin", b"a")]).await;
+        let (_, branch_id) = anchor(&repository).await;
+        hold_by_hand(&locks, branch_id, "a.bin");
+        locks.hold(resource(branch_id, "p.bin"), UNKNOWN_OWNER);
+        locks.list_stale(resource(branch_id, "p.bin"), CALLER);
+        locks.refuse_unknown_owner();
+
+        sweep_after_push(&repository, branch_id).await;
+
+        assert_eq!(
+            locks.holders(),
+            vec![("p.bin".to_string(), UNKNOWN_OWNER.to_string())]
+        );
     })
     .await;
 }
@@ -340,7 +570,7 @@ async fn dirty_over_a_pushed_commit(locks: &Arc<FakeLocks>) -> (Arc<RepositoryCo
     (repository, tempdir)
 }
 
-/// Resets the files of `names` to the revision the workspace is on.
+/// Resets the files of `names` to the revision the instance is on.
 async fn reset(repository: &Arc<RepositoryContext>, root: &Path, names: &[&str]) {
     lore_revision::file::reset::reset(
         repository.clone(),
@@ -439,6 +669,81 @@ async fn an_unstage_releases_the_lock_of_a_pushed_file() {
             .expect("Unstage failed");
 
         assert!(held(&locks).is_empty());
+    })
+    .await;
+}
+
+/// A reset frees the caller's lock where the server refuses to free a lock the reset also holds
+/// as `<unknown>`, which goes in a batch of its own.
+#[tokio::test]
+async fn a_reset_frees_the_callers_lock_beside_a_refused_unknown_owner_lock() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, tempdir) = dirty_over_a_pushed_commit(&locks).await;
+        let root = tempdir.to_path_buf();
+        let (_, branch_id) = anchor(&repository).await;
+        test_file_write(&root.join("u.bin"), b"u");
+        lore_revision::file::dirty::dirty(repository.clone(), path_arguments(&root, &["u.bin"]))
+            .await
+            .expect("Dirty failed");
+        locks.hold(resource(branch_id, "u.bin"), UNKNOWN_OWNER);
+        locks.refuse_unknown_owner();
+
+        reset(&repository, &root, &["a.bin", "u.bin"]).await;
+
+        assert_eq!(
+            locks.holders(),
+            vec![("u.bin".to_string(), UNKNOWN_OWNER.to_string())]
+        );
+    })
+    .await;
+}
+
+/// A reset on a server that records every caller as `<unknown>` retries a failed unlock of the
+/// caller's lock, as it does for a lock recorded under the caller's identity.
+#[tokio::test]
+async fn a_reset_retries_a_failed_unlock_of_a_lock_recorded_as_unknown_owner() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, tempdir) = dirty_over_a_pushed_commit(&locks).await;
+        let root = tempdir.to_path_buf();
+        let (_, branch_id) = anchor(&repository).await;
+        locks.hold(resource(branch_id, "a.bin"), UNKNOWN_OWNER);
+        locks.fail_next_unlock();
+
+        reset(&repository, &root, &["a.bin"]).await;
+
+        assert!(held(&locks).is_empty());
+    })
+    .await;
+}
+
+/// An unstage frees the caller's lock where the server refuses to free a lock the unstage also
+/// holds as `<unknown>`.
+#[tokio::test]
+async fn an_unstage_frees_the_callers_lock_beside_a_refused_unknown_owner_lock() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, tempdir, _remote) = locking_instance(locks.clone()).await;
+        let root = tempdir.to_path_buf();
+        test_file_write(&root.join("a.bin"), b"a");
+        test_file_write(&root.join("u.bin"), b"u");
+        stage_paths(&repository, &root, &["a.bin", "u.bin"], true, false).await;
+        commit(&repository).await;
+        mark_pushed(&repository).await;
+        stage_paths(&repository, &root, &["a.bin", "u.bin"], true, true).await;
+        let (_, branch_id) = anchor(&repository).await;
+        locks.hold(resource(branch_id, "u.bin"), UNKNOWN_OWNER);
+        locks.refuse_unknown_owner();
+
+        unstage(&repository, &root, &["a.bin", "u.bin"])
+            .await
+            .expect("Unstage failed");
+
+        assert_eq!(
+            locks.holders(),
+            vec![("u.bin".to_string(), UNKNOWN_OWNER.to_string())]
+        );
     })
     .await;
 }
@@ -600,13 +905,14 @@ async fn an_unstage_keeps_the_lock_of_the_destination_of_a_move_from_outside_its
     .await;
 }
 
-/// A sync that resets the working tree discards the staged state, and releases its locks.
+/// A sync that resets the working tree discards the staged state, and keeps its locks until the
+/// next push of the branch, which frees them.
 #[tokio::test]
-async fn a_reset_sync_releases_the_locks_of_the_staged_files() {
+async fn a_reset_sync_keeps_the_locks_of_the_staged_files_until_the_push() {
     crate::helper::in_execution(async {
         let locks = Arc::new(FakeLocks::default());
         let (repository, _tempdir) = staged_over_a_pushed_commit(&locks).await;
-        let (revision, _) = anchor(&repository).await;
+        let (revision, branch_id) = anchor(&repository).await;
 
         lore_revision::revision::sync::sync_boxed(
             repository.clone(),
@@ -622,18 +928,21 @@ async fn a_reset_sync_releases_the_locks_of_the_staged_files() {
         .await
         .expect("Sync failed");
 
+        assert_eq!(held(&locks), names(&["a.bin"]));
+        mark_pushed(&repository).await;
+        sweep_after_push(&repository, branch_id).await;
         assert!(held(&locks).is_empty());
     })
     .await;
 }
 
-/// A forced sync discards the staged state too.
+/// A forced sync discards the staged state too, and the next push frees its locks.
 #[tokio::test]
-async fn a_forced_sync_releases_the_locks_of_the_staged_files() {
+async fn a_forced_sync_keeps_the_locks_of_the_staged_files_until_the_push() {
     crate::helper::in_execution(async {
         let locks = Arc::new(FakeLocks::default());
         let (repository, tempdir) = staged_over_a_pushed_commit(&locks).await;
-        let (revision, _) = anchor(&repository).await;
+        let (revision, branch_id) = anchor(&repository).await;
         let token = repository
             .try_write_token()
             .expect("The repository was opened for writing");
@@ -651,15 +960,18 @@ async fn a_forced_sync_releases_the_locks_of_the_staged_files() {
         .await
         .expect("Sync failed");
 
+        assert_eq!(held(&locks), names(&["a.bin"]));
+        mark_pushed(&repository).await;
+        sweep_after_push(&repository, branch_id).await;
         assert!(held(&locks).is_empty());
     })
     .await;
 }
 
-/// A forced switch to another branch discards the staged state, and releases the locks of what it
-/// discards.
+/// A forced switch to another branch discards the staged state, and keeps the locks of what it
+/// discards until the next push of the branch it left from an instance on it.
 #[tokio::test]
-async fn a_forced_switch_releases_the_locks_of_the_staged_files() {
+async fn a_forced_switch_keeps_the_locks_of_the_staged_files_until_the_push() {
     crate::helper::in_execution(async {
         let locks = Arc::new(FakeLocks::default());
         let (repository, tempdir) = staged_over_a_pushed_commit(&locks).await;
@@ -667,46 +979,52 @@ async fn a_forced_switch_releases_the_locks_of_the_staged_files() {
         crate::helper::create_branch_on_instance(&repository, "feature", None, "", false)
             .await
             .expect("creating the branch");
-        // Creating the branch leaves the workspace on it, where the file is locked and pushed too.
+        // Creating the branch leaves the instance on it, where the file is locked and pushed too.
         let (_, feature) = anchor(&repository).await;
-        locks.hold(
-            lore_revision::lock::util::assemble_resource_for_path("a.bin", feature),
-            CALLER,
-        );
+        locks.hold(resource(feature, "a.bin"), CALLER);
         mark_pushed(&repository).await;
         assert_eq!(locks.holders().len(), 2);
-        let token = repository
-            .try_write_token()
-            .expect("The repository was opened for writing");
+        let switch = async |name: &str| {
+            Box::pin(lore_revision::repository::branch_switch(
+                repository.clone(),
+                repository
+                    .try_write_token()
+                    .expect("The repository was opened for writing"),
+                name.to_string(),
+                lore_revision::repository::BranchSwitchOptions {
+                    signature: None,
+                    local: true,
+                    reset: false,
+                    search_nearest: false,
+                    bare: false,
+                },
+            ))
+            .await
+            .expect("Switch failed");
+        };
 
-        forced(Box::pin(lore_revision::repository::branch_switch(
-            repository.clone(),
-            token,
-            branch::DEFAULT_DEFAULT_NAME.to_string(),
-            lore_revision::repository::BranchSwitchOptions {
-                signature: None,
-                local: true,
-                reset: false,
-                search_nearest: false,
-                bare: false,
-            },
-        )))
-        .await
-        .expect("Switch failed");
+        forced(switch(branch::DEFAULT_DEFAULT_NAME)).await;
 
+        assert_eq!(locks.holders().len(), 2, "the switch releases nothing");
+
+        // The lock is on the branch the switch left: back on it, its push sweeps it.
+        switch("feature").await;
+        mark_pushed(&repository).await;
+        sweep_after_push(&repository, feature).await;
         assert_eq!(
             locks.holders().len(),
             1,
-            "the lock on the branch the switch left is released"
+            "the sweep of the branch frees its own lock only"
         );
     })
     .await;
 }
 
-/// A commit that finds a staged file unchanged releases its lock, where the commit it follows is
-/// pushed, and keeps it where the commit is told to keep the unchanged files.
+/// A commit that finds a staged file unchanged keeps its lock whatever it is told: told to release
+/// the unchanged file it drops it from the staged state, and the next push frees the lock, while
+/// told to keep it the file stays staged and keeps its lock through the sweep.
 #[tokio::test]
-async fn a_commit_releases_the_lock_of_a_staged_file_it_finds_unchanged() {
+async fn a_commit_keeps_the_lock_of_a_staged_file_it_finds_unchanged_until_the_push() {
     crate::helper::in_execution(async {
         for (unchanged, expected) in [
             (CommitUnchanged::Keep, names(&["a.bin"])),
@@ -719,12 +1037,15 @@ async fn a_commit_releases_the_lock_of_a_staged_file_it_finds_unchanged() {
             stage_paths(&repository, &root, &["a.bin"], true, false).await;
             commit(&repository).await;
             mark_pushed(&repository).await;
+            let (_, branch_id) = anchor(&repository).await;
             // The file is staged again with the content it already holds.
             stage_paths(&repository, &root, &["a.bin"], true, true).await;
 
             let _ = commit_with(&repository, unchanged).await;
 
-            assert_eq!(held(&locks), expected, "{unchanged:?}");
+            assert_eq!(held(&locks), names(&["a.bin"]), "{unchanged:?}");
+            sweep_after_push(&repository, branch_id).await;
+            assert_eq!(held(&locks), expected, "{unchanged:?} after the sweep");
         }
     })
     .await;
@@ -740,7 +1061,7 @@ async fn a_stage_that_fails_after_its_acquire_releases_only_the_new_locks() {
         let (repository, tempdir) = committed_locking_repository().await;
         let root = tempdir.to_path_buf();
         let (base, branch_id) = anchor(&repository).await;
-        // The remote branch is a revision that changes a.bin, which the workspace isn't on.
+        // The remote branch is a revision that changes a.bin, which the instance isn't on.
         test_file_write(&root.join("a.bin"), b"remote");
         stage_paths(&repository, &root, &["a.bin"], true, false).await;
         commit(&repository).await;
@@ -787,7 +1108,7 @@ async fn a_sync_takes_the_locks_of_the_staged_files_the_incoming_decision_makes_
         stage_paths(&repository, &root, &["a.dat"], true, false).await;
         commit(&repository).await;
         let (base, _) = anchor(&repository).await;
-        // The next revision gives a.dat the decision unmergeable, and the workspace is left on the
+        // The next revision gives a.dat the decision unmergeable, and the instance is left on the
         // one before.
         lore_revision::file::unmergeable::set(
             repository.clone(),
@@ -1072,8 +1393,8 @@ async fn an_obliterate_takes_the_lock_of_an_unmergeable_file() {
         stage_paths(&repository, &root, &["a.bin"], true, false).await;
         commit(&repository).await;
         mark_pushed(&repository).await;
-        let (revision, branch_id) = anchor(&repository).await;
-        release_pushed(&repository, branch_id, &[revision], Vec::new()).await;
+        let (_, branch_id) = anchor(&repository).await;
+        sweep_after_push(&repository, branch_id).await;
         assert!(held(&locks).is_empty());
 
         lore_revision::file::obliterate::obliterate_file_boxed(
@@ -1087,6 +1408,58 @@ async fn an_obliterate_takes_the_lock_of_an_unmergeable_file() {
         .expect("Obliterate failed");
 
         assert_eq!(held(&locks), names(&["a.bin"]));
+    })
+    .await;
+}
+
+/// A bare `--reset` branch switch discards the staged state, and a pending merge's carry with it:
+/// a stale carry would stage its files again at a later commit.
+#[tokio::test]
+async fn a_bare_reset_switch_deletes_the_merge_carry() {
+    crate::helper::in_execution(async {
+        let locks = Arc::new(FakeLocks::default());
+        let (repository, _tempdir) = committed_without_locks(&locks, &[("c.bin", b"c")]).await;
+        let (revision, branch_id) = anchor(&repository).await;
+        lore_revision::merge_carry::store(
+            repository.clone(),
+            revision,
+            Hash::default(),
+            &[lore_revision::merge_carry::CarriedPath::staged_unchanged(
+                relative_path("c.bin"),
+            )],
+        )
+        .await
+        .expect("storing the carry");
+        assert!(
+            lore_revision::merge_carry::load(repository.clone())
+                .await
+                .expect("loading the carry")
+                .is_some()
+        );
+
+        let token = repository
+            .try_write_token()
+            .expect("The repository was opened for writing");
+        Box::pin(lore_revision::repository::branch_switch(
+            repository.clone(),
+            token,
+            branch_id.to_string(),
+            lore_revision::repository::BranchSwitchOptions {
+                local: true,
+                reset: true,
+                bare: true,
+                ..Default::default()
+            },
+        ))
+        .await
+        .expect("the bare reset switch");
+
+        assert!(
+            lore_revision::merge_carry::load(repository.clone())
+                .await
+                .expect("loading the carry")
+                .is_none()
+        );
     })
     .await;
 }

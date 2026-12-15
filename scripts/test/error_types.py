@@ -82,6 +82,12 @@ USAGE_ERROR = 2
 #: The exit status of a command naming a path that is not a link.
 NOT_A_LINK = 6
 
+#: The exit status of a command that needs the server and can't reach it, `--offline` included.
+NOT_CONNECTED = 29
+
+#: The exit status of a stage refused because the branch has a newer revision that changes the file.
+BRANCH_ADVANCED = 41
+
 #: The exit status of a command that needs a remote the repository has none of.
 NO_REMOTE = 111
 

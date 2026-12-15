@@ -28,7 +28,6 @@ use crate::link;
 use crate::link::LinkTracker;
 use crate::lock;
 use crate::lock::staging::TouchedNodes;
-use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
@@ -299,14 +298,15 @@ async fn unstage_parent(
 
     // Read before anything is changed, so that a lock service that can't be reached fails the
     // unstage as a whole.
-    let (mut release, carried) = prepare_release(
+    let (mut release, carried) = lock::staging::prepare_abandoned_release(
         &repository,
         current_branch,
         (&state_current, &state_staged),
         &paths,
         options.single_node,
     )
-    .await?;
+    .await
+    .forward_any::<UnstageError>("reading the locks of the files the unstage releases")?;
 
     let discard = Arc::new(Discards::default());
     let link_tracker = LinkTracker::new();
@@ -428,36 +428,6 @@ async fn unstage_parent(
     }
 
     Ok(())
-}
-
-/// Reads which of the locks on the staged files at or below `roots` the caller holds, and which
-/// files a pending merge carry stages again as unchanged below them, before an unstage changes
-/// anything. A file an unpushed local commit changes keeps its lock.
-async fn prepare_release(
-    repository: &Arc<RepositoryContext>,
-    branch: BranchId,
-    (current, staged): (&Arc<State>, &Arc<State>),
-    roots: &[RelativePath],
-    single_node: bool,
-) -> Result<(lock::staging::Release, Vec<RelativePath>), UnstageError> {
-    let mut candidates =
-        if execution_context().globals().dry_run() || lock::staging::holds_no_locks(repository) {
-            Vec::new()
-        } else {
-            lock::staging::pending_files_under(repository, current, staged, roots, single_node)
-                .await
-                .forward_any::<UnstageError>("listing the staged files")?
-        };
-    let carried = lock::staging::under_roots(
-        lock::staging::carried_unchanged(repository).await,
-        roots,
-        single_node,
-    );
-    candidates.extend(carried.iter().cloned());
-    let release = lock::staging::Release::prepare_keeping_unpushed(repository, branch, candidates)
-        .await
-        .forward_any::<UnstageError>("reading the locks of the files the unstage releases")?;
-    Ok((release, carried))
 }
 
 /// Unstage the mount-relative `remains` against the layer's own current and staged states.

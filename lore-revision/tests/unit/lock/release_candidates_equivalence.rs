@@ -394,6 +394,25 @@ impl Drawn {
         }
     }
 
+    /// Every file path either state holds, and each of them case swapped.
+    async fn file_roots(&self, current: &Arc<State>, staged: &Arc<State>) -> Vec<String> {
+        let mut paths = BTreeSet::new();
+        for state in [current, staged] {
+            for (file, _) in lore_revision::lock::staging::files_at_or_below(
+                &self.repository,
+                state,
+                &RelativePath::new(),
+            )
+            .await
+            .expect("files")
+            {
+                paths.insert(swapped_case(file.as_str()));
+                paths.insert(file.as_str().to_string());
+            }
+        }
+        paths.into_iter().collect()
+    }
+
     /// The roots drawn for the state: every path of either state, the ends of each move and the
     /// paths below them, a path in neither state, and each of them case swapped.
     async fn roots(&mut self, current: &Arc<State>, staged: &Arc<State>) -> Vec<String> {
@@ -445,7 +464,7 @@ async fn check(
     drawn: &Drawn,
     (current, staged): (&Arc<State>, &Arc<State>),
     whole: &[RelativePath],
-    roots: &[String],
+    (roots, modes): (&[String], &[bool]),
 ) {
     let roots = roots
         .iter()
@@ -457,7 +476,7 @@ async fn check(
             }
         })
         .collect::<Vec<_>>();
-    for single_node in [false, true] {
+    for &single_node in modes {
         let expected = under_roots(whole.to_vec(), &roots, single_node)
             .iter()
             .map(|path| path.as_str().to_string())
@@ -539,7 +558,7 @@ async fn run_seed(seed: u64) {
                 &drawn,
                 (&current, &staged),
                 &whole,
-                std::slice::from_ref(root),
+                (std::slice::from_ref(root), &[false, true]),
             )
             .await;
         }
@@ -548,8 +567,26 @@ async fn run_seed(seed: u64) {
             let drawn_roots = (0..count)
                 .map(|_| roots.choose(&mut drawn.rng).expect("a root").clone())
                 .collect::<Vec<_>>();
-            check(seed, &drawn, (&current, &staged), &whole, &drawn_roots).await;
+            check(
+                seed,
+                &drawn,
+                (&current, &staged),
+                &whole,
+                (&drawn_roots, &[false, true]),
+            )
+            .await;
         }
+        // The roots of a sweep after a push: a lock on every file either state holds, each also in
+        // its other case, in one call.
+        let file_roots = drawn.file_roots(&current, &staged).await;
+        check(
+            seed,
+            &drawn,
+            (&current, &staged),
+            &whole,
+            (&file_roots, &[true]),
+        )
+        .await;
     }
 }
 

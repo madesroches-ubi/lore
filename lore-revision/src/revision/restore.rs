@@ -350,19 +350,6 @@ pub(crate) async fn restore(
         return Ok(());
     }
 
-    // Read before anything is changed, so that a lock service that can't be reached fails the
-    // restore as a whole. The staged state it discards releases its locks, and so do the files
-    // the unpushed local commits of a forced restore change, which the restored revision either
-    // publishes or abandons.
-    let release = lock::staging::Release::prepare_discarded(&repository, current_branch)
-        .await
-        .forward_any::<RestoreError>("reading the locks of the files the restore discards")?;
-    let unpushed = if call.force() {
-        unpushed_files(&repository, current_branch).await?
-    } else {
-        Vec::new()
-    };
-
     // Prepare the staged state, starting from the head state
     let state_staged = state::State::deserialize(repository.clone(), head_state.revision())
         .await
@@ -625,9 +612,8 @@ pub(crate) async fn restore(
     if let Err(error) = crate::merge_carry::delete(repository.clone()).await {
         lore_warn!("Failed to delete the merge carry the restore discards: {error}");
     }
-    release.apply(&repository).await;
     if remote_pushed {
-        lock::staging::release_pushed(&repository, current_branch, &[revision], unpushed).await;
+        lock::staging::sweep_after_push(&repository, current_branch).await;
     }
 
     LoreEvent::RevisionRestoreRevision(LoreRevisionRestoreRevisionEventData {
@@ -646,24 +632,4 @@ pub fn restore_boxed(
     options: RestoreOptions,
 ) -> crate::BoxFuture<'_, Result<(), RestoreError>> {
     Box::pin(restore(repository, token, options))
-}
-
-/// The files the local commits of `branch` that aren't pushed change, read before a forced restore
-/// overwrites the local latest.
-async fn unpushed_files(
-    repository: &Arc<RepositoryContext>,
-    branch: crate::lore::BranchId,
-) -> Result<Vec<crate::util::path::RelativePath>, RestoreError> {
-    let latest = branch::load_latest(repository.clone(), branch)
-        .await
-        .unwrap_or_default();
-    let synced = branch::load_last_sync(repository.clone(), branch)
-        .await
-        .unwrap_or_default();
-    if latest.is_zero() || latest == synced {
-        return Ok(Vec::new());
-    }
-    lock::staging::changed_files(repository, synced, latest)
-        .await
-        .forward_any::<RestoreError>("listing the files the unpushed commits change")
 }

@@ -40,6 +40,14 @@ pub(super) struct FakeLocks {
     failing_lock_call: parking_lot::Mutex<Option<usize>>,
     /// Whether the next `unlock` call fails, which clears it.
     failing_next_unlock: std::sync::atomic::AtomicBool,
+    /// Whether every `query` call fails.
+    failing_query: std::sync::atomic::AtomicBool,
+    /// Whether an `unlock` batch naming a lock owned by `<unknown>` is refused with
+    /// `LockNotOwned`, freeing nothing in it, as a server that trusts unsigned identities does.
+    refusing_unknown: std::sync::atomic::AtomicBool,
+    /// Locks an owner query lists whatever `held` holds for them, as the owner index of a store
+    /// that is not yet consistent does, with the owner it lists them under.
+    stale: parking_lot::Mutex<Vec<(LockResource, String)>>,
 }
 
 impl FakeLocks {
@@ -69,6 +77,25 @@ impl FakeLocks {
     pub(super) fn fail_next_unlock(&self) {
         self.failing_next_unlock
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails every `query` call.
+    pub(super) fn fail_query(&self) {
+        self.failing_query
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes an `unlock` batch that names a lock owned by `<unknown>` fail with `LockNotOwned`,
+    /// freeing nothing in it.
+    pub(super) fn refuse_unknown_owner(&self) {
+        self.refusing_unknown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Lists `resource` under `owner` in the answer to a query for that owner, whether or not
+    /// `held` holds it, or holds it for that owner.
+    pub(super) fn list_stale(&self, resource: LockResource, owner: &str) {
+        self.stale.lock().push((resource, owner.to_string()));
     }
 
     pub(super) fn calls(&self) -> Vec<&'static str> {
@@ -115,12 +142,41 @@ impl Lock for FakeLocks {
 
     async fn query(
         &self,
-        _: Option<Context>,
-        _: Option<&str>,
-        _: Option<&str>,
+        branch: Option<Context>,
+        owner: Option<&str>,
+        description: Option<&str>,
     ) -> Result<Vec<LockData>, ProtocolError> {
         self.calls.lock().push("query");
-        Ok(Vec::new())
+        if self.failing_query.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ProtocolError::internal("query failure"));
+        }
+        let (Some(branch), Some(owner), None) = (branch, owner, description) else {
+            return Ok(Vec::new());
+        };
+        let mut listed = self
+            .held
+            .lock()
+            .iter()
+            .filter(|(resource, holder)| resource.branch == branch && holder.as_str() == owner)
+            .map(|(resource, holder)| LockData {
+                resource: resource.clone(),
+                owner: holder.clone(),
+                locked_at: 0,
+            })
+            .collect::<Vec<_>>();
+        for (resource, listed_owner) in self.stale.lock().iter() {
+            if resource.branch == branch
+                && listed_owner == owner
+                && !listed.iter().any(|lock| lock.resource == *resource)
+            {
+                listed.push(LockData {
+                    resource: resource.clone(),
+                    owner: listed_owner.clone(),
+                    locked_at: 0,
+                });
+            }
+        }
+        Ok(listed)
     }
 
     async fn status(&self, resources: &[LockResource]) -> Result<Vec<LockData>, ProtocolError> {
@@ -147,6 +203,26 @@ impl Lock for FakeLocks {
             return Err(ProtocolError::internal("unlock failure"));
         }
         let mut held = self.held.lock();
+        // A batch naming a lock that is gone frees nothing, which the gRPC client answers as an
+        // empty list on NotFound.
+        if resources
+            .iter()
+            .any(|resource| !held.contains_key(resource))
+        {
+            return Ok(Vec::new());
+        }
+        if self
+            .refusing_unknown
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && resources.iter().any(|resource| {
+                held.get(resource)
+                    .is_some_and(|owner| owner == UNKNOWN_OWNER)
+            })
+        {
+            return Err(ProtocolError::internal(
+                lore_base::error::LockNotOwned.to_string(),
+            ));
+        }
         Ok(resources
             .iter()
             .filter(|resource| held.remove(*resource).is_some())
@@ -156,7 +232,9 @@ impl Lock for FakeLocks {
 }
 
 /// A repository whose remote answers the lock service with `locks`.
-async fn locking_repository(locks: Arc<FakeLocks>) -> (Arc<RepositoryContext>, CachedConnection) {
+pub(super) async fn locking_repository(
+    locks: Arc<FakeLocks>,
+) -> (Arc<RepositoryContext>, CachedConnection) {
     let id = RepositoryId::from(uuid::Uuid::now_v7());
     let remote = connected(Arc::new(RefusingProtocol::default().with_lock(locks)), id).await;
     let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
@@ -178,7 +256,7 @@ async fn locking_repository(locks: Arc<FakeLocks>) -> (Arc<RepositoryContext>, C
     (repository, remote)
 }
 
-fn resource(branch: BranchId, path: &str) -> LockResource {
+pub(super) fn resource(branch: BranchId, path: &str) -> LockResource {
     lore_revision::lock::util::assemble_resource_for_path(path, branch)
 }
 

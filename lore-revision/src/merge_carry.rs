@@ -314,13 +314,6 @@ pub async fn delete(repository: Arc<RepositoryContext>) -> Result<(), UnhandledE
     Ok(())
 }
 
-/// Whether `carry` records the merge of the two revisions `parent_self` and `parent_other`, in
-/// either order.
-pub fn matches_parents(carry: &MergeCarry, parent_self: Hash, parent_other: Hash) -> bool {
-    (carry.parent_self == parent_self && carry.parent_other == parent_other)
-        || (carry.parent_self == parent_other && carry.parent_other == parent_self)
-}
-
 /// The paths `carry` stages again as unchanged files once the merge is committed or aborted.
 pub fn staged_unchanged_paths(carry: &MergeCarry) -> Vec<RelativePath> {
     carry

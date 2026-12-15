@@ -44,7 +44,6 @@ use crate::lore_debug;
 use crate::lore_error;
 use crate::lore_info;
 use crate::lore_trace;
-use crate::lore_warn;
 use crate::progress::DiscoveryStats;
 use crate::repository;
 use crate::repository::MERGE_ARTIFACT_SUFFIXES;
@@ -1048,7 +1047,7 @@ pub(crate) async fn sync(
     let state_synced = state_target.clone();
     let acquired: parking_lot::Mutex<Option<lock::staging::StageLocks>> =
         parking_lot::Mutex::new(None);
-    let released =
+    let synced =
         with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
             let forwarded = match &staged_paths {
                 Some(staged_paths) => {
@@ -1082,13 +1081,6 @@ pub(crate) async fn sync(
                     "Failed to take the locks of the files the revision makes unmergeable",
                 )?;
             }
-            let release = prepare_release(
-                &repository,
-                anchor_branch,
-                staged_paths.as_deref(),
-                force || options.reset,
-            )
-            .await?;
             let cache_task = lore_spawn!(async move {
                 // Ignore errors during caching
                 let _ = cache_state.cache_fragments(cache_repository, false).await;
@@ -1175,8 +1167,8 @@ pub(crate) async fn sync(
                 }
                 rebased?;
 
-                // A forced or reset sync discards a pending merge, whose carried files are released
-                // with the staged ones.
+                // A forced or reset sync discards a pending merge: a stale carry would stage its
+                // files again at a later commit, and keep their locks out of the next push's sweep.
                 if force || options.reset {
                     crate::merge_carry::delete(repository.clone())
                         .await
@@ -1195,27 +1187,15 @@ pub(crate) async fn sync(
                 }
             }
 
-            Ok(release)
+            Ok(())
         })
         .await;
-    let mut released = match released {
-        Ok(released) => released,
-        Err(error) => {
-            let locks = acquired.lock().take();
-            if let Some(locks) = locks {
-                locks.release(&repository).await;
-            }
-            return Err(error);
+    if let Err(error) = synced {
+        let locks = acquired.lock().take();
+        if let Some(locks) = locks {
+            locks.release(&repository).await;
         }
-    };
-    if !execution_context().globals().dry_run() {
-        match released.retain_unpending(&repository).await {
-            Ok(()) => released.apply(&repository).await,
-            Err(error) => lore_warn!(
-                "The sync landed, but reading which files stay staged failed, so their locks \
-                 stay: {error}"
-            ),
-        }
+        return Err(error);
     }
 
     if !execution_context().globals().dry_run() {
@@ -2067,43 +2047,4 @@ pub async fn unlink_merge_artifacts(operation: &InstanceOperationImpl, path: &Re
         lore_trace!("Delete merge artifact file {artifact}");
         let _ = operation.remove(&artifact).await;
     }
-}
-
-/// Reads which of the locks on the files a sync may leave neither staged nor dirty the caller
-/// holds on `branch`, before the sync changes anything, minus those an unpushed local commit
-/// changes.
-///
-/// A sync that carries its staged state (`carried` is the staged paths it carries) leaves a staged
-/// file only where the revision makes the same change, so only the files staged as deleted or
-/// moved away are candidates. A forced or reset sync (`discards`) discards the staged state: every
-/// file that is staged, dirty or carried by a pending merge is. A plain sync with nothing staged
-/// to carry discards nothing and releases nothing.
-async fn prepare_release(
-    repository: &Arc<RepositoryContext>,
-    branch: BranchId,
-    carried: Option<&[state::staged_carry::StagedPath]>,
-    discards: bool,
-) -> Result<lock::staging::Release, SyncError> {
-    if discards {
-        return lock::staging::Release::prepare_discarded(repository, branch)
-            .await
-            .forward_any::<SyncError>("reading the locks of the files the sync releases");
-    }
-    let candidates = match carried {
-        Some(carried) => {
-            let (current, _, _) = State::deserialize_current_and_staged(repository.clone())
-                .await
-                .forward::<SyncError>("Failed to deserialize the staged state")?;
-            lock::staging::removed_files(repository, &current, carried)
-                .await
-                .forward_any::<SyncError>("listing the staged deletes")?
-        }
-        None => return Ok(lock::staging::Release::default()),
-    };
-    let candidates = lock::staging::without_unpushed(repository, branch, candidates)
-        .await
-        .forward_any::<SyncError>("reading the unpushed changes of the branch")?;
-    lock::staging::Release::prepare(repository, branch, candidates)
-        .await
-        .forward_any::<SyncError>("reading the locks of the files the sync releases")
 }

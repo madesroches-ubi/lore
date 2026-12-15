@@ -49,7 +49,6 @@ use crate::interface::LoreMetadataType;
 use crate::interface::LoreString;
 use crate::layer;
 use crate::link;
-use crate::lock;
 use crate::lock::staging::TouchedNodes;
 use crate::lore::Address;
 use crate::lore::BranchId;
@@ -883,8 +882,9 @@ async fn commit_staged_with_layers(
     let mut left = LeftToMark::default();
 
     let mut signature = current_revision;
-    let dropped = Arc::new(DroppedUnchanged::new());
-    let mut unchanged_release = lock::staging::Release::default();
+    let dropped = Arc::new(DroppedUnchanged::new(
+        options.unchanged == CommitUnchanged::Keep,
+    ));
     let mut released = false;
     if current_revision != staged_revision {
         lore_debug!(
@@ -916,39 +916,12 @@ async fn commit_staged_with_layers(
             )
             .await
             {
-                Ok(committed) => {
-                    match prepare_unchanged_release(
-                        &repository,
-                        current_branch,
-                        options.unchanged,
-                        &dropped,
-                        (merge_parent_self, merge_parent_other),
-                    )
-                    .await
-                    {
-                        Ok(prepared) => unchanged_release = prepared,
-                        Err(err) => {
-                            link_commits
-                                .roll_back_unpublished((&repository, current_branch, committed))
-                                .await;
-                            return Err(err);
-                        }
-                    }
-                    committed
-                }
+                Ok(committed) => committed,
                 Err(err)
                     if err.is_nothing_staged()
                         && options.unchanged == CommitUnchanged::Release
                         && !dropped.is_empty() =>
                 {
-                    unchanged_release = prepare_unchanged_release(
-                        &repository,
-                        current_branch,
-                        options.unchanged,
-                        &dropped,
-                        (merge_parent_self, merge_parent_other),
-                    )
-                    .await?;
                     Box::pin(release_unchanged(
                         &repository,
                         token,
@@ -993,7 +966,6 @@ async fn commit_staged_with_layers(
             event::metadata::send(&metadata);
         }
     }
-    unchanged_release.apply(&repository).await;
 
     let (dirty_paths, carried) = dirty.carried(pruned, left);
     if !dry_run
@@ -1190,44 +1162,6 @@ async fn modified_times_below_clock(
     Arc::new(RecordedModifiedTimes::below(
         operation.clock_floor(repository).await,
     ))
-}
-
-/// Reads which of the files a commit dropped as unchanged the caller holds the lock of, where the
-/// commit releases them ([`CommitUnchanged::Release`]), before the commit is persisted.
-///
-/// A file an unpushed local commit changes keeps its lock, and so does one a pending merge carry
-/// stages again as unchanged once the commit lands. A commit with no file dropped makes no lock
-/// call.
-async fn prepare_unchanged_release(
-    repository: &Arc<RepositoryContext>,
-    branch: BranchId,
-    unchanged: CommitUnchanged,
-    dropped: &DroppedUnchanged,
-    (merge_parent_self, merge_parent_other): (Hash, Hash),
-) -> Result<lock::staging::Release, CommitError> {
-    if unchanged != CommitUnchanged::Release {
-        return Ok(lock::staging::Release::default());
-    }
-    let mut candidates = dropped.take();
-    if candidates.is_empty() {
-        return Ok(lock::staging::Release::default());
-    }
-    if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await
-        && crate::merge_carry::matches_parents(&carry, merge_parent_self, merge_parent_other)
-    {
-        let carried = crate::merge_carry::staged_unchanged_paths(&carry);
-        candidates.retain(|path| {
-            !carried
-                .iter()
-                .any(|kept| kept.as_lowercase_str() == path.as_lowercase_str())
-        });
-    }
-    let candidates = lock::staging::without_unpushed(repository, branch, candidates)
-        .await
-        .forward_any::<CommitError>("reading the unpushed changes of the branch")?;
-    lock::staging::Release::prepare(repository, branch, candidates)
-        .await
-        .forward_any::<CommitError>("reading the locks of the files the commit releases")
 }
 
 /// What [`release_unchanged`] ends a commit with, beside the repository and its token.
@@ -4830,31 +4764,34 @@ pub(crate) struct Gone {
 }
 
 /// The staged files a commit found carry no change, which it dropped from the staged state: the
-/// content and the mode of each are the current revision's. Counted, and their paths collected, for
-/// a commit that stages them again ([`CommitUnchanged::Keep`]) or releases their locks
-/// ([`CommitUnchanged::Release`]).
+/// content and the mode of each are the current revision's. Counted always, and their paths
+/// collected only for a commit that stages them again ([`CommitUnchanged::Keep`]).
 pub(crate) struct DroppedUnchanged {
     count: AtomicUsize,
-    paths: parking_lot::Mutex<Vec<RelativePath>>,
+    paths: Option<parking_lot::Mutex<Vec<RelativePath>>>,
 }
 
 impl DroppedUnchanged {
-    /// A collector that counts the files and collects their paths.
-    fn new() -> Self {
+    /// A collector that counts the files, and collects their paths where `collect_paths` is set.
+    fn new(collect_paths: bool) -> Self {
         Self {
             count: AtomicUsize::new(0),
-            paths: parking_lot::Mutex::default(),
+            paths: collect_paths.then(parking_lot::Mutex::default),
         }
     }
 
     fn push(&self, path: &RelativePath) {
         self.count.fetch_add(1, Ordering::Relaxed);
-        self.paths.lock().push(path.clone());
+        if let Some(paths) = &self.paths {
+            paths.lock().push(path.clone());
+        }
     }
 
     /// The paths collected so far, which the collector no longer holds.
     fn take(&self) -> Vec<RelativePath> {
-        std::mem::take(&mut *self.paths.lock())
+        self.paths
+            .as_ref()
+            .map_or_else(Vec::new, |paths| std::mem::take(&mut *paths.lock()))
     }
 
     fn is_empty(&self) -> bool {

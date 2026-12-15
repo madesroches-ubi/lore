@@ -4836,25 +4836,7 @@ pub async fn branch_switch(
         }
     }
 
-    // A switch that discards the staged state releases the locks of what it discards on the branch
-    // it leaves. They are read before anything is changed, so that a lock service that can't be
-    // reached fails the switch as a whole. A synchronizing switch releases the locks of what its
-    // own sync discards too; the switch then frees what is left, such as the files that stay dirty
-    // until the staged anchor is deleted.
     let discards_staged = global.force() || (options.reset && options.bare);
-    let release = if discards_staged && !global.dry_run() {
-        let (_, left_branch) =
-            crate::instance::load_current_anchor(&repository)
-                .await
-                .forward::<RepositoryError>("Failed to load the current revision anchor")?;
-        crate::lock::staging::Release::prepare_discarded(&repository, left_branch)
-            .await
-            .forward_any::<RepositoryError>(
-                "Failed to read the locks of the files the switch discards",
-            )?
-    } else {
-        crate::lock::staging::Release::default()
-    };
 
     if by_id && !global.dry_run() {
         branch::cache_name_mapping(repository.clone(), branch.id, branch_name).await;
@@ -4923,15 +4905,13 @@ pub async fn branch_switch(
             .await?;
         }
 
-        if discards_staged {
-            let mut release = release;
-            match release.retain_unpending(&repository).await {
-                Ok(()) => release.apply(&repository).await,
-                Err(error) => lore_warn!(
-                    "The switch landed, but reading which files stay staged failed, so their \
-                     locks stay: {error}"
-                ),
-            }
+        // A switch that discards the staged state discards a pending merge too: a stale carry
+        // would stage its files again at a later commit, and keep their locks out of the next
+        // push's sweep. A bare switch runs no sync to delete it, and the sync of any other already
+        // has.
+        if discards_staged && let Err(error) = crate::merge_carry::delete(repository.clone()).await
+        {
+            lore_warn!("Failed to delete the merge carry the switch discards: {error}");
         }
 
         if branch_location == LoreBranchLocation::Remote {

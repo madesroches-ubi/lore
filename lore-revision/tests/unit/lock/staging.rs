@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The locks staging takes and the commands that discard staged work release, run through the
-//! commands against an in-memory lock service.
+//! The locks staging takes and the commands that abandon a file release (reset and unstage), run
+//! through the commands against an in-memory lock service.
 // Test fixtures in their own temporary directories.
 #![allow(clippy::disallowed_methods)]
 

@@ -32,9 +32,12 @@ The decision is staged like any change and commits with it. `show` reports for e
 
 - Staging an unmergeable file takes its lock. If another user holds it, or the branch has a newer revision that changes the file, the whole stage fails and takes no lock: `lore sync`, then stage again.
 - A file is checked on its current and its staged node, so a change of decision that makes a file mergeable or unmergeable takes the lock like an edit.
-- The lock is released when the change is pushed, reset, unstaged clean, committed with no change, or discarded by a forced or reset sync or branch switch. A file left dirty, such as one with an unstaged edit, keeps its lock until it is reset, pushed or released with [`lore lock release`](../reference/lore-cli-commands.md#lore-lock-release).
-- A command that acts on no unmergeable file makes no lock call, except a push, which reads the locks of
-  the files the pushed revisions changed.
+- A push of the branch the instance is on frees the locks you hold on that branch whose file is no longer pending in the instance: not staged, not dirty, not carried by a pending merge, and not changed by a commit that is still unpushed. A reset and an unstage free the lock of the file they abandon at once, unless the file is left dirty or changed by a commit that is still unpushed, which keeps its lock until it is reset, pushed or released with [`lore lock release`](../reference/lore-cli-commands.md#lore-lock-release).
+- A file dropped by a commit with no change, a sync, a branch switch or a restore keeps its lock until the next push of the branch from an instance on it. An online restore pushes a revision, so its own push frees them.
+- A lock you take by hand with `lore lock acquire` on a file that isn't staged is freed by the next push.
+- A lock belongs to your identity, not to an instance. A push from one instance frees the locks of files staged only in another instance of yours on the same branch: take them again with `lore lock acquire` before you push from that one.
+- A command that acts on no unmergeable file makes no lock call, except a push of the current branch, which
+  queries the locks you hold on it (the owner query).
 
 ## Work offline
 

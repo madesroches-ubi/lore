@@ -711,7 +711,7 @@ pub async fn reset(
 
     // Read before anything is changed, so that a lock service that can't be reached fails the
     // reset as a whole.
-    let (release, carried_paths) = prepare_release(
+    let (release, carried_paths) = lock::staging::prepare_abandoned_release(
         &repository,
         branch,
         (
@@ -721,7 +721,8 @@ pub async fn reset(
         &parent_paths,
         options.single_node,
     )
-    .await?;
+    .await
+    .forward_any::<ResetError>("reading the locks of the files the reset discards")?;
 
     let state_target = if revision.is_empty() {
         state_current.clone()
@@ -904,36 +905,6 @@ async fn finish_release(
     }
 }
 
-/// Reads which of the locks on the files a reset of `roots` discards the caller holds, before the
-/// reset changes anything: the files staged or dirty at or below a path, and those a pending merge
-/// carry stages again as unchanged, minus those an unpushed local commit changes.
-async fn prepare_release(
-    repository: &Arc<RepositoryContext>,
-    branch: BranchId,
-    (current, staged): (&Arc<State>, &Arc<State>),
-    roots: &[RelativePath],
-    single_node: bool,
-) -> Result<(lock::staging::Release, Vec<RelativePath>), ResetError> {
-    let mut candidates =
-        if execution_context().globals().dry_run() || lock::staging::holds_no_locks(repository) {
-            Vec::new()
-        } else {
-            lock::staging::pending_files_under(repository, current, staged, roots, single_node)
-                .await
-                .forward_any::<ResetError>("listing the staged files")?
-        };
-    let carried = lock::staging::under_roots(
-        lock::staging::carried_unchanged(repository).await,
-        roots,
-        single_node,
-    );
-    candidates.extend(carried.iter().cloned());
-    let release = lock::staging::Release::prepare_keeping_unpushed(repository, branch, candidates)
-        .await
-        .forward_any::<ResetError>("reading the locks of the files the reset discards")?;
-    Ok((release, carried))
-}
-
 /// Stores `state_staged` where a reset changed it, as the staged anchor, or deletes the anchor
 /// where nothing staged or dirty is left. A dry run stores nothing, though its walk cleared marks.
 async fn store_staged_tree(
@@ -1068,14 +1039,15 @@ pub async fn reset_to_last_merged(
 
     // Read before anything is changed, so that a lock service that can't be reached fails the
     // reset as a whole.
-    let (release, carried_paths) = prepare_release(
+    let (release, carried_paths) = lock::staging::prepare_abandoned_release(
         &repository,
         branch_current,
         (&state_current, &state_staged),
         &paths,
         options.single_node,
     )
-    .await?;
+    .await
+    .forward_any::<ResetError>("reading the locks of the files the reset discards")?;
 
     let stats = Arc::new(reset_stats(
         &layer::list(repository.clone())

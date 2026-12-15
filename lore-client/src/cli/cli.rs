@@ -351,13 +351,15 @@ pub enum LoreCommands {
     Dirty(file::FileDirtyArgs),
     /// Unstage changes to a file or directory
     ///
-    /// Releases the locks that staging took on the files unstaged, except on a file left dirty,
-    /// such as one with an unstaged edit, which keeps its lock until it is reset, pushed or
-    /// released with `lore lock release`.
+    /// Releases the caller's locks on the files unstaged, except on a file left dirty, such as one
+    /// with an unstaged edit, or changed by a commit not yet pushed, which keeps its lock until it
+    /// is reset, pushed or released with `lore lock release`.
     Unstage(file::FileUnstageArgs),
     /// Reset changes to a file or directory
     ///
-    /// Releases the locks that staging took on the files reset.
+    /// Releases the caller's locks on the files reset, except on a file left dirty or changed by a
+    /// commit not yet pushed, which keeps its lock until it is pushed or released with
+    /// `lore lock release`.
     Reset(file::FileResetArgs),
     /// Show differences between two revisions of a file
     Diff(file::FileDiffArgs),
@@ -367,21 +369,24 @@ pub enum LoreCommands {
 
     /// Commit the staged revision
     ///
-    /// A staged unmergeable file whose content is unchanged is released from the stage, and so is
-    /// its lock, unless the commit keeps it staged or the file holds a commit not yet pushed.
+    /// A staged unmergeable file whose content is unchanged is released from the stage, unless the
+    /// commit keeps it staged. Its lock is freed by the next push of the branch.
     Commit(revision::RevisionCommitArgs),
 
     /// Synchronize to a repository state
     ///
-    /// Releases the locks of staged files the sync discards, and takes the locks of staged files
-    /// that carry over and are unmergeable on the incoming revision.
+    /// Takes the locks of staged files that carry over and are unmergeable on the incoming
+    /// revision. The locks of staged files the sync discards are freed by the next push of the
+    /// branch.
     #[clap(visible_alias("synchronize"))]
     Sync(revision::RevisionSyncArgs),
 
     /// Push commits to remote
     ///
-    /// Releases the locks held on the files the pushed commits changed, once the push is
-    /// accepted.
+    /// Once the push of the current branch is done, frees the locks you hold on that branch whose
+    /// file is no longer staged, dirty or carried by a pending merge, and not changed by a commit
+    /// still unpushed. That includes the files the push published and the files a sync, a switch,
+    /// a restore or a commit dropped.
     Push(branch::BranchPushArgs),
 
     /// Lock file
