@@ -35,6 +35,7 @@ use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::layer;
 use crate::layer::Layer;
+use crate::lock;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -43,6 +44,7 @@ use crate::lore_debug;
 use crate::lore_error;
 use crate::lore_info;
 use crate::lore_trace;
+use crate::lore_warn;
 use crate::progress::DiscoveryStats;
 use crate::repository;
 use crate::repository::MERGE_ARTIFACT_SUFFIXES;
@@ -888,9 +890,10 @@ pub(crate) async fn sync(
             {
                 return Err(staged_state_refused());
             }
-            let staged_paths = state::staged_carry::collect_staged_paths(&repository, state_staged)
-                .await
-                .forward::<SyncError>("Failed to collect the staged paths")?;
+            let staged_paths =
+                state::staged_carry::collect_staged_paths(&repository, state_staged, None)
+                    .await
+                    .forward::<SyncError>("Failed to collect the staged paths")?;
             if staged_paths
                 .iter()
                 .any(|staged| staged.kind == state::staged_carry::StagedKind::Unsupported)
@@ -974,6 +977,20 @@ pub(crate) async fn sync(
                 .await?;
             }
 
+            let acquired = match &staged_state {
+                Some(state_staged) => lock::staging::acquire_incoming(
+                    &repository,
+                    anchor_branch,
+                    (&state_target, state_staged),
+                    &[],
+                )
+                .await
+                .forward_any::<SyncError>(
+                    "Failed to take the locks of the files the revision makes unmergeable",
+                )?,
+                None => None,
+            };
+
             lore_info!("Remote and local branch have diverged, performing merge",);
             let merge_options = merge::MergeStartOptions {
                 message: String::new(),
@@ -991,7 +1008,16 @@ pub(crate) async fn sync(
             .await
             .forward::<SyncError>(
                 "Synchronizing with local changes failed to merge with remote revision",
-            )?;
+            );
+            let revision_staged = match revision_staged {
+                Ok(revision_staged) => revision_staged,
+                Err(error) => {
+                    if let Some(locks) = acquired {
+                        locks.release(&repository).await;
+                    }
+                    return Err(error);
+                }
+            };
 
             let state_staged = State::deserialize(repository.clone(), revision_staged)
                 .await
@@ -1020,105 +1046,177 @@ pub(crate) async fn sync(
     let cache_repository = repository.clone();
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
-    with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
-        let forwarded = match &staged_paths {
-            Some(staged_paths) => {
-                refuse_staged_paths_the_revision_changes(
+    let acquired: parking_lot::Mutex<Option<lock::staging::StageLocks>> =
+        parking_lot::Mutex::new(None);
+    let released =
+        with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
+            let forwarded = match &staged_paths {
+                Some(staged_paths) => {
+                    refuse_staged_paths_the_revision_changes(
+                        &repository,
+                        &operation,
+                        (&state_current, &state_target),
+                        staged_paths,
+                        options.forward_changes,
+                    )
+                    .await?
+                }
+                None => Vec::new(),
+            };
+            // Both read once the destinations of the forwarded staged deletes are known, and before
+            // realize changes anything, so a refusal or a lock service that can't be reached leaves
+            // the working tree as it was.
+            if let Some(state_staged) = &staged_state {
+                let destinations = forwarded
+                    .iter()
+                    .map(|staged| staged.path.clone())
+                    .collect::<Vec<_>>();
+                *acquired.lock() = lock::staging::acquire_incoming(
                     &repository,
-                    &operation,
-                    (&state_current, &state_target),
-                    staged_paths,
-                    options.forward_changes,
+                    anchor_branch,
+                    (&state_target, state_staged),
+                    &destinations,
                 )
-                .await?
+                .await
+                .forward_any::<SyncError>(
+                    "Failed to take the locks of the files the revision makes unmergeable",
+                )?;
             }
-            None => Vec::new(),
-        };
-        let cache_task = lore_spawn!(async move {
-            // Ignore errors during caching
-            let _ = cache_state.cache_fragments(cache_repository, false).await;
-        });
-        realize_joining(
-            cache_task,
-            Box::pin(realize_state(
-                repository_current.clone(),
-                repository.clone(),
-                operation.clone(),
-                state_current,
-                state_target,
-                options.clone(),
-            )),
-        )
-        .await?;
-
-        // Safe to handle error when cache task has finished
-        let modified_times = operation.take_modified_times();
-
-        if !layers.is_empty() {
-            Box::pin(sync_layers(
-                operation.clone(),
-                repository_current,
-                repository.clone(),
-                token,
-                layers,
-                options.clone(),
-            ))
+            let release = prepare_release(
+                &repository,
+                anchor_branch,
+                staged_paths.as_deref(),
+                force || options.reset,
+            )
             .await?;
-        }
+            let cache_task = lore_spawn!(async move {
+                // Ignore errors during caching
+                let _ = cache_state.cache_fragments(cache_repository, false).await;
+            });
+            realize_joining(
+                cache_task,
+                Box::pin(realize_state(
+                    repository_current.clone(),
+                    repository.clone(),
+                    operation.clone(),
+                    state_current,
+                    state_target,
+                    options.clone(),
+                )),
+            )
+            .await?;
 
-        if !execution_context().globals().dry_run() {
-            // If the target revision is taken on a different branch, update the
-            // current branch. This allows sync to transparently switch branches.
-            let synced_branch =
-                synced_branch_of(&repository, requested_branch, &state_synced, anchor_branch).await;
-            if synced_branch != anchor_branch
-                && !is_branch_point(&repository, anchor_branch, revision).await
-            {
-                // Warn if another instance has the target branch checked out
-                crate::instance::warn_branch_multiple_instance(&repository, synced_branch).await;
+            // Safe to handle error when cache task has finished
+            let modified_times = operation.take_modified_times();
 
-                crate::instance::store_current_anchor_branch(&repository, synced_branch)
+            if !layers.is_empty() {
+                Box::pin(sync_layers(
+                    operation.clone(),
+                    repository_current,
+                    repository.clone(),
+                    token,
+                    layers,
+                    options.clone(),
+                ))
+                .await?;
+            }
+
+            if !execution_context().globals().dry_run() {
+                // If the target revision is taken on a different branch, update the
+                // current branch. This allows sync to transparently switch branches.
+                let synced_branch =
+                    synced_branch_of(&repository, requested_branch, &state_synced, anchor_branch)
+                        .await;
+                if synced_branch != anchor_branch
+                    && !is_branch_point(&repository, anchor_branch, revision).await
+                {
+                    // Warn if another instance has the target branch checked out
+                    crate::instance::warn_branch_multiple_instance(&repository, synced_branch)
+                        .await;
+
+                    crate::instance::store_current_anchor_branch(&repository, synced_branch)
+                        .await
+                        .forward::<SyncError>("Failed to serialize current revision anchor")?;
+                }
+                crate::instance::store_current_anchor(&repository, revision)
                     .await
                     .forward::<SyncError>("Failed to serialize current revision anchor")?;
-            }
-            crate::instance::store_current_anchor(&repository, revision)
+
+                modified_times.store(repository.clone()).await;
+
+                let staged_paths = staged_paths.as_deref().unwrap_or_default();
+                let carried = if forwarded.is_empty() {
+                    std::borrow::Cow::Borrowed(staged_paths)
+                } else {
+                    std::borrow::Cow::Owned([staged_paths, &forwarded].concat())
+                };
+                let rebased = state::rebase_staged_anchor(
+                    repository.clone(),
+                    &operation,
+                    revision,
+                    force && !view_change,
+                    true,
+                    (!force && !options.reset).then(|| (token, &*carried)),
+                )
                 .await
-                .forward::<SyncError>("Failed to serialize current revision anchor")?;
+                .forward::<SyncError>("Failed to rebase staged anchor");
+                // Once the rebase has stored the staged anchor, the carried files are staged on the
+                // new revision and nothing rolls that back, so the locks taken for them stay even
+                // if a later step fails. A rebase deletes the anchor before it stores the new one,
+                // so one on disk after a failure was stored by it.
+                let anchor_stored = rebased.is_ok()
+                    || crate::instance::load_staged_revision(&repository)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                if anchor_stored {
+                    acquired.lock().take();
+                }
+                rebased?;
 
-            modified_times.store(repository.clone()).await;
+                // A forced or reset sync discards a pending merge, whose carried files are released
+                // with the staged ones.
+                if force || options.reset {
+                    crate::merge_carry::delete(repository.clone())
+                        .await
+                        .forward_any::<SyncError>("Failed to delete the merge carry")?;
+                }
 
-            let staged_paths = staged_paths.as_deref().unwrap_or_default();
-            let carried = if forwarded.is_empty() {
-                std::borrow::Cow::Borrowed(staged_paths)
-            } else {
-                std::borrow::Cow::Owned([staged_paths, &forwarded].concat())
-            };
-            state::rebase_staged_anchor(
-                repository.clone(),
-                &operation,
-                revision,
-                force && !view_change,
-                true,
-                (!force && !options.reset).then(|| (token, &*carried)),
-            )
-            .await
-            .forward::<SyncError>("Failed to rebase staged anchor")?;
+                if let Some(view_file) = view_file {
+                    sync_store_view(&repository, view_file).await?;
+                }
 
-            if let Some(view_file) = view_file {
-                sync_store_view(&repository, view_file).await?;
+                // Set the local branch LATEST to match remote if we synced to that
+                // If we synced to a local revision keep the branch LATEST to not lose
+                // any local history when going backwards
+                if location == LoreBranchLocation::Remote {
+                    sync_store_branch_latest(repository.clone(), target_branch, revision).await?;
+                }
             }
 
-            // Set the local branch LATEST to match remote if we synced to that
-            // If we synced to a local revision keep the branch LATEST to not lose
-            // any local history when going backwards
-            if location == LoreBranchLocation::Remote {
-                sync_store_branch_latest(repository.clone(), target_branch, revision).await?;
+            Ok(release)
+        })
+        .await;
+    let mut released = match released {
+        Ok(released) => released,
+        Err(error) => {
+            let locks = acquired.lock().take();
+            if let Some(locks) = locks {
+                locks.release(&repository).await;
             }
+            return Err(error);
         }
-
-        Ok(())
-    })
-    .await?;
+    };
+    if !execution_context().globals().dry_run() {
+        match released.retain_unpending(&repository).await {
+            Ok(()) => released.apply(&repository).await,
+            Err(error) => lore_warn!(
+                "The sync landed, but reading which files stay staged failed, so their locks \
+                 stay: {error}"
+            ),
+        }
+    }
 
     if !execution_context().globals().dry_run() {
         store_confirmed_latest(&repository, anchor_branch, local_latest, record).await?;
@@ -1969,4 +2067,43 @@ pub async fn unlink_merge_artifacts(operation: &InstanceOperationImpl, path: &Re
         lore_trace!("Delete merge artifact file {artifact}");
         let _ = operation.remove(&artifact).await;
     }
+}
+
+/// Reads which of the locks on the files a sync may leave neither staged nor dirty the caller
+/// holds on `branch`, before the sync changes anything, minus those an unpushed local commit
+/// changes.
+///
+/// A sync that carries its staged state (`carried` is the staged paths it carries) leaves a staged
+/// file only where the revision makes the same change, so only the files staged as deleted or
+/// moved away are candidates. A forced or reset sync (`discards`) discards the staged state: every
+/// file that is staged, dirty or carried by a pending merge is. A plain sync with nothing staged
+/// to carry discards nothing and releases nothing.
+async fn prepare_release(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    carried: Option<&[state::staged_carry::StagedPath]>,
+    discards: bool,
+) -> Result<lock::staging::Release, SyncError> {
+    if discards {
+        return lock::staging::Release::prepare_discarded(repository, branch)
+            .await
+            .forward_any::<SyncError>("reading the locks of the files the sync releases");
+    }
+    let candidates = match carried {
+        Some(carried) => {
+            let (current, _, _) = State::deserialize_current_and_staged(repository.clone())
+                .await
+                .forward::<SyncError>("Failed to deserialize the staged state")?;
+            lock::staging::removed_files(repository, &current, carried)
+                .await
+                .forward_any::<SyncError>("listing the staged deletes")?
+        }
+        None => return Ok(lock::staging::Release::default()),
+    };
+    let candidates = lock::staging::without_unpushed(repository, branch, candidates)
+        .await
+        .forward_any::<SyncError>("reading the unpushed changes of the branch")?;
+    lock::staging::Release::prepare(repository, branch, candidates)
+        .await
+        .forward_any::<SyncError>("reading the locks of the files the sync releases")
 }

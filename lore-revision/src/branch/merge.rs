@@ -45,6 +45,7 @@ use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::link;
 use crate::link::Mount;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -1403,7 +1404,7 @@ async fn merge_start_link(
         .await
         .forward_with::<MergeError, _>(|| format!("staging link pin for {sibling_path}"))?;
     }
-    link::propagate_link_chain(&chain, token, link::LinkPinRealize::WorkingTree)
+    link::propagate_link_chain(&chain, token, link::LinkPinRealize::WorkingTree, None)
         .await
         .forward_with::<MergeError, _>(|| format!("staging the links holding {link_path}"))?;
     // The markers are written over what the pin changes realized at each mount.
@@ -5487,6 +5488,7 @@ async fn apply_diff_grafts(
             repository,
             state_staged,
             None,
+            None,
         ))
         .await
         .forward::<MergeError>("staging the moves of directories the grafts are in")
@@ -6072,7 +6074,7 @@ async fn staged_unchanged_paths(
         }
         .into()
     };
-    let staged = crate::state::staged_carry::collect_staged_paths(repository, state_staged)
+    let staged = crate::state::staged_carry::collect_staged_paths(repository, state_staged, None)
         .await
         .forward::<MergeError>("collecting staged paths")?;
     if staged
@@ -6859,7 +6861,7 @@ async fn roll_back_link_merge_at(
         .serialize_link_merge_state(holder.clone(), &remaining)
         .await
         .forward::<MergeError>("serializing link merge state")?;
-    link::propagate_link_chain(&chain, token, link::LinkPinRealize::WorkingTree)
+    link::propagate_link_chain(&chain, token, link::LinkPinRealize::WorkingTree, None)
         .await
         .forward_with::<MergeError, _>(|| format!("staging the links holding {link_path}"))?;
     restore_rolled_back_conflicts(
@@ -6879,7 +6881,7 @@ async fn roll_back_link_merge_at(
         rows_dropped,
     } = settle_emptied_levels(&chain).await?;
     if pinned < chain.levels.len() || rows_dropped {
-        link::propagate_link_levels(&chain, pinned, token, link::LinkPinRealize::StateOnly)
+        link::propagate_link_levels(&chain, pinned, token, link::LinkPinRealize::StateOnly, None)
             .await
             .forward_with::<MergeError, _>(|| format!("staging the links holding {link_path}"))?;
     }
@@ -7746,6 +7748,7 @@ async fn resolve_single_file(
     relative_path: RelativePath,
     node_link: NodeLink,
     merge_type: MergeType,
+    touched: &Arc<TouchedNodes>,
 ) -> Result<(), MergeError> {
     let (repository, state_staged) = (&mapping.repository, &mapping.state);
     let block_index = NodeBlock::index(node_link.node);
@@ -7791,6 +7794,7 @@ async fn resolve_single_file(
             mapping,
             side.filter(|_| absent),
             &relative_path,
+            touched,
         ))
         .await?;
     }
@@ -7801,6 +7805,7 @@ async fn resolve_single_file(
         (node.parent, node.name_hash),
         |content| content.set_merge_resolved(true),
     );
+    touched.node(repository, node_link.node);
 
     lore_debug!(
         "Resolved {}, node flags {:?}",
@@ -7848,6 +7853,7 @@ async fn stage_resolved_from_working_tree(
     mapping: &NodeMapping,
     side: Option<&State>,
     relative_path: &RelativePath,
+    touched: &Arc<TouchedNodes>,
 ) -> Result<(), MergeError> {
     let Some(below) = relative_path.below_ignore_case(&mapping.path) else {
         return Err(MergeError::internal(
@@ -7860,7 +7866,7 @@ async fn stage_resolved_from_working_tree(
         node_flags: NodeFlags::StagedMerge,
         ..Default::default()
     };
-    let stats = Arc::new(stage::StageStats::default());
+    let stats = Arc::new(stage::StageStats::recording(Some(touched)));
     Box::pin(stage::stage_filesystem_path(
         operation.clone(),
         mapping.clone(),
@@ -8232,11 +8238,11 @@ async fn pin_touched_links(
 async fn resolve_paths(
     operation: &Arc<InstanceOperationImpl>,
     repository: &Arc<RepositoryContext>,
-    state_staged: &Arc<State>,
-    state_current: &State,
+    (state_staged, state_current): (&Arc<State>, &State),
     paths: &LoreArray<LoreString>,
     merge_type: MergeType,
     cache: &mut ResolveCache,
+    touched: &Arc<TouchedNodes>,
 ) -> Result<stage::MountResolve, MergeError> {
     let refusal = stage::ResolveRefusal::new(repository, state_staged);
     // Every path is checked before any is marked, so a refused resolve reports nothing resolved.
@@ -8332,7 +8338,10 @@ async fn resolve_paths(
         .forward::<MergeError>("checking the conflicts at link mounts")?;
     for (mapping, file_path, node_link) in files {
         let side = (mapping.repository.id == repository.id).then_some(state_current);
-        resolve_single_file(operation, &mapping, side, file_path, node_link, merge_type).await?;
+        resolve_single_file(
+            operation, &mapping, side, file_path, node_link, merge_type, touched,
+        )
+        .await?;
     }
     Ok(mounts)
 }
@@ -8370,6 +8379,7 @@ pub async fn merge_resolve(
     // One operation covers every path: resolving reads the working tree to tell a conflict still
     // marked up from one settled, and stages a deleted or missing file from it, removing a
     // directory only the merge's change of the file kept.
+    let touched = Arc::new(TouchedNodes::new(repository.id));
     let missing = if paths.is_empty() {
         None
     } else {
@@ -8378,11 +8388,11 @@ pub async fn merge_resolve(
                 let mounts = resolve_paths(
                     &operation,
                     &repository,
-                    &state_staged,
-                    &state_current,
+                    (&state_staged, &state_current),
                     &paths,
                     merge_type,
                     &mut cache,
+                    &touched,
                 )
                 .await?;
                 Box::pin(mounts.apply(&operation, &repository, &state_staged, token, branch))
@@ -8414,9 +8424,9 @@ pub async fn merge_resolve(
         .serialize(repository.clone(), token)
         .await
         .forward::<MergeError>("serializing staged state")?;
-    crate::instance::store_staged_anchor(&repository, signature)
+    crate::lock::staging::store_staged_anchor_locked(&repository, signature, &touched)
         .await
-        .forward::<MergeError>("storing staged anchor")?;
+        .forward_any::<MergeError>("storing staged anchor")?;
     if let Some(missing) = missing {
         missing
             .create(&repository)

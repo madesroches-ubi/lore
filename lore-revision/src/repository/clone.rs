@@ -1187,6 +1187,9 @@ pub async fn clone(
 
     let repository = local_result?;
     let instance_id = repository.instance_id;
+    if !no_tracking {
+        store_repository_metadata(&repository, repository_data.metadata).await;
+    }
 
     let held = repository.clone();
     let result = clone_into(
@@ -1210,6 +1213,31 @@ pub async fn clone(
     }
 
     result
+}
+
+/// Stores the repository metadata `hash` names, with its hash, in the local repository, so that
+/// what it holds, such as the extension list of unmergeable files, can be read offline. A failure
+/// is a warning: the clone works without it, and reads the metadata from the remote where it can.
+async fn store_repository_metadata(repository: &Arc<RepositoryContext>, hash: Hash) {
+    if hash.is_zero() {
+        return;
+    }
+    let stored = async {
+        let metadata = metadata::Metadata::deserialize(repository.clone(), hash)
+            .await
+            .forward::<CloneError>("Failed to read the repository metadata")?;
+        metadata
+            .serialize(repository.clone())
+            .await
+            .forward::<CloneError>("Failed to store the repository metadata")?;
+        repository::metadata_store_hash(repository.clone(), hash)
+            .await
+            .forward::<CloneError>("Failed to store the repository metadata hash")
+    }
+    .await;
+    if let Err(error) = stored {
+        lore_warn!("The repository metadata is not stored locally: {error}");
+    }
 }
 
 /// Sets on `repository`, the context a clone materializes its files through, what the clone's

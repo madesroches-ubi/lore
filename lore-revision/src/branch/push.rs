@@ -1518,11 +1518,24 @@ async fn push_targets(
     run: &PushRun,
     mut report: Option<&mut PushReport>,
 ) -> Result<(), PushError> {
+    // The revisions the remote accepts on the pushing repository's own branch, in the order they
+    // were offered.
+    let mut accepted = Vec::new();
+    let mut accepted_out = Some(&mut accepted);
     let mut failures = schedule_targets(orders, |target| {
-        let report = if target == 0 { report.take() } else { None };
-        push_target(&targets[target], token, run, report)
+        let (report, accepted) = if target == 0 {
+            (report.take(), accepted_out.take())
+        } else {
+            (None, None)
+        };
+        push_target(&targets[target], token, run, report, accepted)
     })
     .await;
+    // Whatever the other targets' outcome: what the pushing repository's branch took is published.
+    if let Some(root) = targets.first().filter(|root| root.mount.is_none()) {
+        crate::lock::staging::release_pushed(&root.repository, root.branch, &accepted, Vec::new())
+            .await;
+    }
     if failures.is_empty() {
         return Ok(());
     }
@@ -2183,6 +2196,7 @@ async fn push_target(
     token: &RepositoryWriteToken,
     run: &PushRun,
     mut report: Option<&mut PushReport>,
+    mut accepted: Option<&mut Vec<Hash>>,
 ) -> Result<(), PushError> {
     let Some(mut started) = start_target(target, run.dry_run, report.as_deref_mut()).await? else {
         return Ok(());
@@ -2195,7 +2209,7 @@ async fn push_target(
                 pushed.revision,
                 token,
                 run,
-                report.as_deref_mut(),
+                (report.as_deref_mut(), accepted.as_deref_mut()),
             )
             .await?;
         } else {
@@ -2347,7 +2361,7 @@ async fn push_local_revision(
     revision: Hash,
     token: &RepositoryWriteToken,
     run: &PushRun,
-    report: Option<&mut PushReport>,
+    (report, accepted): (Option<&mut PushReport>, Option<&mut Vec<Hash>>),
 ) -> Result<(), PushError> {
     let repository = &target.repository;
     let branch = target.branch;
@@ -2446,6 +2460,9 @@ async fn push_local_revision(
         .await
         .map_err(|err| refused_offer(err, repository.is_link() && plan.diverged))?;
         if response.fast_forward_merged {
+            if let Some(accepted) = accepted {
+                accepted.push(revision);
+            }
             if let Some(report) = report {
                 record_offer(report, &response);
             }
@@ -2473,6 +2490,9 @@ async fn push_local_revision(
             return Ok(());
         }
         refused_answer(&response, run.fast_forward_merge)?;
+        if let Some(accepted) = accepted {
+            accepted.push(revision);
+        }
         if response.revision != current_revision {
             event::LoreEvent::BranchPushRevisionPushUpdate(
                 LoreBranchPushRevisionPushUpdateEventData {

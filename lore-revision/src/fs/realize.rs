@@ -3215,7 +3215,7 @@ pub(crate) fn realize_changes<'a>(
 
         let drained = match staging.as_deref() {
             Some(state) if state.holds_promoted_moves() => Box::pin(
-                crate::file::stage::stage_promoted_moves_of_call(&repository, state, None),
+                crate::file::stage::stage_promoted_moves_of_call(&repository, state, None, None),
             )
             .await
             .forward::<SyncError>("Failed to stage the move of a directory a change is in")

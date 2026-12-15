@@ -145,6 +145,14 @@ impl RefusingRevision {
             ..Self::default()
         }
     }
+
+    /// A service that holds every branch at the revision `latest`.
+    pub(crate) fn holding_latest(latest: Hash) -> Self {
+        Self {
+            answer: BranchQueryAnswer::Latest(latest),
+            ..Self::default()
+        }
+    }
 }
 
 #[async_trait]
@@ -246,6 +254,7 @@ pub(crate) struct RefusingProtocol {
     admin: Option<Arc<dyn Admin>>,
     repository: Option<Arc<dyn Repository>>,
     served: Option<(RepositoryId, Arc<dyn Revision>)>,
+    lock: Option<Arc<dyn Lock>>,
     revision_connects: parking_lot::Mutex<Vec<RepositoryId>>,
 }
 
@@ -256,6 +265,22 @@ impl RefusingProtocol {
         Self {
             repository: Some(repository),
             ..Self::default()
+        }
+    }
+
+    /// The protocol, answering the lock service with `lock` too.
+    pub(crate) fn with_lock(self, lock: Arc<dyn Lock>) -> Self {
+        Self {
+            lock: Some(lock),
+            ..self
+        }
+    }
+
+    /// The protocol, answering the admin service with `admin` too.
+    pub(crate) fn with_admin(self, admin: Arc<dyn Admin>) -> Self {
+        Self {
+            admin: Some(admin),
+            ..self
         }
     }
 
@@ -346,7 +371,7 @@ impl Protocol for RefusingProtocol {
         _: RepositoryId,
         _: &Arc<SuppliedCredentials>,
     ) -> Result<Arc<dyn Lock>, ProtocolError> {
-        Err(refusal())
+        self.lock.clone().ok_or_else(refusal)
     }
 
     async fn environment(
@@ -398,6 +423,12 @@ pub(crate) async fn connected(
         .await
         .expect("the remote advertises no authentication"),
     )
+}
+
+/// An admin service that has nothing to obliterate: the remote doesn't hold the address, which an
+/// obliterate takes as done.
+pub(crate) fn admin_without_content() -> Arc<dyn Admin> {
+    Arc::new(FailingAdmin(ProtocolError::from(NotFound)))
 }
 
 /// An admin service that answers every obliterate with its error.

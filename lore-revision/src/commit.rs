@@ -49,6 +49,8 @@ use crate::interface::LoreMetadataType;
 use crate::interface::LoreString;
 use crate::layer;
 use crate::link;
+use crate::lock;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -881,9 +883,8 @@ async fn commit_staged_with_layers(
     let mut left = LeftToMark::default();
 
     let mut signature = current_revision;
-    let dropped = Arc::new(DroppedUnchanged::new(
-        options.unchanged == CommitUnchanged::Keep,
-    ));
+    let dropped = Arc::new(DroppedUnchanged::new());
+    let mut unchanged_release = lock::staging::Release::default();
     let mut released = false;
     if current_revision != staged_revision {
         lore_debug!(
@@ -915,12 +916,39 @@ async fn commit_staged_with_layers(
             )
             .await
             {
-                Ok(committed) => committed,
+                Ok(committed) => {
+                    match prepare_unchanged_release(
+                        &repository,
+                        current_branch,
+                        options.unchanged,
+                        &dropped,
+                        (merge_parent_self, merge_parent_other),
+                    )
+                    .await
+                    {
+                        Ok(prepared) => unchanged_release = prepared,
+                        Err(err) => {
+                            link_commits
+                                .roll_back_unpublished((&repository, current_branch, committed))
+                                .await;
+                            return Err(err);
+                        }
+                    }
+                    committed
+                }
                 Err(err)
                     if err.is_nothing_staged()
                         && options.unchanged == CommitUnchanged::Release
                         && !dropped.is_empty() =>
                 {
+                    unchanged_release = prepare_unchanged_release(
+                        &repository,
+                        current_branch,
+                        options.unchanged,
+                        &dropped,
+                        (merge_parent_self, merge_parent_other),
+                    )
+                    .await?;
                     Box::pin(release_unchanged(
                         &repository,
                         token,
@@ -965,6 +993,7 @@ async fn commit_staged_with_layers(
             event::metadata::send(&metadata);
         }
     }
+    unchanged_release.apply(&repository).await;
 
     let (dirty_paths, carried) = dirty.carried(pruned, left);
     if !dry_run
@@ -1161,6 +1190,44 @@ async fn modified_times_below_clock(
     Arc::new(RecordedModifiedTimes::below(
         operation.clock_floor(repository).await,
     ))
+}
+
+/// Reads which of the files a commit dropped as unchanged the caller holds the lock of, where the
+/// commit releases them ([`CommitUnchanged::Release`]), before the commit is persisted.
+///
+/// A file an unpushed local commit changes keeps its lock, and so does one a pending merge carry
+/// stages again as unchanged once the commit lands. A commit with no file dropped makes no lock
+/// call.
+async fn prepare_unchanged_release(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    unchanged: CommitUnchanged,
+    dropped: &DroppedUnchanged,
+    (merge_parent_self, merge_parent_other): (Hash, Hash),
+) -> Result<lock::staging::Release, CommitError> {
+    if unchanged != CommitUnchanged::Release {
+        return Ok(lock::staging::Release::default());
+    }
+    let mut candidates = dropped.take();
+    if candidates.is_empty() {
+        return Ok(lock::staging::Release::default());
+    }
+    if let Ok(Some(carry)) = crate::merge_carry::load(repository.clone()).await
+        && crate::merge_carry::matches_parents(&carry, merge_parent_self, merge_parent_other)
+    {
+        let carried = crate::merge_carry::staged_unchanged_paths(&carry);
+        candidates.retain(|path| {
+            !carried
+                .iter()
+                .any(|kept| kept.as_lowercase_str() == path.as_lowercase_str())
+        });
+    }
+    let candidates = lock::staging::without_unpushed(repository, branch, candidates)
+        .await
+        .forward_any::<CommitError>("reading the unpushed changes of the branch")?;
+    lock::staging::Release::prepare(repository, branch, candidates)
+        .await
+        .forward_any::<CommitError>("reading the locks of the files the commit releases")
 }
 
 /// What [`release_unchanged`] ends a commit with, beside the repository and its token.
@@ -1690,6 +1757,9 @@ async fn commit_link_only_moving(
 
     link_modified_times.store(link_repository.clone()).await;
 
+    // What the commit stages in the parent's own tree, for its lock step: the pins of the links it
+    // commits are changes inside a link, and a directory holding one moves with its files.
+    let touched = TouchedNodes::new(repository.id);
     repin_mounts_of_committed(
         operation,
         (&owner_repository, &owner_state),
@@ -1701,6 +1771,7 @@ async fn commit_link_only_moving(
         (Some(link_staged_revision), link_signature),
     )
     .await?;
+    touched.linked();
 
     for i in (0..chain.levels.len()).rev() {
         let level = &chain.levels[i];
@@ -1789,6 +1860,7 @@ async fn commit_link_only_moving(
             (child_staged, child_signature),
         )
         .await?;
+        touched.linked();
     }
 
     // The commit holds the merges of the link and of the links on the way to it, so the rows the
@@ -1799,11 +1871,13 @@ async fn commit_link_only_moving(
         && !state_parent_staged.link_merge_hash().is_zero()
         && settle_committed_link_rows(&repository, &state_parent_staged, outermost).await?;
 
-    if state_parent_staged.holds_promoted_moves() {
+    let promoted = state_parent_staged.holds_promoted_moves();
+    if promoted {
         Box::pin(crate::file::stage::stage_promoted_moves_of_call(
             &repository,
             &state_parent_staged,
             None,
+            Some(&touched),
         ))
         .await
         .forward::<CommitError>("Failed to stage the move of a directory holding the link")?;
@@ -1814,9 +1888,19 @@ async fn commit_link_only_moving(
             .await
             .forward::<CommitError>("Failed to serialize parent state")?;
 
-        crate::instance::store_staged_anchor(&repository, parent_signature)
+        if promoted {
+            crate::lock::staging::store_staged_anchor_locked(
+                &repository,
+                parent_signature,
+                &touched,
+            )
             .await
-            .forward::<CommitError>("Failed to store staged anchor")?;
+            .forward_any::<CommitError>("Failed to store staged anchor")?;
+        } else {
+            crate::instance::store_staged_anchor(&repository, parent_signature)
+                .await
+                .forward::<CommitError>("Failed to store staged anchor")?;
+        }
     }
     // Only a commit that ends a merge restores its carry, so that is boxed rather than held by
     // every link's commit.
@@ -4746,34 +4830,31 @@ pub(crate) struct Gone {
 }
 
 /// The staged files a commit found carry no change, which it dropped from the staged state: the
-/// content and the mode of each are the current revision's. Counted always, and their paths
-/// collected only for a commit that stages them again ([`CommitUnchanged::Keep`]).
+/// content and the mode of each are the current revision's. Counted, and their paths collected, for
+/// a commit that stages them again ([`CommitUnchanged::Keep`]) or releases their locks
+/// ([`CommitUnchanged::Release`]).
 pub(crate) struct DroppedUnchanged {
     count: AtomicUsize,
-    paths: Option<parking_lot::Mutex<Vec<RelativePath>>>,
+    paths: parking_lot::Mutex<Vec<RelativePath>>,
 }
 
 impl DroppedUnchanged {
-    /// A collector that counts the files, and collects their paths where `collect_paths` is set.
-    fn new(collect_paths: bool) -> Self {
+    /// A collector that counts the files and collects their paths.
+    fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
-            paths: collect_paths.then(parking_lot::Mutex::default),
+            paths: parking_lot::Mutex::default(),
         }
     }
 
     fn push(&self, path: &RelativePath) {
         self.count.fetch_add(1, Ordering::Relaxed);
-        if let Some(paths) = &self.paths {
-            paths.lock().push(path.clone());
-        }
+        self.paths.lock().push(path.clone());
     }
 
     /// The paths collected so far, which the collector no longer holds.
     fn take(&self) -> Vec<RelativePath> {
-        self.paths
-            .as_ref()
-            .map_or_else(Vec::new, |paths| std::mem::take(&mut *paths.lock()))
+        std::mem::take(&mut *self.paths.lock())
     }
 
     fn is_empty(&self) -> bool {
@@ -8705,6 +8786,7 @@ pub(crate) async fn prune_dirty_for_commit(
         Box::pin(crate::file::stage::stage_promoted_moves_of_call(
             &repository,
             &state,
+            None,
             None,
         ))
         .await

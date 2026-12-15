@@ -222,9 +222,11 @@ pub(super) async fn flush_state(
             .await
             .forward::<DependencyError>("serializing state")?;
 
-        crate::instance::store_staged_anchor(repository, signature)
+        // A dependency is a file's metadata alone: it stages no file, so takes no lock.
+        let touched = crate::lock::staging::TouchedNodes::new(repository.id);
+        crate::lock::staging::store_staged_anchor_locked(repository, signature, &touched)
             .await
-            .forward::<DependencyError>("flushing stores and serializing staged anchor")?;
+            .forward_any::<DependencyError>("flushing stores and serializing staged anchor")?;
     }
 
     Ok(())

@@ -28,6 +28,7 @@ use crate::fs::realize::VerifiedChanges;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -2494,12 +2495,16 @@ impl ResolvedLinkChain {
 /// `realize` applies to the outermost link's pin, whose change realizes the whole chain's at the
 /// link's path in the repository the chain starts from, which is the working tree's path for a
 /// chain resolved from the instance's root.
+///
+/// The moves the top-level state stages are recorded in `touched`, where the caller takes the locks
+/// of the files its staging changes.
 pub async fn propagate_link_chain(
     chain: &ResolvedLinkChain,
     token: &RepositoryWriteToken,
     realize: LinkPinRealize,
+    touched: Option<&TouchedNodes>,
 ) -> Result<(), LinkError> {
-    propagate_link_levels(chain, chain.levels.len(), token, realize).await
+    propagate_link_levels(chain, chain.levels.len(), token, realize, touched).await
 }
 
 /// [`propagate_link_chain`] through the outermost `levels` of `chain` alone, where the levels
@@ -2509,6 +2514,7 @@ pub async fn propagate_link_levels(
     levels: usize,
     token: &RepositoryWriteToken,
     realize: LinkPinRealize,
+    touched: Option<&TouchedNodes>,
 ) -> Result<(), LinkError> {
     // Inner -> outer: serialize each child before repinning its parent.
     for i in (0..levels).rev() {
@@ -2516,7 +2522,7 @@ pub async fn propagate_link_levels(
         let (child_state, child_repository) = chain.child_at(i);
 
         child_state.reparent_onto(level.old_signature);
-        drain_promoted_moves(&child_repository, &child_state).await?;
+        drain_promoted_moves(&child_repository, &child_state, None).await?;
         let new_signature = child_state
             .serialize(child_repository.clone(), token)
             .await
@@ -2542,7 +2548,7 @@ pub async fn propagate_link_levels(
         Some(level) => (&level.repository, &level.state),
         None => (&chain.innermost.repository, &chain.innermost.state),
     };
-    drain_promoted_moves(top_repository, top_state).await
+    drain_promoted_moves(top_repository, top_state, touched).await
 }
 
 /// Stages `new_signature` as the pin of `level`'s link, a link of the instance's own repository,
@@ -2585,12 +2591,13 @@ async fn stage_level_pin(
 
 /// Stages each whole move a staged climb in `state` promoted, a link's repin or its add among
 /// them, as staging inside the directory does
-/// ([`crate::file::stage::stage_queued_promoted_moves`]).
+/// ([`crate::file::stage::stage_queued_promoted_moves`]), recording them in `touched`.
 async fn drain_promoted_moves(
     repository: &Arc<RepositoryContext>,
     state: &State,
+    touched: Option<&TouchedNodes>,
 ) -> Result<(), LinkError> {
-    crate::file::stage::stage_queued_promoted_moves(repository, state)
+    crate::file::stage::stage_queued_promoted_moves(repository, state, touched)
         .await
         .forward::<LinkError>("Failed to stage the move of a directory holding a link")
 }

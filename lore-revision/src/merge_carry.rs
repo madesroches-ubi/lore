@@ -314,6 +314,49 @@ pub async fn delete(repository: Arc<RepositoryContext>) -> Result<(), UnhandledE
     Ok(())
 }
 
+/// Whether `carry` records the merge of the two revisions `parent_self` and `parent_other`, in
+/// either order.
+pub fn matches_parents(carry: &MergeCarry, parent_self: Hash, parent_other: Hash) -> bool {
+    (carry.parent_self == parent_self && carry.parent_other == parent_other)
+        || (carry.parent_self == parent_other && carry.parent_other == parent_self)
+}
+
+/// The paths `carry` stages again as unchanged files once the merge is committed or aborted.
+pub fn staged_unchanged_paths(carry: &MergeCarry) -> Vec<RelativePath> {
+    carry
+        .paths
+        .iter()
+        .filter(|carried| carried.kind == CarryKind::StagedUnchanged)
+        .map(|carried| carried.path.clone())
+        .collect()
+}
+
+/// Takes `paths` out of the carry the repository holds, so that the commit or the abort of the
+/// merge doesn't stage them again. Rewrites the carry, and leaves it alone where it holds none of
+/// them.
+pub async fn remove_paths(
+    repository: Arc<RepositoryContext>,
+    paths: &[RelativePath],
+) -> Result<(), UnhandledError> {
+    let Some(carry) = load(repository.clone()).await? else {
+        return Ok(());
+    };
+    let kept: Vec<CarriedPath> = carry
+        .paths
+        .iter()
+        .filter(|carried| {
+            !paths
+                .iter()
+                .any(|path| path.as_lowercase_str() == carried.path.as_lowercase_str())
+        })
+        .cloned()
+        .collect();
+    if kept.len() == carry.paths.len() {
+        return Ok(());
+    }
+    store(repository, carry.parent_self, carry.parent_other, &kept).await
+}
+
 /// Returns the carry paths if and only if the blob's two parent revisions
 /// match the given pair (order-insensitive — the merge state may have
 /// recorded them in either slot). Always clears the carry afterwards so a

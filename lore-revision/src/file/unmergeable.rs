@@ -15,9 +15,11 @@ use lore_error_set::prelude::*;
 use serde::Serialize;
 
 use crate::errors::AddressNotFound;
+use crate::errors::BranchAdvanced;
 use crate::errors::Disconnected;
 use crate::errors::InvalidArguments;
 use crate::errors::InvalidPath;
+use crate::errors::LockNotOwned;
 use crate::errors::Maintenance;
 use crate::errors::NoRemote;
 use crate::errors::NodeNotFound;
@@ -34,6 +36,7 @@ use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::interface::LoreString;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::execution_context;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -56,6 +59,8 @@ use crate::util::serde::u8_as_bool;
 
 #[error_set]
 pub enum UnmergeableError {
+    BranchAdvanced,
+    LockNotOwned,
     InvalidArguments,
     InvalidPath,
     NodeNotFound,
@@ -224,6 +229,8 @@ pub fn set(
             &repository.filter
         };
         let mut extensions = ExtensionList::Unread;
+        let mut reports = Vec::new();
+        let touched = TouchedNodes::new(repository.id);
         let mut files = Files::new(view);
         for named in resolve(&state, &repository, paths, view).await? {
             files.start(named);
@@ -231,17 +238,17 @@ pub fn set(
                 let Some((node_id, mut node)) = files.next(&state, &repository).await? else {
                     break;
                 };
-                stage_decision(&state, &repository, node_id, &node, bits)
+                stage_decision(&state, &repository, node_id, &node, bits, &touched)
                     .await
                     .forward_any::<UnmergeableError>("staging the file's decision")?;
                 node.mode = (node.mode & !NodeFileMode::UNMERGEABLE) | bits;
                 let (unmergeable, source) =
                     unmergeability(&repository, local, &mut extensions, &node, files.name()).await;
-                report(files.path(), unmergeable, source);
+                reports.push((files.path().to_string(), unmergeable, source));
             }
         }
 
-        crate::file::stage::stage_queued_promoted_moves(&repository, &state)
+        crate::file::stage::stage_queued_promoted_moves(&repository, &state, Some(&touched))
             .await
             .forward_any::<UnmergeableError>("staging the moves the files' staging promoted")?;
         if state.is_dirty() {
@@ -250,9 +257,12 @@ pub fn set(
                 .serialize(repository.clone(), token)
                 .await
                 .forward_any::<UnmergeableError>("storing the staged revision")?;
-            crate::instance::store_staged_anchor(&repository, signature)
+            crate::lock::staging::store_staged_anchor_locked(&repository, signature, &touched)
                 .await
-                .forward::<UnmergeableError>("storing the staged revision anchor")?;
+                .forward_any::<UnmergeableError>("storing the staged revision anchor")?;
+        }
+        for (path, unmergeable, source) in reports {
+            report(&path, unmergeable, source);
         }
         Ok(())
     }
@@ -306,7 +316,7 @@ pub fn show(
 /// decision where its record carries one, and otherwise the repository's extension list, read into
 /// `extensions` the first time a file needs it ([`extension_list`]), or
 /// [`LoreUnmergeableSource::ListUnavailable`] where it can't be read.
-async fn unmergeability(
+pub(crate) async fn unmergeability(
     repository: &Arc<RepositoryContext>,
     local: bool,
     extensions: &mut ExtensionList,
@@ -328,7 +338,7 @@ async fn unmergeability(
 }
 
 /// The repository's extension list, as [`set`] and [`show`] hold it.
-enum ExtensionList {
+pub(crate) enum ExtensionList {
     /// Not read yet: no file has needed it.
     Unread,
     /// The list, empty where the repository sets none.
@@ -361,13 +371,14 @@ async fn extension_list(repository: &Arc<RepositoryContext>, local: bool) -> Ext
 }
 
 /// Gives the file `node_id`, whose record is `node`, the decision whose flags are `bits`, and
-/// stages it, where its decision is another.
+/// stages it, where its decision is another, recording it in `touched`.
 async fn stage_decision(
     state: &State,
     repository: &Arc<RepositoryContext>,
     node_id: NodeID,
     node: &Node,
     bits: u16,
+    touched: &TouchedNodes,
 ) -> Result<(), StateError> {
     if node.mode & NodeFileMode::UNMERGEABLE == bits {
         return Ok(());
@@ -387,6 +398,7 @@ async fn stage_decision(
     state
         .node_mark(repository, node_id, Mark::staged(staged, true))
         .await?;
+    touched.node(repository, node_id);
     Ok(())
 }
 

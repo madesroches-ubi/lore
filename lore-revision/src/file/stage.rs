@@ -21,6 +21,7 @@ use crate::interface::LoreString;
 use crate::layer;
 use crate::link::LinkTracker;
 use crate::link::LinkedState;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::lore_debug;
@@ -1099,7 +1100,10 @@ async fn stage_from(
     lore_debug!("Stage options: {:?}", options);
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
-    let stats = Arc::new(StageStats::default());
+    // The nodes this stage changes, which its lock step reads. A carried stage takes no lock here:
+    // its caller stages the carried state in one piece.
+    let touched = Arc::new(TouchedNodes::new(repository.id));
+    let stats = Arc::new(StageStats::recording(carried.is_none().then_some(&touched)));
     let link_tracker = LinkTracker::new();
     // Where nothing is staged yet `state` is `state_current` itself, which still answers
     // exactly: a walk adds nodes only for entries the file system holds.
@@ -1230,6 +1234,7 @@ async fn stage_from(
                 &repository,
                 state_current.revision(),
                 &state,
+                carried.is_none().then_some(&*touched),
             ))
             .await?;
             stats
@@ -1274,7 +1279,7 @@ async fn stage_from(
     // current_revision purely from set_revision_number/set_parent_self
     // metadata writes, tricking commit into trying to commit an empty parent.
     let parent_mutated = (main_count > 0 || diff_discarded)
-        && (state.is_dirty() || link_tracker.has_modifications());
+        && (state.is_dirty() || link_tracker.has_modifications() || !touched.is_empty());
     if discarded && leaves_nothing_staged(&repository, &state, &link_tracker).await? {
         // A discard can leave nothing staged or dirty, which an unstage leaves with no staged
         // state at all.
@@ -1313,9 +1318,13 @@ async fn stage_from(
             if signature != current_revision {
                 staged_revision = signature;
                 if !execution_context().globals().dry_run() {
-                    crate::instance::store_staged_anchor(&repository, signature)
-                        .await
-                        .forward::<StageError>("Failed to serialize staged anchor")?;
+                    crate::lock::staging::store_staged_anchor_locked(
+                        &repository,
+                        signature,
+                        &touched,
+                    )
+                    .await
+                    .forward_any::<StageError>("Failed to serialize staged anchor")?;
                 }
             }
 
@@ -1710,6 +1719,7 @@ pub async fn stage_promoted_moves(
     repository: &Arc<RepositoryContext>,
     base: Hash,
     state: &State,
+    touched: Option<&TouchedNodes>,
 ) -> Result<u64, StageError> {
     let mut name = String::new();
     let mut staged = 0;
@@ -1727,7 +1737,7 @@ pub async fn stage_promoted_moves(
                 continue;
             }
             Box::pin(stage_directory_move(
-                repository, base, state, directory, &mut name,
+                repository, base, state, directory, &mut name, touched,
             ))
             .await?;
             staged += 1;
@@ -1738,12 +1748,14 @@ pub async fn stage_promoted_moves(
 /// [`stage_promoted_moves`] of `state`, against the revision it was loaded from, under the State's
 /// moves permit, as staging a directory's move marks its children: `permit`, where the caller holds
 /// it, and one it takes otherwise. The queue is the State's, so a call stages a move another
-/// call's climb queued as well, which that call then finds staged. Boxed by its callers, which
-/// take it only where a climb promoted a move ([`State::holds_promoted_moves`]).
+/// call's climb queued as well, which that call then finds staged. Each move is recorded in
+/// `touched`, where the caller takes the locks of what it stages. Boxed by its callers, which take
+/// it only where a climb promoted a move ([`State::holds_promoted_moves`]).
 pub async fn stage_promoted_moves_of_call(
     repository: &Arc<RepositoryContext>,
     state: &State,
     permit: Option<&crate::state::MovesPermit<'_>>,
+    touched: Option<&TouchedNodes>,
 ) -> Result<u64, StageError> {
     let _taken = match permit {
         Some(_) => None,
@@ -1754,7 +1766,7 @@ pub async fn stage_promoted_moves_of_call(
                 .forward::<StageError>("Failed to take the moves permit")?,
         ),
     };
-    stage_promoted_moves(repository, state.built_on(), state).await
+    stage_promoted_moves(repository, state.built_on(), state, touched).await
 }
 
 /// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
@@ -1763,13 +1775,16 @@ pub async fn stage_promoted_moves_of_call(
 pub(crate) async fn stage_queued_promoted_moves(
     repository: &Arc<RepositoryContext>,
     state: &State,
+    touched: Option<&TouchedNodes>,
 ) -> Result<(), StageError> {
     if !state.holds_promoted_moves() {
         return Ok(());
     }
-    Box::pin(stage_promoted_moves_of_call(repository, state, None))
-        .await
-        .map(drop)
+    Box::pin(stage_promoted_moves_of_call(
+        repository, state, None, touched,
+    ))
+    .await
+    .map(drop)
 }
 
 /// Stages the move of `directory`, marked dirty as moved, whole: it and each node below it that
@@ -1778,14 +1793,19 @@ pub(crate) async fn stage_queued_promoted_moves(
 /// [`stage_move`] marks them. A change of a node's own stays dirty: a move of its own, an add, a
 /// deletion, and an edit, which a node that moves with the directory keeps as a modification
 /// alone, with no staged mark beside it, as the two halves share their action bits. `name` is a
-/// buffer kept across nodes.
+/// buffer kept across nodes. The directory is recorded in `touched` as moved with all below it,
+/// where the caller takes the locks of what it stages.
 pub(crate) async fn stage_directory_move(
     repository: &Arc<RepositoryContext>,
     base: Hash,
     state: &State,
     directory: NodeID,
     name: &mut String,
+    touched: Option<&TouchedNodes>,
 ) -> Result<(), StageError> {
+    if let Some(touched) = touched {
+        touched.subtree(repository, directory);
+    }
     let moved_alone = NodeFlags::DirtyMove.bits();
     let move_bit = NodeFlags::DirtyMove & NodeFlags::ActionBits;
     state
@@ -1952,7 +1972,8 @@ pub async fn stage_merge(
     })
     .send();
 
-    let stats = Arc::new(StageStats::default());
+    let touched = Arc::new(TouchedNodes::new(repository.id));
+    let stats = Arc::new(StageStats::recording(Some(&touched)));
     // One operation covers every path: one per path would freeze a filesystem per path.
     // Nothing is written: the conflict is recorded in the staged state.
     with_operation(repository.file_system(), async |operation| {
@@ -1976,9 +1997,9 @@ pub async fn stage_merge(
         .await
         .forward::<StageError>("Failed to serialize staged revision state")?;
     if !execution_context().globals().dry_run() {
-        crate::instance::store_staged_anchor(&repository, signature)
+        crate::lock::staging::store_staged_anchor_locked(&repository, signature, &touched)
             .await
-            .forward::<StageError>("Failed to serialize staged anchor")?;
+            .forward_any::<StageError>("Failed to serialize staged anchor")?;
     }
 
     event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
@@ -2064,12 +2085,14 @@ pub async fn stage_move(
     let current_revision = state_current.revision();
     let state = state_staged.unwrap_or(state_current);
 
+    let touched = Arc::new(TouchedNodes::new(repository.id));
     stage_move_into(
         &repository,
         (current_revision, &state),
         None,
         (&from_path, &to_path),
         options,
+        Some(&touched),
     )
     .await?;
 
@@ -2081,9 +2104,9 @@ pub async fn stage_move(
         .await
         .forward::<StageError>("Failed to serialize staged revision state")?;
     if !execution_context().globals().dry_run() {
-        crate::instance::store_staged_anchor(&repository, signature)
+        crate::lock::staging::store_staged_anchor_locked(&repository, signature, &touched)
             .await
-            .forward::<StageError>("Failed to serialize staged anchor")?;
+            .forward_any::<StageError>("Failed to serialize staged anchor")?;
     }
 
     event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
@@ -2100,13 +2123,15 @@ pub async fn stage_move(
 /// stores an anchor, which its caller does once for the moves it stages.
 ///
 /// The working tree is read through `operation` where given, which is the one operation its
-/// caller holds, and otherwise through one of its own.
+/// caller holds, and otherwise through one of its own. The node moved, and the one it replaces,
+/// are recorded in `touched`, where the caller takes the locks of what it stages.
 pub(crate) async fn stage_move_into(
     repository: &Arc<RepositoryContext>,
     (current_revision, state): (Hash, &Arc<State>),
     operation: Option<&Arc<InstanceOperationImpl>>,
     (from_path, to_path): (&RelativePath, &RelativePath),
     options: StageOptions,
+    touched: Option<&Arc<TouchedNodes>>,
 ) -> Result<(), StageError> {
     let repository = repository.clone();
     let state = state.clone();
@@ -2168,7 +2193,7 @@ pub(crate) async fn stage_move_into(
         .await
         .forward_with::<StageError, _>(|| format!("looking up the move target {to_path}"))?;
 
-    let stats = Arc::new(StageStats::default());
+    let stats = Arc::new(StageStats::recording(touched));
 
     let mut parent_options = options;
     parent_options.no_children = true;
@@ -2250,6 +2275,11 @@ pub(crate) async fn stage_move_into(
         .node_move(repository.clone(), from_node, parent, name, own)
         .await
         .forward::<StageError>("Failed to move the node")?;
+    if is_directory {
+        stats.touch_subtree(&repository, from_node);
+    } else if is_file {
+        stats.touch_file(&repository, from_node);
+    }
     // A target the move replaces is staged as deleted once the node has left it, as its deletion
     // reaches every node below it: a directory moved over the one above it was below it until
     // now. A rename of the case alone finds the node itself as its target.
@@ -2294,7 +2324,8 @@ pub(crate) async fn stage_move_into(
             .await
             .forward::<StageError>("Failed to stage the directory the node left")?;
     }
-    let promoted = stage_promoted_moves(&repository, current_revision, &state).await?;
+    let promoted =
+        stage_promoted_moves(&repository, current_revision, &state, touched.map(|t| &**t)).await?;
     stats
         .directory_move_count
         .fetch_add(promoted, Ordering::Relaxed);

@@ -10,8 +10,11 @@ use crate::errors::*;
 use crate::event;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::with_operation;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Address;
+use crate::lore::Hash;
 use crate::node::NodeFlags;
+use crate::node::NodeID;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::stage::StageStats;
@@ -159,17 +162,36 @@ pub(crate) async fn obliterate_file(
         .into());
     }
 
-    obliterate_address(repository.clone(), node.address).await?;
+    let ObliteratedStage { signature, locks } =
+        stage_obliterated(&repository, token, &state, &relative_path, node_id).await?;
+    // The locks were taken, and the files checked for staleness, before anything was destroyed.
+    let finished = finish_obliterate(&repository, &relative_path, node.address, signature).await;
+    if finished.is_err()
+        && let Some(locks) = locks
+    {
+        locks.release(&repository).await;
+    }
+    finished
+}
 
-    with_operation(repository.file_system(), async |operation| {
-        operation
-            .remove_recursive(&relative_path)
-            .await
-            .forward::<ObliterateError>("Failed to remove the obliterated path")
-    })
-    .await?;
+/// The staged state of an obliterate, and the locks taken for it.
+struct ObliteratedStage {
+    signature: Hash,
+    locks: Option<crate::lock::staging::StageLocks>,
+}
 
-    let stage_stats = Arc::new(StageStats::default());
+/// Stages the delete of the file at `relative_path`, whose node is `node_id` in `state`, with the
+/// moves of the directories it promotes, and takes the locks of every file the staged state
+/// changes, both paths of a move included, before the caller destroys any content.
+async fn stage_obliterated(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state: &Arc<state::State>,
+    relative_path: &RelativePath,
+    node_id: NodeID,
+) -> Result<ObliteratedStage, ObliterateError> {
+    let touched = Arc::new(TouchedNodes::new(repository.id));
+    let stage_stats = Arc::new(StageStats::recording(Some(&touched)));
 
     stage_delete(
         repository.clone(),
@@ -184,9 +206,10 @@ pub(crate) async fn obliterate_file(
     .forward::<ObliterateError>("Failed to stage deleted path")?;
     if state.holds_promoted_moves() {
         Box::pin(crate::file::stage::stage_promoted_moves_of_call(
-            &repository,
-            &state,
+            repository,
+            state,
             None,
+            Some(&touched),
         ))
         .await
         .forward::<ObliterateError>("Failed to stage the move of a directory the path is in")?;
@@ -196,9 +219,33 @@ pub(crate) async fn obliterate_file(
         .serialize(repository.clone(), token)
         .await
         .forward::<ObliterateError>("Failed to serialize staged obliterate state")?;
-    crate::instance::store_staged_anchor(&repository, signature)
+    let locks = crate::lock::staging::take_stage_locks(repository, signature, &touched)
         .await
-        .forward::<ObliterateError>("Failed to serialize revision anchor")?;
+        .forward_any::<ObliterateError>("taking the locks of the obliterated path")?;
+    Ok(ObliteratedStage { signature, locks })
+}
+
+/// Obliterates the content at `address`, removes the file at `relative_path` from the working
+/// tree, and stores the anchor of the staged revision `signature`.
+async fn finish_obliterate(
+    repository: &Arc<RepositoryContext>,
+    relative_path: &RelativePath,
+    address: Address,
+    signature: Hash,
+) -> Result<(), ObliterateError> {
+    obliterate_address(repository.clone(), address).await?;
+
+    with_operation(repository.file_system(), async |operation| {
+        operation
+            .remove_recursive(relative_path)
+            .await
+            .forward::<ObliterateError>("Failed to remove the obliterated path")
+    })
+    .await?;
+
+    crate::instance::store_staged_anchor(repository, signature)
+        .await
+        .forward_any::<ObliterateError>("Failed to serialize revision anchor")?;
 
     Ok(())
 }

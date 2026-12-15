@@ -39,6 +39,7 @@ use crate::interface::LoreArray;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::link;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -266,9 +267,35 @@ pub struct StageStats {
     directory_checked_count: AtomicU64,
     file_checked_count: AtomicU64,
     task_count: AtomicU64,
+    /// The nodes the command changes, which its lock step reads in place of listing the staged
+    /// state. `None` for a stage that takes no lock.
+    pub(crate) touched: Option<Arc<TouchedNodes>>,
 }
 
 impl StageStats {
+    /// Counts that record the nodes they stage in `touched`.
+    pub(crate) fn recording(touched: Option<&Arc<TouchedNodes>>) -> Self {
+        Self {
+            touched: touched.cloned(),
+            ..Self::default()
+        }
+    }
+
+    /// Records the file `id` of the state `repository` reads as changed by the stage.
+    pub(crate) fn touch_file(&self, repository: &RepositoryContext, id: NodeID) {
+        if let Some(touched) = &self.touched {
+            touched.node(repository, id);
+        }
+    }
+
+    /// Records the directory `id` of the state `repository` reads, and all below it, as changed by
+    /// the stage.
+    pub(crate) fn touch_subtree(&self, repository: &RepositoryContext, id: NodeID) {
+        if let Some(touched) = &self.touched {
+            touched.subtree(repository, id);
+        }
+    }
+
     /// Counts one node staged under `action`, against the directory tally or the file one as
     /// its kind asks.
     fn record_action(&self, action: LoreFileAction, is_directory: bool) {
@@ -2805,6 +2832,9 @@ pub(crate) async fn stage_merge_path(
             )
             .await
             .forward::<StageError>("Failed to mark node as staged")?;
+        if !change.resolved_side().flags.is_directory() {
+            stats.touch_file(&repository, change.to.mapping.node);
+        }
 
         stats.record_action(
             LoreFileAction::from(change.action),
@@ -2830,6 +2860,9 @@ pub(crate) async fn stage_merge_path(
             )
             .await
             .forward::<StageError>("Failed to mark node as staged")?;
+        if !change.resolved_side().flags.is_directory() {
+            stats.touch_file(&repository, change.to.mapping.node);
+        }
 
         stats.record_action(
             LoreFileAction::from(change.action),
@@ -2939,6 +2972,9 @@ async fn stage_delete_node(
         .node_mark(repository, node_id, mark)
         .await
         .forward::<StageError>("Failed to mark node as staged")?;
+    if node.is_file() {
+        stats.touch_file(repository, node_id);
+    }
 
     if let Some(tracker) = link_tracker {
         tracker.on_node_changed(repository);
@@ -3318,7 +3354,7 @@ fn stage_absent_delete(
             }
         }
 
-        stage_delete_node(
+        let deleted = stage_delete_node(
             &repository,
             &state,
             &relative_path,
@@ -3328,6 +3364,10 @@ fn stage_absent_delete(
             link_tracker.as_ref(),
         )
         .await?;
+        if named_hiding_below && deleted.is_some() {
+            // The directory alone is marked, its children staying as they are in the staged state.
+            stats.touch_subtree(&repository, node_id);
+        }
         Ok(Absence::Deleted)
     }
 }
@@ -3360,6 +3400,8 @@ async fn stage_absent_children(
 
     let mut settled = AbsentChildren::of(keeps_partial, false);
     let mut had_child = false;
+    // Whether a child is left as it is, which the deletion of the directory then deletes with it.
+    let mut left_below = false;
     while let Some((child_node_id, child_held, child_name)) = children
         .next()
         .await
@@ -3381,25 +3423,26 @@ async fn stage_absent_children(
             .await
             .forward::<StageError>("Failed to read the revision the staged tree was built on")?;
         if reason.is_some() {
+            left_below = true;
             settled.add(Absence::NeverHeld);
             continue;
         }
-        settled.add(
-            stage_absent_delete_recurse(
-                repository.clone(),
-                state.clone(),
-                child_path,
-                child_node_id,
-                child_held,
-                node_flags,
-                stats.clone(),
-                link_tracker.cloned(),
-                child_states,
-                force,
-                keeps_partial,
-            )
-            .await?,
-        );
+        let absence = stage_absent_delete_recurse(
+            repository.clone(),
+            state.clone(),
+            child_path,
+            child_node_id,
+            child_held,
+            node_flags,
+            stats.clone(),
+            link_tracker.cloned(),
+            child_states,
+            force,
+            keeps_partial,
+        )
+        .await?;
+        left_below |= absence != Absence::Deleted;
+        settled.add(absence);
     }
 
     if !had_child
@@ -3414,11 +3457,16 @@ async fn stage_absent_children(
     {
         return Ok(Absence::NeverHeld);
     }
-    Ok(settled.settle(
-        repository
-            .filter
-            .creates_directory(states, relative_path, !had_child),
-    ))
+    let absence = settled.settle(repository.filter.creates_directory(
+        states,
+        relative_path,
+        !had_child,
+    ));
+    if left_below && absence == Absence::Deleted {
+        // What the stage left as it was goes with the directory its caller marks deleted.
+        stats.touch_subtree(repository, node_id);
+    }
+    Ok(absence)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5427,6 +5475,9 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             .node_mark(&repository, node_id, mark)
             .await
             .forward::<StageError>("Failed to mark node as staged")?;
+        if !info.is_dir() {
+            stats.touch_file(&repository, node_id);
+        }
 
         if let Some(ref tracker) = link_tracker {
             tracker.on_node_changed(&repository);
@@ -5475,6 +5526,9 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
     let node = block.node(node_index);
     let mut event_action = None;
     let mut from_path = None;
+    // Whether this call marks the node, which the lock step then reads, as it does a node staged
+    // already.
+    let mut marked = false;
     #[cfg(feature = "state-hooks")]
     crate::state::node::hooks::reached(crate::state::node::hooks::Point::StageWindow).await;
 
@@ -5494,6 +5548,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             .node_mark(&repository, node_link.node, mark)
             .await
             .forward::<StageError>("Failed to mark node as staged")?;
+        marked = true;
 
         if let Some(ref tracker) = link_tracker {
             tracker.on_node_changed(&repository);
@@ -5579,6 +5634,10 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                     )
                     .await
                     .forward::<StageError>("Failed to mark node as staged")?;
+                marked = true;
+                if node.is_directory() {
+                    stats.touch_subtree(&repository, node_link.node);
+                }
 
                 if let Some(ref tracker) = link_tracker {
                     tracker.on_node_changed(&repository);
@@ -5603,6 +5662,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             )
             .await
             .forward::<StageError>("Failed to stage the move of a directory")?;
+        stats.touch_subtree(&repository, node_link.node);
         if let Some(ref tracker) = link_tracker {
             tracker.on_node_changed(&repository);
         }
@@ -5716,6 +5776,7 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
                 .node_mark(&repository, node_link.node, mark)
                 .await
                 .forward::<StageError>("Failed to mark node as staged")?;
+            marked = true;
 
             lore_trace!(
                 "Staged existing node {} as modified for {}",
@@ -5739,6 +5800,10 @@ async fn stage_node_from_metadata_as<const WALKED: bool>(
             .fetch_add(1, Ordering::Relaxed);
     } else {
         stats.file_checked_count.fetch_add(1, Ordering::Relaxed);
+        // A clean file the walk merely visits changes nothing, and is not recorded.
+        if marked || node.is_staged() {
+            stats.touch_file(&repository, node_link.node);
+        }
     }
 
     let added =
@@ -7007,10 +7072,12 @@ async fn stage_resolved_mode(
     state: &State,
     node: NodeID,
     mode: u16,
+    stats: &StageStats,
 ) -> Result<(), StageError> {
     if !node.is_valid_node_id() {
         return Ok(());
     }
+    stats.touch_file(repository, node);
     crate::fs::realize::carry_staged_mode(state, repository, node, mode)
         .await
         .forward::<StageError>("Failed to stage the resolved file's mode")
@@ -7053,6 +7120,7 @@ async fn stage_from_parent_revision_in_operation(
     })
     .send();
 
+    let touched = Arc::new(TouchedNodes::new(repository.id));
     let (current_revision, current_branch) = crate::instance::load_current_anchor(&repository)
         .await
         .forward::<StageError>("Failed to deserialize current revision anchor")?;
@@ -7117,12 +7185,13 @@ async fn stage_from_parent_revision_in_operation(
             state.clone(),
             link_groups,
             merge_parent,
+            &touched,
         ))
         .await?;
         let missing =
             Box::pin(mounts.apply(&operation, &repository, &state, token, current_branch)).await?;
         if staged_links || resolves_mounts {
-            store_resolved_state(&repository, token, &state, missing).await?;
+            store_resolved_state(&repository, token, &state, missing, &touched).await?;
         }
         return Ok(());
     }
@@ -7228,10 +7297,11 @@ async fn stage_from_parent_revision_in_operation(
         state.clone(),
         link_groups,
         merge_parent,
+        &touched,
     ))
     .await?;
 
-    let stats = Arc::new(StageStats::default());
+    let stats = Arc::new(StageStats::recording(Some(&touched)));
     #[cfg(not(feature = "test-util"))]
     let permits = MAX_CONCURRENT_TREE_TASKS;
     #[cfg(feature = "test-util")]
@@ -7444,7 +7514,7 @@ async fn stage_from_parent_revision_in_operation(
                     None, // No discard queue
                 ))
                 .await?;
-                stage_resolved_mode(&repository, &state, staged.node, mode).await?;
+                stage_resolved_mode(&repository, &state, staged.node, mode, &stats).await?;
 
                 if !had_conflict_files {
                     sync::unlink_merge_artifacts(&operation, &relative_path).await;
@@ -7506,6 +7576,7 @@ async fn stage_from_parent_revision_in_operation(
             &repository,
             &state,
             None,
+            Some(&touched),
         ))
         .await
         .map(drop)
@@ -7531,7 +7602,7 @@ async fn stage_from_parent_revision_in_operation(
         return Ok(());
     }
 
-    let signature = store_resolved_state(&repository, token, &state, missing).await?;
+    let signature = store_resolved_state(&repository, token, &state, missing, &touched).await?;
 
     event::LoreEvent::FileStageRevision(LoreFileStageRevisionEventData {
         repository: repository.id,
@@ -7983,12 +8054,13 @@ async fn stage_link_groups(
     state: Arc<State>,
     groups: Vec<LinkGroup>,
     merge_parent: MergeParent,
+    touched: &Arc<TouchedNodes>,
 ) -> Result<bool, StageError> {
     if groups.is_empty() {
         return Ok(false);
     }
 
-    let stats = Arc::new(StageStats::default());
+    let stats = Arc::new(StageStats::recording(Some(touched)));
 
     for group in groups.iter().filter(|group| !group.files.is_empty()) {
         for LinkFile {
@@ -8142,6 +8214,7 @@ async fn stage_link_groups(
                     &group.link_state_staged,
                     staged_id,
                     mode,
+                    &stats,
                 )
                 .await?;
 
@@ -8177,8 +8250,9 @@ async fn store_resolved_state(
     token: &RepositoryWriteToken,
     state: &Arc<State>,
     missing: MissingLinkBranches,
+    touched: &TouchedNodes,
 ) -> Result<Hash, StageError> {
-    let signature = store_staged_state(repository, token, state).await?;
+    let signature = store_staged_state(repository, token, state, touched).await?;
     missing.create(repository).await?;
     Ok(signature)
 }
@@ -8188,15 +8262,16 @@ async fn store_staged_state(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     state: &Arc<State>,
+    touched: &TouchedNodes,
 ) -> Result<Hash, StageError> {
     let signature = state
         .serialize(repository.clone(), token)
         .await
         .forward::<StageError>("Failed to serialize staged revision state")?;
     if !execution_context().globals().dry_run() {
-        crate::instance::store_staged_anchor(repository, signature)
+        crate::lock::staging::store_staged_anchor_locked(repository, signature, touched)
             .await
-            .forward::<StageError>("Failed to store staged anchor")?;
+            .forward_any::<StageError>("Failed to store staged anchor")?;
     }
     Ok(signature)
 }

@@ -92,17 +92,35 @@ pub async fn create_instance(
     config: RepositoryConfig,
 ) -> (Arc<RepositoryContext>, RepositoryWriteToken) {
     let write_token = RepositoryWriteToken::acquire(path).await;
+    let default_branch = lore_base::types::Context::from(uuid::Uuid::from_u128(0x5eed));
     let repository = create_local(
         path,
         &write_token,
         repository_id,
-        lore_base::types::Context::from(uuid::Uuid::from_u128(0x5eed)),
+        default_branch,
         lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
         config,
         false,
     )
     .await
     .expect("create_local succeeds");
+    // Stored as `lore repository create` does, so the instance reads its extension list offline.
+    let hash = lore_revision::repository::metadata_store(
+        repository.clone(),
+        lore_revision::repository::RepositoryMetadata {
+            name: "fuse-mount-test".to_string(),
+            description: String::new(),
+            default_branch,
+            default_branch_name: lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
+            creator: String::new(),
+            created: 0,
+        },
+    )
+    .await
+    .expect("metadata_store succeeds");
+    lore_revision::repository::metadata_store_hash(repository.clone(), hash)
+        .await
+        .expect("metadata_store_hash succeeds");
     (repository, write_token)
 }
 

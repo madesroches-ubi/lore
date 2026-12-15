@@ -982,6 +982,7 @@ async fn delete_batch(
                 &context,
                 &state,
                 Some(&permit),
+                None,
             ))
             .await
             .map(drop)

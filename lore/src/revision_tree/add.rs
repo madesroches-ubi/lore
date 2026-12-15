@@ -874,7 +874,7 @@ async fn apply_plan(
     let state: &State = claim.state();
     let drained = if state.holds_promoted_moves() {
         Box::pin(lore_revision::file::stage::stage_promoted_moves_of_call(
-            &context, state, None,
+            &context, state, None, None,
         ))
         .await
         .map(drop)

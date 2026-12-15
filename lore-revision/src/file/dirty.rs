@@ -36,6 +36,7 @@ use crate::link::open_shared_linked_state;
 use crate::link::settle_linked_staged_state;
 use crate::link::shares_mounted_node;
 use crate::link::sharing_mounts;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
@@ -3684,6 +3685,8 @@ pub async fn dirty_move(
     } else {
         NameChange::Keep
     };
+    // The nodes a staged move changes, which the lock step of the save reads.
+    let touched = Arc::new(TouchedNodes::new(repository.id));
     mark_moved(
         &repository,
         &state,
@@ -3691,15 +3694,16 @@ pub async fn dirty_move(
         from_node,
         to_parent_id,
         name,
+        Some(&touched),
     )
     .await?;
     if let Some(replaced) = replaced {
         let walk =
             DirtyWalk::marking_deletions(repository.clone(), state_current.clone(), state.clone());
-        Box::pin(replace_or_refuse(&walk, replaced, &to_path)).await?;
+        Box::pin(replace_or_refuse(&walk, replaced, &to_path, Some(&touched))).await?;
     }
 
-    save_staged(&repository, &state, current_revision).await
+    save_staged(&repository, &state, current_revision, Some(&touched)).await
 }
 
 /// Marks `replaced` deleted as [`mark_replaced_deleted`] does, and refuses the move to `to_path`
@@ -3709,8 +3713,9 @@ async fn replace_or_refuse(
     walk: &DirtyWalk,
     replaced: Replaced,
     to_path: &RelativePath,
+    touched: Option<&Arc<TouchedNodes>>,
 ) -> Result<(), DirtyError> {
-    mark_replaced_deleted(walk, replaced, to_path).await?;
+    mark_replaced_deleted(walk, replaced, to_path, touched).await?;
     if replaced.may_stay {
         return refuse_kept(walk, replaced, to_path).await;
     }
@@ -3831,9 +3836,17 @@ async fn mark_replaced_deleted(
     walk: &DirtyWalk,
     replaced: Replaced,
     to_path: &RelativePath,
+    touched: Option<&Arc<TouchedNodes>>,
 ) -> Result<(), DirtyError> {
     if replaced.staged {
-        return stage_replaced(&walk.repository, &walk.state_staged, replaced.node, to_path).await;
+        return stage_replaced(
+            &walk.repository,
+            &walk.state_staged,
+            replaced.node,
+            to_path,
+            touched,
+        )
+        .await;
     }
     let returned = if replaced.moved {
         Box::pin(returned_beside(walk, replaced.node)).await?
@@ -3846,15 +3859,17 @@ async fn mark_replaced_deleted(
 }
 
 /// Stages the deletion of `replaced`, which a move to `to_path` replaces, with its subtree, as one
-/// stage of one path, between the events that open and close a stage.
+/// stage of one path, between the events that open and close a stage. The files it deletes are
+/// recorded in `touched`.
 async fn stage_replaced(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
     replaced: NodeID,
     to_path: &RelativePath,
+    touched: Option<&Arc<TouchedNodes>>,
 ) -> Result<(), DirtyError> {
     LoreEvent::FileStageBegin(LoreFileStageBeginEventData { path_count: 1 }).send();
-    let stats = Arc::new(StageStats::default());
+    let stats = Arc::new(StageStats::recording(touched));
     crate::stage::stage_delete(
         repository.clone(),
         state.clone(),
@@ -4201,9 +4216,18 @@ async fn mark_moved_to<'a>(
         };
     let name = NameChange::Rename(moved.path.name());
     let base = state_current.revision();
-    mark_moved(repository, state_staged, base, moved.node, parent, name).await?;
+    mark_moved(
+        repository,
+        state_staged,
+        base,
+        moved.node,
+        parent,
+        name,
+        None,
+    )
+    .await?;
     if let Some(occupant) = occupant {
-        mark_replaced_deleted(walk, occupant, &moved.path).await?;
+        mark_replaced_deleted(walk, occupant, &moved.path, None).await?;
         replaced.push(&moved.path);
     }
     Ok(true)
@@ -4228,6 +4252,7 @@ async fn mark_moved(
     node: NodeID,
     parent: NodeID,
     name: NameChange<'_>,
+    touched: Option<&Arc<TouchedNodes>>,
 ) -> Result<(), DirtyError> {
     let (is_directory, deleted, dirty_own, staged) = {
         let record = state
@@ -4260,18 +4285,31 @@ async fn mark_moved(
         .node_mark_destination(repository, parent, own)
         .await
         .forward::<DirtyError>("Failed to mark node as dirty move")?;
+    if let Some(touched) = touched.filter(|_| staged.is_some()) {
+        if is_directory {
+            touched.subtree(repository, node);
+        } else {
+            touched.node(repository, node);
+        }
+    }
 
     if is_directory {
         mark_children_dirty_moved(repository, state, node, deleted)
             .await
             .forward::<DirtyError>("Failed to mark children as dirty moved")?;
         if staged.is_some_and(|(_, _, by_content)| by_content) {
-            Box::pin(stage_moved_directory(repository, state, base, node)).await?;
+            Box::pin(stage_moved_directory(
+                repository, state, base, node, touched,
+            ))
+            .await?;
         }
     }
     if staged.is_some() && state.holds_promoted_moves() {
         Box::pin(crate::file::stage::stage_promoted_moves(
-            repository, base, state,
+            repository,
+            base,
+            state,
+            touched.map(|touched| &**touched),
         ))
         .await
         .forward_any::<DirtyError>("Failed to stage the move of a directory moved into")?;
@@ -4325,14 +4363,24 @@ async fn stage_moved_directory(
     state: &Arc<State>,
     base: Hash,
     directory: NodeID,
+    touched: Option<&Arc<TouchedNodes>>,
 ) -> Result<(), DirtyError> {
-    crate::file::stage::stage_directory_move(repository, base, state, directory, &mut String::new())
-        .await
-        .forward_any::<DirtyError>("Failed to stage the move of a directory holding staged content")
+    crate::file::stage::stage_directory_move(
+        repository,
+        base,
+        state,
+        directory,
+        &mut String::new(),
+        touched.map(|touched| &**touched),
+    )
+    .await
+    .forward_any::<DirtyError>("Failed to stage the move of a directory holding staged content")
 }
 
 /// Saves `state` as the staged tree on top of `current_revision`, storing the staged anchor
-/// where it differs from that revision; answers its signature.
+/// where it differs from that revision; answers its signature. Where `touched` is given, the
+/// anchor is stored after the locks of the files `touched` names are taken
+/// ([`crate::lock::staging::store_staged_anchor_locked`]).
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -4340,6 +4388,7 @@ fn save_staged<'a>(
     repository: &'a Arc<RepositoryContext>,
     state: &'a Arc<State>,
     current_revision: Hash,
+    touched: Option<&'a Arc<TouchedNodes>>,
 ) -> impl Future<Output = Result<Hash, DirtyError>> + 'a {
     async move {
         let signature = serialize_staged(repository, state, current_revision)?
@@ -4347,9 +4396,17 @@ fn save_staged<'a>(
             .forward::<DirtyError>("Failed to serialize staged revision state")?;
 
         if signature != current_revision {
-            crate::instance::store_staged_anchor(repository, signature)
+            if let Some(touched) = touched {
+                Box::pin(crate::lock::staging::store_staged_anchor_locked(
+                    repository, signature, touched,
+                ))
                 .await
-                .forward::<DirtyError>("Failed to serialize staged anchor")?;
+                .forward_any::<DirtyError>("Failed to serialize staged anchor")?;
+            } else {
+                crate::instance::store_staged_anchor(repository, signature)
+                    .await
+                    .forward::<DirtyError>("Failed to serialize staged anchor")?;
+            }
         }
 
         Ok(signature)
@@ -4422,5 +4479,5 @@ pub async fn dirty_copy(
         .await
         .forward::<DirtyError>("Failed to propagate dirty to destination parent")?;
 
-    save_staged(&repository, &state, current_revision).await
+    save_staged(&repository, &state, current_revision, None).await
 }
