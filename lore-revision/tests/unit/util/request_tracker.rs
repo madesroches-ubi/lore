@@ -366,3 +366,33 @@ mod time_step {
         assert!(finished < Duration::from_secs(60), "{finished:?}");
     }
 }
+
+mod lookup_tasks {
+    use lore_revision::util::request_tracker::DEFAULT_LOOKUP_TASKS;
+
+    use super::*;
+
+    /// A tracker with no lookup limit bounds a collection's lookup tasks at the default, so a
+    /// client's push keeps a bounded number of them whatever the number of new files.
+    #[test]
+    fn are_the_default_without_a_limit() {
+        assert_eq!(
+            StoreRequestTracker::default().lookup_tasks(),
+            DEFAULT_LOOKUP_TASKS
+        );
+        assert_eq!(DEFAULT_LOOKUP_TASKS.get(), 1000);
+    }
+
+    /// A tracker with a lookup limit lets a collection keep as many lookup tasks as the limit, above
+    /// the default as below it.
+    #[test]
+    fn follow_the_lookup_limit() {
+        for limit in [1, 1000, 4096] {
+            let limit = NonZeroUsize::new(limit).unwrap();
+            assert_eq!(
+                StoreRequestTracker::with_lookup_limit(limit).lookup_tasks(),
+                limit
+            );
+        }
+    }
+}

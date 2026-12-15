@@ -924,6 +924,413 @@ mod tests {
                 .expect("Test task failed");
         }
 
+        /// Content that several added files share is looked up once: adding it under many names
+        /// costs no more lookups for the files than adding it under one.
+        #[tokio::test]
+        async fn looks_up_shared_content_once() {
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+            #[allow(clippy::disallowed_methods)]
+            runtime()
+                .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                    let fixture =
+                        test_repository_create(immutable_store, mutable_store, repository_id).await;
+                    let repository = fixture.repository.clone();
+                    let write_token = &fixture.write_token;
+
+                    let state_from = State::new();
+                    let signature_from = state_from
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize from state");
+
+                    // The lookups of a collection of `copies` files that all hold one content.
+                    let lookups = async |copies: u64| {
+                        let state_to = State::deserialize(repository.clone(), signature_from)
+                            .await
+                            .expect("Failed to deserialize state");
+                        for index in 0..copies {
+                            let name = format!("copy-{index}");
+                            state_to
+                                .node_add(
+                                    repository.clone(),
+                                    ROOT_NODE,
+                                    file_node(&name, file_content(5000)),
+                                    &name,
+                                )
+                                .await
+                                .expect("Failed to add a file");
+                        }
+                        let signature_to = state_to
+                            .serialize(repository.clone(), write_token)
+                            .await
+                            .expect("Failed to serialize to state");
+                        let state_to = State::deserialize(repository.clone(), signature_to)
+                            .await
+                            .expect("Failed to deserialize state");
+
+                        let tracker = Arc::new(StoreRequestTracker::default());
+                        let fragments = collect_new_fragments(
+                            repository.clone(),
+                            state_from.clone(),
+                            state_to,
+                            true,
+                            tracker.clone(),
+                        )
+                        .await
+                        .expect("Failed to collect fragments");
+                        assert!(fragments.contains(&file_content(5000)));
+                        tracker.lookups()
+                    };
+
+                    const COPIES: u64 = 64;
+                    let one = lookups(1).await;
+                    let many = lookups(COPIES).await;
+                    // Each copy looked up on its own would add `COPIES - 1` lookups. The other
+                    // steps' lookups (node blocks, names) grow far less over 64 names.
+                    assert!(
+                        many < one + COPIES - 1,
+                        "{many} lookups for {COPIES} copies against {one} for one"
+                    );
+                }))
+                .await
+                .expect("Test task failed");
+        }
+
+        /// A tracker's lookup limit above the collection's own default of 1,000 lets that many
+        /// lookup tasks of the new files be alive at once, as a server configured for more
+        /// concurrency asks. The test holds every permit until the tasks have piled up, as they do
+        /// behind a slow store.
+        #[tokio::test]
+        async fn lets_the_lookup_limit_raise_its_tasks_alive() {
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+            #[allow(clippy::disallowed_methods)]
+            runtime()
+                .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                    let fixture =
+                        test_repository_create(immutable_store, mutable_store, repository_id).await;
+                    let repository = fixture.repository.clone();
+                    let write_token = &fixture.write_token;
+
+                    const ADDED: u64 = 2000;
+                    const LIMIT: usize = 1500;
+
+                    let state_from = State::new();
+                    let signature_from = state_from
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize from state");
+                    let state_to = State::deserialize(repository.clone(), signature_from)
+                        .await
+                        .expect("Failed to deserialize state");
+                    for index in 0..ADDED {
+                        let name = format!("file-{index:04}");
+                        state_to
+                            .node_add(
+                                repository.clone(),
+                                ROOT_NODE,
+                                file_node(&name, file_content(50_000 + index)),
+                                &name,
+                            )
+                            .await
+                            .expect("Failed to add a file");
+                    }
+                    let signature_to = state_to
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize to state");
+                    let state_to = State::deserialize(repository.clone(), signature_to)
+                        .await
+                        .expect("Failed to deserialize state");
+
+                    // Above the 1,000 tasks and the few others a cap of 1,000 would allow.
+                    const MIN_ALIVE: usize = 1250;
+
+                    let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(LIMIT).unwrap(),
+                    ));
+                    let mut held = Vec::with_capacity(LIMIT);
+                    for _ in 0..LIMIT {
+                        held.push(tracker.track_lookup().await.expect("a lookup permit"));
+                    }
+                    let (fragments, piled_up) = futures::join!(
+                        collect_new_fragments(
+                            repository.clone(),
+                            state_from.clone(),
+                            state_to,
+                            true,
+                            tracker.clone(),
+                        ),
+                        async {
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                            let metrics = runtime().metrics();
+                            let piled_up = loop {
+                                if metrics.num_alive_tasks() > MIN_ALIVE {
+                                    break true;
+                                }
+                                if std::time::Instant::now() > deadline {
+                                    break false;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            };
+                            held.clear();
+                            piled_up
+                        }
+                    );
+                    fragments.expect("Failed to collect fragments");
+                    assert!(
+                        piled_up,
+                        "no more than {MIN_ALIVE} tasks were alive at once under a lookup limit of {LIMIT}"
+                    );
+                }))
+                .await
+                .expect("Test task failed");
+        }
+
+        /// Collecting the new files of a revision that adds many keeps the tasks alive at once
+        /// bounded, whatever the number of files, while the fragment lookups queue behind a
+        /// tracker that allows one at a time: the lookups keep no more tasks than the tracker's
+        /// limit. Every added file's content is collected.
+        ///
+        /// No content is in the store, so every file is collected.
+        #[tokio::test]
+        async fn bounds_its_tasks_for_many_added_files() {
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+            #[allow(clippy::disallowed_methods)]
+            runtime()
+                .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                    let fixture =
+                        test_repository_create(immutable_store, mutable_store, repository_id).await;
+                    let repository = fixture.repository.clone();
+                    let write_token = &fixture.write_token;
+
+                    const OUTER: u64 = 10;
+                    const INNER: u64 = 20;
+                    const FILES: u64 = 100;
+                    const ADDED: u64 = OUTER * INNER * FILES;
+                    // The 210 directory walks, which end before the lookups start, the other
+                    // steps and the sampler, with headroom. The lookups' tasks, capped at the
+                    // tracker's limit of one, add almost none.
+                    const MAX_ALIVE_TASKS: usize = 500;
+
+                    let state_from = State::new();
+                    let signature_from = state_from
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize from state");
+                    let state_to = State::deserialize(repository.clone(), signature_from)
+                        .await
+                        .expect("Failed to deserialize state");
+                    for outer in 0..OUTER {
+                        let outer_name = format!("outer-{outer}");
+                        let outer_node = state_to
+                            .node_add(
+                                repository.clone(),
+                                ROOT_NODE,
+                                Node {
+                                    name_hash: hash_string(&outer_name),
+                                    ..Default::default()
+                                },
+                                &outer_name,
+                            )
+                            .await
+                            .expect("Failed to add a directory");
+                        for inner in 0..INNER {
+                            let inner_name = format!("inner-{inner}");
+                            let inner_node = state_to
+                                .node_add(
+                                    repository.clone(),
+                                    outer_node,
+                                    Node {
+                                        name_hash: hash_string(&inner_name),
+                                        ..Default::default()
+                                    },
+                                    &inner_name,
+                                )
+                                .await
+                                .expect("Failed to add a directory");
+                            for file in 0..FILES {
+                                let name = format!("file-{file:03}");
+                                let content = 10_000 + (outer * INNER + inner) * FILES + file;
+                                state_to
+                                    .node_add(
+                                        repository.clone(),
+                                        inner_node,
+                                        file_node(&name, file_content(content)),
+                                        &name,
+                                    )
+                                    .await
+                                    .expect("Failed to add a file");
+                            }
+                        }
+                    }
+                    let signature_to = state_to
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize to state");
+                    let state_to = State::deserialize(repository.clone(), signature_to)
+                        .await
+                        .expect("Failed to deserialize state");
+
+                    // The lookups queue behind a limit of one, so the tasks that wait for their
+                    // turn pile up as they do when a store answers slowly.
+                    let tracker = Arc::new(StoreRequestTracker::with_lookup_limit(
+                        std::num::NonZeroUsize::new(1).unwrap(),
+                    ));
+                    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    #[allow(clippy::disallowed_methods)]
+                    let sampler = tokio_util::task::AbortOnDropHandle::new(runtime().spawn({
+                        let peak = peak.clone();
+                        async move {
+                            let metrics = runtime().metrics();
+                            loop {
+                                peak.fetch_max(
+                                    metrics.num_alive_tasks(),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }));
+
+                    let fragments = collect_new_fragments(
+                        repository.clone(),
+                        state_from.clone(),
+                        state_to.clone(),
+                        true,
+                        tracker,
+                    )
+                    .await
+                    .expect("Failed to collect fragments");
+                    drop(sampler);
+
+                    let peak = peak.load(std::sync::atomic::Ordering::Relaxed);
+                    assert!(
+                        peak < MAX_ALIVE_TASKS,
+                        "{peak} tasks were alive at once while collecting {ADDED} added files"
+                    );
+                    let collected: std::collections::HashSet<Address> =
+                        fragments.into_iter().collect();
+                    for content in 0..ADDED {
+                        assert!(
+                            collected.contains(&file_content(10_000 + content)),
+                            "Content {content} of an added file was not collected"
+                        );
+                    }
+                }))
+                .await
+                .expect("Test task failed");
+        }
+
+        /// A file added two directories deep whose content is a list of fragments is collected
+        /// with the address of its list and every fragment the list names.
+        #[tokio::test]
+        async fn collects_the_fragments_of_a_nested_fragmented_file() {
+            let (immutable_store, mutable_store, execution) =
+                test_store_create().await.expect("Failed to create stores");
+            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+
+            #[allow(clippy::disallowed_methods)]
+            runtime()
+                .spawn(LORE_CONTEXT.scope(execution.clone(), async move {
+                    let fixture =
+                        test_repository_create(immutable_store, mutable_store, repository_id).await;
+                    let repository = fixture.repository.clone();
+                    let write_token = &fixture.write_token;
+
+                    const CHUNK: usize = 4096;
+                    const CHUNKS: usize = 3;
+                    let context: Context = rand::random();
+                    let content: Vec<u8> = (0..CHUNK * CHUNKS)
+                        .map(|index| (index / CHUNK) as u8 ^ (index % 251) as u8)
+                        .collect();
+                    let list = store_as_legacy_chunks(&repository, context, &content, CHUNK).await;
+
+                    let state_from = State::new();
+                    let signature_from = state_from
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize from state");
+                    let state_to = State::deserialize(repository.clone(), signature_from)
+                        .await
+                        .expect("Failed to deserialize state");
+                    let mut parent = ROOT_NODE;
+                    for name in ["outer", "inner"] {
+                        parent = state_to
+                            .node_add(
+                                repository.clone(),
+                                parent,
+                                Node {
+                                    name_hash: hash_string(name),
+                                    ..Default::default()
+                                },
+                                name,
+                            )
+                            .await
+                            .expect("Failed to add a directory");
+                    }
+                    state_to
+                        .node_add(
+                            repository.clone(),
+                            parent,
+                            file_node("fragmented", list),
+                            "fragmented",
+                        )
+                        .await
+                        .expect("Failed to add a file");
+                    let signature_to = state_to
+                        .serialize(repository.clone(), write_token)
+                        .await
+                        .expect("Failed to serialize to state");
+                    let state_to = State::deserialize(repository.clone(), signature_to)
+                        .await
+                        .expect("Failed to deserialize state");
+
+                    // A limit of one makes the nested lookups wait forever if the lookup of the
+                    // list kept its permit while they ran.
+                    let fragments = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        collect_new_fragments(
+                            repository.clone(),
+                            state_from.clone(),
+                            state_to.clone(),
+                            true,
+                            Arc::new(StoreRequestTracker::with_lookup_limit(
+                                std::num::NonZeroUsize::new(1).unwrap(),
+                            )),
+                        ),
+                    )
+                    .await
+                    .expect("the collection waits on a lookup permit it holds")
+                    .expect("Failed to collect fragments");
+
+                    assert!(
+                        fragments.contains(&list),
+                        "The list of the fragmented file was not collected"
+                    );
+                    for chunk in content.chunks(CHUNK) {
+                        let address = Address {
+                            hash: Hash::hash_buffer(chunk),
+                            context,
+                        };
+                        assert!(
+                            fragments.contains(&address),
+                            "A fragment the list names was not collected"
+                        );
+                    }
+                }))
+                .await
+                .expect("Test task failed");
+        }
+
         /// The tracker passed to the collection counts each metadata blob referenced by a changed
         /// file metadata block as one metadata read, and records the peak of those reads in flight.
         /// One block reads its blobs one at a time.
@@ -2637,13 +3044,8 @@ mod is_file_modified_chunking_compat {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use bytes::Bytes;
     use lore_base::runtime::LORE_CONTEXT;
-    use lore_base::types::Address;
     use lore_base::types::Context;
-    use lore_base::types::Fragment;
-    use lore_base::types::FragmentFlags;
-    use lore_base::types::FragmentReference;
     use lore_base::types::Hash;
     use lore_revision::immutable;
     use lore_revision::node::Node;
@@ -2652,81 +3054,8 @@ mod is_file_modified_chunking_compat {
     use lore_revision::state::file_modification;
     use lore_revision::util::path::RelativePath;
     use rand::Rng;
-    use zerocopy::IntoBytes;
 
     include!("helper.rs");
-
-    /// Store raw content chunks and a fragment list that references them,
-    /// returning the root address whose hash is the hash of the fragment list
-    /// payload. This simulates content that was written under the old 64 KiB
-    /// chunking threshold.
-    async fn store_as_legacy_chunks(
-        repository: &Arc<RepositoryContext>,
-        context: Context,
-        content: &[u8],
-        chunk_size: usize,
-    ) -> Address {
-        let chunks: Vec<&[u8]> = content.chunks(chunk_size).collect();
-
-        // Store each chunk as a raw fragment
-        let mut refs = Vec::with_capacity(chunks.len());
-        let mut offset: u64 = 0;
-        for chunk in &chunks {
-            let chunk_bytes = Bytes::copy_from_slice(chunk);
-            let hash = Hash::hash_buffer(chunk);
-            let address = Address { hash, context };
-            let fragment = Fragment {
-                flags: FragmentFlags::PayloadStoredLocal.bits(),
-                size_payload: chunk.len() as u32,
-                size_content: chunk.len() as u64,
-            };
-            immutable::store_raw(
-                repository.clone(),
-                address,
-                fragment,
-                chunk_bytes,
-                true,
-                false,
-            )
-            .await
-            .expect("Failed to store chunk fragment");
-
-            refs.push(FragmentReference {
-                hash,
-                offset_content: offset,
-            });
-            offset += chunk.len() as u64;
-        }
-
-        // Serialize the fragment reference list to bytes
-        let list_bytes: Vec<u8> = refs.as_slice().as_bytes().to_vec();
-        let list_bytes = Bytes::from(list_bytes);
-        let list_hash = Hash::hash_buffer(list_bytes.as_ref());
-
-        // Store the fragment list with PayloadFragmented flag
-        let list_address = Address {
-            hash: list_hash,
-            context,
-        };
-        let list_fragment = Fragment {
-            flags: FragmentFlags::PayloadStoredLocal.bits()
-                | FragmentFlags::PayloadFragmented.bits(),
-            size_payload: list_bytes.len() as u32,
-            size_content: content.len() as u64,
-        };
-        immutable::store_raw(
-            repository.clone(),
-            list_address,
-            list_fragment,
-            list_bytes,
-            true,
-            false,
-        )
-        .await
-        .expect("Failed to store fragment list");
-
-        list_address
-    }
 
     /// Runs `body` on a repository rooted in a fresh temporary directory, inside the
     /// execution context the store operations read.

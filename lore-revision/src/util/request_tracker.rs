@@ -15,6 +15,16 @@ use tokio::sync::SemaphorePermit;
 
 use crate::runtime::check_cancelled;
 
+/// The lookup tasks a fragment collection keeps alive at once for each list of addresses when its
+/// tracker sets no lookup limit.
+pub const DEFAULT_LOOKUP_TASKS: NonZeroUsize = NonZeroUsize::new(1000).unwrap();
+
+/// A limit on the fragment lookups in flight at once, and the permits that enforce it.
+struct LookupLimit {
+    limit: NonZeroUsize,
+    permits: Semaphore,
+}
+
 /// Counts one operation's immutable store requests by kind and records the peak number of requests
 /// in flight for each kind, and times the steps of its fragment collections.
 ///
@@ -25,8 +35,8 @@ use crate::runtime::check_cancelled;
 pub struct StoreRequestTracker {
     /// The per-address fragment lookups.
     lookups: InFlightCounter,
-    /// The permits for fragment lookups in flight at once, `None` for no limit.
-    lookup_permits: Option<Semaphore>,
+    /// The limit on fragment lookups in flight at once, `None` for no limit.
+    lookup_limit: Option<LookupLimit>,
     /// The reads of metadata blobs referenced by changed file metadata blocks.
     metadata_reads: InFlightCounter,
     /// When the first fragment collection using this tracker started.
@@ -51,9 +61,21 @@ impl StoreRequestTracker {
     /// exceed [`Semaphore::MAX_PERMITS`].
     pub fn with_lookup_limit(limit: NonZeroUsize) -> Self {
         Self {
-            lookup_permits: Some(Semaphore::new(limit.get())),
+            lookup_limit: Some(LookupLimit {
+                limit,
+                permits: Semaphore::new(limit.get()),
+            }),
             ..Self::default()
         }
+    }
+
+    /// The lookup tasks a fragment collection keeps alive at once for each list of addresses: the
+    /// lookup limit, since more would only wait for a permit, or [`DEFAULT_LOOKUP_TASKS`] for a
+    /// tracker with no limit, which bounds the tasks' memory.
+    pub fn lookup_tasks(&self) -> NonZeroUsize {
+        self.lookup_limit
+            .as_ref()
+            .map_or(DEFAULT_LOOKUP_TASKS, |limit| limit.limit)
     }
 
     /// Waits until the lookup limit allows one more fragment lookup, then counts it as in flight
@@ -63,9 +85,10 @@ impl StoreRequestTracker {
     /// The guard must not be held across an await on work that may itself track a lookup with
     /// this tracker, or the operation can wait on itself once the limit is reached.
     pub async fn track_lookup(&self) -> Result<LookupGuard<'_>, Cancelled> {
-        let permit = match &self.lookup_permits {
-            Some(permits) => Some(
-                permits
+        let permit = match &self.lookup_limit {
+            Some(limit) => Some(
+                limit
+                    .permits
                     .acquire()
                     .await
                     .expect("the lookup semaphore is never closed"),

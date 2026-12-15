@@ -226,7 +226,9 @@ pub struct FeatureSettings {
     /// `BranchList` calls of the process. A running read always serves them. Defaults to 1,000.
     pub branch_list_share_window_millis: Option<u64>,
     /// Fragment lookups one branch push's verification keeps in flight at once. Each push has a
-    /// limit of its own. Defaults to 4,096.
+    /// limit of its own. Each list of fragments the verification collects also keeps up to this
+    /// many lookup tasks alive, and each fragment list a fragment names as many again. Defaults to
+    /// 4,096.
     pub branch_push_max_fragment_lookups_in_flight: Option<NonZeroUsize>,
 }
 
