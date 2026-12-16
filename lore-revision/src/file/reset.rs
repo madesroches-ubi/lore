@@ -937,6 +937,16 @@ async fn store_staged_tree(
 
 /// Resets files to the state they were in at the last merged revision on a branch.
 ///
+/// `branch` is a branch the current branch was created from, directly or through other branches,
+/// or one created from the current branch the same way. The search for its last merge into the
+/// current branch stops at the branch point between the two. Any other branch, the current one
+/// included, and a current revision older than that branch point, fail with invalid arguments,
+/// and a stack that records the branch point as zero fails as the branch not found.
+///
+/// Older is by revision number. On a revision numbered at or past the branch point whose history
+/// doesn't hold it, as on a line of the current branch that left that branch's history before
+/// the branch point, the reset goes on as on any other such revision.
+///
 /// `merge_side` picks which side of that merge to restore, which matters only where the merge
 /// held a conflict: the merge revision holds what the conflict was resolved with, and the other
 /// side survives only as a parent of it. Where no merge from the branch is found the branch
@@ -1006,29 +1016,38 @@ pub async fn reset_to_last_merged(
 
     let branch_current = current_branch;
     if branch.id == branch_current {
-        lore_debug!("Cannot reset to last merged of the same branch");
+        return Err(InvalidArguments {
+            reason: format!(
+                "{branch_name} is the current branch: name the branch whose last merge to reset to"
+            ),
+        }
+        .into());
+    }
+
+    let Some(branch_point) = merge_search_bound(&repository, branch_current, branch.id).await?
+    else {
+        return Err(InvalidArguments {
+            reason: format!(
+                "neither {branch_name} nor the current branch was created from the other"
+            ),
+        }
+        .into());
+    };
+    if branch_point.is_zero() {
         return Err(BranchNotFound {
             branch: branch_name.clone(),
         }
         .into());
     }
-
-    let metadata = branch::metadata(repository.clone(), branch_current)
+    let state_branch_point = State::deserialize(repository.clone(), branch_point)
         .await
-        .forward::<ResetError>("Failed to load branch metadata")?;
-    let stack = branch::stack(&metadata);
-
-    let mut branch_point = Hash::default();
-    for parent in stack.iter() {
-        if parent.branch == branch.id {
-            branch_point = parent.revision;
-            break;
-        }
-    }
-    if branch_point.is_zero() {
-        lore_debug!("Cannot reset without a branch point");
-        return Err(BranchNotFound {
-            branch: branch_name,
+        .forward::<ResetError>("Failed to deserialize revision state")?;
+    if state_branch_point.revision_number() > state_current.revision_number() {
+        return Err(InvalidArguments {
+            reason: format!(
+                "the current revision is older than the branch point {branch_point} between \
+                 {branch_name} and the current branch"
+            ),
         }
         .into());
     }
@@ -1076,7 +1095,7 @@ pub async fn reset_to_last_merged(
             LastMerge {
                 state_current: state_current.clone(),
                 branch: branch_id,
-                branch_point,
+                state_branch_point,
                 merge_side,
             },
             paths,
@@ -1527,12 +1546,39 @@ async fn wrap_path_error(
 }
 
 /// The point each path of a reset is taken back to: the last merge from `branch` into the branch
-/// the instance is on, whose tree `state_current` is, after `branch_point`.
+/// the instance is on, whose tree `state_current` is, after the branch point between the two,
+/// whose tree `state_branch_point` is.
 struct LastMerge {
     state_current: Arc<State>,
     branch: BranchId,
-    branch_point: Hash,
+    state_branch_point: Arc<State>,
     merge_side: ResetMergeSide,
+}
+
+/// The branch point between `current` and `merged`, where the search for the last merge from
+/// `merged` into `current` stops: the revision of `merged` that `current`, or a branch it was
+/// created from, was created at, or the revision of `current` that `merged`, or a branch it was
+/// created from, was created at. `None` where neither branch was created from the other, and a
+/// zero revision where the stack names the branch without a revision, as an older branch record
+/// can. These are the first two cases of `branch::find_shared_branch_point`,
+/// reading the stack of `merged` only where that of `current` doesn't name it.
+async fn merge_search_bound(
+    repository: &Arc<RepositoryContext>,
+    current: BranchId,
+    merged: BranchId,
+) -> Result<Option<Hash>, ResetError> {
+    for (branch, created_from) in [(current, merged), (merged, current)] {
+        let metadata = branch::metadata(repository.clone(), branch)
+            .await
+            .forward::<ResetError>("Failed to load branch metadata")?;
+        if let Some(point) = branch::stack(&metadata)
+            .into_iter()
+            .find(|point| point.branch == created_from)
+        {
+            return Ok(Some(point.revision));
+        }
+    }
+    Ok(None)
 }
 
 /// Each of `paths` with the tree [`resolve_last_merged_target`] resets it to, all resolved, and
@@ -1552,7 +1598,7 @@ async fn last_merged_targets(
             repository.clone(),
             last_merge.state_current.clone(),
             last_merge.branch,
-            last_merge.branch_point,
+            &last_merge.state_branch_point,
             last_merge.merge_side,
             &path,
         )
@@ -1583,10 +1629,11 @@ async fn resolve_last_merged_target(
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     branch_id: BranchId,
-    branch_point: Hash,
+    state_branch_point: &Arc<State>,
     merge_side: ResetMergeSide,
     relative_path: &RelativePath,
 ) -> Result<Arc<State>, ResetError> {
+    let branch_point = state_branch_point.revision();
     let mut state_start = state_current;
     let found = absent_unless_refused::<_, _, ResetError>(
         state_start
@@ -1601,7 +1648,13 @@ async fn resolve_last_merged_target(
         if revision != branch_point {
             let parent = state_start.parent_self();
             if let Some(state) = absent_unless_refused::<_, _, ResetError>(
-                find_start_state(repository.clone(), parent, branch_point, relative_path).await,
+                find_start_state(
+                    repository.clone(),
+                    parent,
+                    state_branch_point,
+                    relative_path,
+                )
+                .await,
                 "finding the last revision holding the node",
             )? {
                 state_start = state;
@@ -1611,9 +1664,7 @@ async fn resolve_last_merged_target(
                     state_start.revision_number()
                 );
             } else {
-                state_start = state::State::deserialize(repository.clone(), branch_point)
-                    .await
-                    .forward::<ResetError>("Failed to deserialize revision state")?;
+                state_start = state_branch_point.clone();
                 lore_debug!(
                     "Found NO revision where node exist: {relative_path} use branch point revision {} -> {}",
                     state_start.revision(),
@@ -1625,9 +1676,6 @@ async fn resolve_last_merged_target(
 
     let mut state_target = state_start.clone();
     if state_start.revision() != branch_point {
-        let state_branch_point = state::State::deserialize(repository.clone(), branch_point)
-            .await
-            .forward::<ResetError>("Failed to deserialize revision state")?;
         if let Some(state_merge) = absent_unless::<_, _, ResetError>(
             find_merge_state(
                 repository.clone(),
@@ -1673,7 +1721,7 @@ async fn resolve_last_merged_target(
                 state_target.revision_number()
             );
         } else {
-            state_target = state_branch_point;
+            state_target = state_branch_point.clone();
             lore_debug!(
                 "Found NO revision where node was merged from branch: {relative_path} use branch point revision {} -> {}",
                 state_target.revision(),
@@ -1747,10 +1795,14 @@ fn last_merged_inside_link(relative_path: &RelativePath) -> ResetError {
     .into()
 }
 
+/// The newest revision that holds `relative_path`, from `parent` back through first parents.
+/// The walk ends at the first revision numbered at or below `state_branch_point`, which is the
+/// branch point where these first parents hold it, and fails where that revision lacks the path
+/// too.
 async fn find_start_state(
     repository: Arc<RepositoryContext>,
     parent: Hash,
-    branch_point: Hash,
+    state_branch_point: &State,
     relative_path: &RelativePath,
 ) -> Result<Arc<State>, ResetError> {
     let mut parent = parent;
@@ -1770,7 +1822,7 @@ async fn find_start_state(
             return Ok(state_parent);
         }
 
-        if parent == branch_point {
+        if state_parent.revision_number() <= state_branch_point.revision_number() {
             return Err(ResetError::internal("Failed to find node"));
         }
 
@@ -2113,7 +2165,7 @@ fn reset_walk_named_path(
                         .into());
                     };
                     // The flags alone, so the record is not held across the awaits below.
-                    let (dirty_add, dirty_move, link, directory) = state_staged
+                    let (dirty_add, dirty_move, link, is_directory_or_link) = state_staged
                         .node(repository.clone(), staged_id)
                         .await
                         .forward::<ResetError>("Failed to find staged node")
@@ -2122,7 +2174,7 @@ fn reset_walk_named_path(
                                 node.is_dirty_add(),
                                 node.is_dirty_move(),
                                 node.is_link(),
-                                node.is_directory(),
+                                node.is_directory_or_link(),
                             )
                         })?;
 
@@ -2154,7 +2206,7 @@ fn reset_walk_named_path(
                             FilterMode::empty(),
                             parent_states,
                             &relative_path,
-                            directory,
+                            is_directory_or_link,
                             FilterMode::View,
                         );
                         delete_path = !excluded;
@@ -2953,7 +3005,7 @@ async fn file_on_the_way(
             FilterMode::empty(),
             states,
             &path,
-            node.is_directory(),
+            node.is_directory_or_link(),
             FilterMode::View,
         );
         if excluded {
@@ -2973,7 +3025,7 @@ async fn file_on_the_way(
                 .await
                 .forward::<ResetError>("Failed to deserialize revision state")?;
             node_id = linked.node;
-            states = repository.filter.mount_states(&path);
+            states = repository.filter.exclusion_states(&path);
         }
         node_id = match state
             .locate_node_below(repository.clone(), node_id, name)
@@ -3133,7 +3185,7 @@ fn reset_walk_node(
             FilterMode::empty(),
             parent_states,
             &relative_path,
-            node.is_directory(),
+            node.is_directory_or_link(),
             FilterMode::View,
         );
         if excluded {
@@ -3318,7 +3370,7 @@ async fn reset_walk_link(
         .await
         .forward::<ResetError>("Failed to deserialize revision state")?;
 
-    let link_states = linked_repository.filter.mount_states(&relative_path);
+    let link_states = linked_repository.filter.exclusion_states(&relative_path);
     let staged_base = StagedBase::of(
         &linked_state_current,
         &linked_state_staged,

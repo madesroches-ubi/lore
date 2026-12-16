@@ -51,6 +51,7 @@ use crate::transfer_span::transfer_started;
 
 #[error_set]
 pub enum ImmutableError {
+    Cancelled,
     AddressNotFound,
     PayloadNotFound,
     Disconnected,

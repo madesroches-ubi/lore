@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use bitflags::bitflags;
 use lore_error_set::prelude::*;
 
@@ -11,7 +13,9 @@ use crate::lore::Address;
 use crate::lore::Context;
 use crate::lore::RepositoryId;
 use crate::node::*;
+use crate::repository::RepositoryContext;
 use crate::state::NodeMapping;
+use crate::state::State;
 use crate::state::StateError;
 use crate::util::path::RelativePath;
 
@@ -207,12 +211,27 @@ pub struct NodeChangeState {
 impl NodeChangeState {
     /// The side a change does not have, standing at `path` and holding nothing there: an add has
     /// no `from` and a delete no `to`. `path` is the change's own, which is not this side's own
-    /// path where it is derived from an ancestor.
+    /// path where it is derived from an ancestor. It keeps `self`'s repository and state, so the
+    /// absent side carries the repository of the present side's tree, which
+    /// [`NodeChange::belongs_to`] relies on.
     pub fn invalid(&self, path: RelativePath) -> Self {
+        Self::absent(
+            self.mapping.repository.clone(),
+            self.mapping.state.clone(),
+            path,
+        )
+    }
+
+    /// [`Self::invalid`] in the tree of `state` of `repository`.
+    pub fn absent(
+        repository: Arc<RepositoryContext>,
+        state: Arc<State>,
+        path: RelativePath,
+    ) -> Self {
         NodeChangeState {
             mapping: NodeMapping {
-                repository: self.mapping.repository.clone(),
-                state: self.mapping.state.clone(),
+                repository,
+                state,
                 path,
                 node: INVALID_NODE,
             },
@@ -350,6 +369,12 @@ impl NodeChange {
             FileAction::Delete => &self.from,
             _ => &self.to,
         }
+    }
+
+    /// Whether both sides of the change lie in the tree of `repository`, rather than below a link
+    /// it mounts.
+    pub fn belongs_to(&self, repository: RepositoryId) -> bool {
+        self.from.mapping.repository.id == repository && self.to.mapping.repository.id == repository
     }
 
     /// The identity a move is keyed on, or zero where the change has none to

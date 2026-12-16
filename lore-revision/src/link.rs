@@ -53,6 +53,7 @@ use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
 use crate::revision::sync::SyncVerifyArgs;
 use crate::revision::sync::sync_verify_filesystem;
+use crate::runtime::CancellationCheck;
 use crate::stage;
 use crate::state;
 use crate::state::Clear;
@@ -452,7 +453,17 @@ pub(crate) fn unreachable(id: RepositoryId) -> String {
 
 /// Whether the linked repository `id` refused the caller earlier in this call.
 pub(crate) fn denied(id: RepositoryId) -> bool {
-    crate::runtime::try_execution_context().is_some_and(|context| context.repository_denied(id))
+    access(id) == Some(false)
+}
+
+fn access(id: RepositoryId) -> Option<bool> {
+    crate::runtime::try_execution_context().and_then(|context| context.repository_access(id))
+}
+
+fn record_access(id: RepositoryId, granted: bool) {
+    if let Some(context) = crate::runtime::try_execution_context() {
+        context.record_repository_access(id, granted);
+    }
 }
 
 /// `read` of the repository `id` linked at `path`, or `None` where the repository refuses the
@@ -476,9 +487,7 @@ pub(crate) async fn skip_denied<T, E: ErrorSet + FfiError, P: std::fmt::Display 
                 "Skipping the link at {}, as linked repository {id} refuses access: {err}",
                 display()
             );
-            if let Some(context) = crate::runtime::try_execution_context() {
-                context.deny_repository(id);
-            }
+            record_access(id, false);
             Ok(None)
         }
         Err(err) => {
@@ -558,6 +567,7 @@ pub async fn create_branch(
             )
         })?
         .latest;
+    branch::forget_remote(repository.id, branch_id);
 
     Ok(LinkBranchOutcome {
         revision: latest,
@@ -565,9 +575,8 @@ pub async fn create_branch(
     })
 }
 
-/// Links a merge or a branch cascade works on at once. Each pins deserialized revisions of its
-/// linked repository, as a history walk does, or holds a connection to it, so it shares the bound
-/// measured for those.
+/// Per-link work run at once. Each pins deserialized revisions of its linked repository, as a
+/// history walk does, or holds a connection to it, so it shares the bound measured for those.
 #[lore_macro::test_pub]
 pub(crate) const MAX_CONCURRENT_LINK_TASKS: usize =
     crate::revision::DEFAULT_HISTORY_WALK_CONCURRENCY;
@@ -1607,25 +1616,113 @@ pub(crate) async fn current_or_staged_state(
     Ok((staged.unwrap_or(current), branch))
 }
 
+/// The revision `pin` names in `link`, the repository linked at `path`, and the branch it is taken
+/// on. Refuses a revision that is not one of the linked repository's
+/// ([`is_revision_of`]), `held` being the pins of its mounts.
 pub async fn resolve_pin(
     link: Arc<RepositoryContext>,
     pin: String,
+    path: &RelativePath,
+    held: &[Hash],
 ) -> Result<(Hash, Context), LinkError> {
-    let resolved = revision::resolve_in_branch(
+    let (pin_signature, named_branch) = revision::resolve_revision(
         link.clone(),
         pin,
+        revision::ImpliedBranch::Current,
         execution_context().globals().search_location(),
     )
     .await
-    .forward::<LinkError>("Invalid pin specified")?;
+    .forward::<LinkError>("Invalid pin specified")
+    .forward_with::<LinkError, _>(|| unreachable(link.id))?;
+
+    refuse_revision_of_another(&link, pin_signature, path, held).await?;
 
     // A caller that tracks a branch of its own overrides the branch pinned here.
-    let pin_signature = resolved.revision;
-    let pin_branch = resolved.branch;
+    let pin_branch = revision::resolved_branch(link.clone(), pin_signature, named_branch)
+        .await
+        .forward::<LinkError>("Invalid pin specified")
+        .forward_with::<LinkError, _>(|| unreachable(link.id))?;
 
     lore_debug!("Resolved link pin with revision {pin_signature} on branch {pin_branch}");
 
     Ok((pin_signature, pin_branch))
+}
+
+/// Fails with `RevisionNotFound`, naming `revision` and `path` alone, unless `revision` is a
+/// revision of `link`, the repository linked at `path` ([`is_revision_of`]).
+pub(crate) async fn refuse_revision_of_another(
+    link: &Arc<RepositoryContext>,
+    revision: Hash,
+    path: &RelativePath,
+    held: &[Hash],
+) -> Result<(), LinkError> {
+    if Box::pin(is_revision_of(link, revision, held)).await? {
+        return Ok(());
+    }
+    Err(RevisionNotFound {
+        revision: format!("{revision} in the repository linked at '{path}'"),
+    }
+    .into())
+}
+
+/// Whether `revision` is a revision of `link`'s repository: one its remote holds, one of `held`,
+/// or a local revision whose history, read from the local store alone and at most
+/// [`branch::MAX_DIVERGENT_HISTORY_LENGTH`] revisions back, reaches one of those. The remote is
+/// asked first, so a caller it refuses is refused even for a pinned revision, and its partition
+/// answers only for its own repository's revisions.
+#[lore_macro::test_pub]
+async fn is_revision_of(
+    link: &Arc<RepositoryContext>,
+    revision: Hash,
+    held: &[Hash],
+) -> Result<bool, LinkError> {
+    let remote_holds_any = async |revisions: Vec<Hash>| -> Result<bool, LinkError> {
+        if revisions.is_empty() {
+            return Ok(false);
+        }
+        let remote = link
+            .remote()
+            .await
+            .forward_with::<LinkError, _>(|| unreachable(link.id))?;
+        let queried = branch::push::query_revisions_on_remote(
+            link,
+            revisions,
+            remote.environment.max_query_batch(),
+        )
+        .await
+        .forward_any_with::<LinkError, _>(|| unreachable(link.id))?;
+        Ok(!queried.present.is_empty())
+    };
+    if remote_holds_any(vec![revision]).await? || held.contains(&revision) {
+        return Ok(true);
+    }
+
+    let local = link.to_local_link_context(link.id);
+    let mut ancestors = Vec::new();
+    let mut next = revision;
+    let cancellation = CancellationCheck::current();
+    while ancestors.len() < branch::MAX_DIVERGENT_HISTORY_LENGTH {
+        cancellation.check()?;
+        let state = match State::deserialize(local.clone(), next).await {
+            Ok(state) => state,
+            Err(err) if err.is_cancelled() => {
+                return Err(err).forward_any::<LinkError>("reading the history of a pin");
+            }
+            Err(err) => {
+                lore_debug!("Stopped reading the history of {next}: {err}");
+                break;
+            }
+        };
+        next = state.parent_self();
+        if next.is_zero() {
+            break;
+        }
+        if held.contains(&next) {
+            return Ok(true);
+        }
+        ancestors.push(next);
+    }
+    remote_holds_any(ancestors).await
 }
 
 /// The subtree a link exposes once a change to it lands.
@@ -1864,6 +1961,10 @@ pub(crate) async fn repin_repository(
 /// Pins at `signature` the mounts of `link_repository_id` in `state` that `only` selects, and
 /// answers their link nodes. `signature` is staged on the revisions they pin, so it keeps the node
 /// ids of each, and every mount keeps the node it exposes.
+///
+/// With `realize_in`, the working tree takes the move of each mount in the view through that
+/// operation, verified at every mount before any is written, where the caller can read the
+/// repository.
 #[lore_macro::test_pub]
 pub(crate) async fn repin_staged_mounts(
     state: &Arc<State>,
@@ -1872,6 +1973,7 @@ pub(crate) async fn repin_staged_mounts(
     branch: BranchId,
     signature: Hash,
     only: impl Fn(&LinkReference) -> bool,
+    realize_in: Option<&Arc<InstanceOperationImpl>>,
 ) -> Result<Vec<NodeID>, StateError> {
     let rows = state
         .link_repin(
@@ -1882,6 +1984,22 @@ pub(crate) async fn repin_staged_mounts(
             only,
         )
         .await?;
+    if let Some(operation) = realize_in
+        && can_read(repository, link_repository_id)
+    {
+        let link_context = repository.to_link_context(link_repository_id).await;
+        let pins = try_join_links(
+            rows.iter()
+                .map(|row| staged_mount_move(state, repository, &link_context, row, signature))
+                .collect(),
+        )
+        .await
+        .forward::<StateError>("Failed to read the moves of the repinned mounts")?;
+        let pins: Vec<_> = pins.into_iter().flatten().collect();
+        realize_resolved_link_pins_in_operation(operation, repository.clone(), &pins)
+            .await
+            .forward::<StateError>("Failed to realize the repinned mounts")?;
+    }
     let mut mounts = Vec::with_capacity(rows.len());
     for row in rows {
         state
@@ -1890,6 +2008,43 @@ pub(crate) async fn repin_staged_mounts(
         mounts.push(row.local_node());
     }
     Ok(mounts)
+}
+
+/// The move to `signature`, a revision staged on the one it pins, of the mount `row` names in
+/// `state`, with the link context it realizes through. `None` where the view leaves the mount out
+/// or the pin does not move.
+async fn staged_mount_move(
+    state: &State,
+    repository: &Arc<RepositoryContext>,
+    link_context: &Arc<RepositoryContext>,
+    row: &LinkReference,
+    signature: Hash,
+) -> Result<Option<(Arc<RepositoryContext>, ResolvedLinkPin)>, LinkError> {
+    let (path, node) = tokio::try_join!(
+        state.node_path(repository.clone(), row.local_node()),
+        state.node(repository.clone(), row.local_node()),
+    )
+    .forward::<LinkError>("Failed to read a link")?;
+    let Ok(link_path) = RelativePath::from_str(&path);
+    if node.address.hash == signature
+        || repository
+            .filter
+            .excludes_tree(&link_path, true, FilterMode::View)
+    {
+        return Ok(None);
+    }
+    let pin = ResolvedLinkPin::resolve(
+        link_context,
+        LinkPinRealizeTarget {
+            link_path,
+            old_signature: node.address.hash,
+            new_signature: signature,
+            current_node: node.child,
+            mount_source: LinkMountSource::Node(node.child),
+        },
+    )
+    .await?;
+    Ok(Some((link_context.clone(), pin)))
 }
 
 /// Selects the mounts a change to `linked`, the state its mounts share, moves: those of `holding`,
@@ -2111,6 +2266,7 @@ pub async fn settle_linked_staged_state(
         branch,
         signature,
         only,
+        None,
     )
     .await?;
     for &mount in &mounts {
@@ -2466,6 +2622,51 @@ impl ResolvedLinkChain {
         Ok((node_id, link_node))
     }
 
+    /// The stale row ([`is_stale_row`]) of the link registry of `innermost` whose local node stands
+    /// at `remainder_path`, `None` where it holds none.
+    pub async fn stale_row(&self) -> Result<Option<LinkReference>, LinkError> {
+        let NodeMapping {
+            repository, state, ..
+        } = &self.innermost;
+        let rows = state
+            .link_list(repository.clone())
+            .await
+            .forward::<LinkError>("Failed to list links")?;
+        for row in rows {
+            let Ok(node) = state.node(repository.clone(), row.local_node).await else {
+                continue;
+            };
+            if is_stale_row(&row, &node)
+                && state
+                    .node_path_below(repository.clone(), row.local_node, self.innermost.node)
+                    .await
+                    .is_ok_and(|path| {
+                        path.is_some_and(|path| {
+                            fold_eq(path.as_str(), self.remainder_path.as_str())
+                        })
+                    })
+            {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The stale row ([`Self::stale_row`]) at `remainder_path`, unless `found`, the lookup of
+    /// [`Self::innermost_link`] there, found a link node not staged for deletion.
+    pub async fn stale_row_unless_live(
+        &self,
+        found: &Result<(NodeID, Node), LinkError>,
+    ) -> Result<Option<LinkReference>, LinkError> {
+        if found
+            .as_ref()
+            .is_ok_and(|(_, node)| !node.is_staged_delete())
+        {
+            return Ok(None);
+        }
+        self.stale_row().await
+    }
+
     /// The child (state, repository) mounted by level `index`: the next level's
     /// parent for an intermediate level, or `innermost`'s for the last level.
     /// Used by the inner -> outer folding passes.
@@ -2482,6 +2683,32 @@ impl ResolvedLinkChain {
             )
         }
     }
+}
+
+/// Whether `row`, a row of a link registry, names no live link node: `node`, its local node, is not
+/// a link node mounting the repository the row names, or is discarded or staged for deletion.
+pub(crate) fn is_stale_row(row: &LinkReference, node: &Node) -> bool {
+    !node.is_link()
+        || node.is_discarded()
+        || node.is_staged_delete()
+        || RepositoryId::from(node.address.context) != row.repository
+}
+
+/// Warns that the link registry holds a stale row ([`is_stale_row`]) at `path`, and how to repair it.
+pub(crate) fn warn_stale_row(path: &str) {
+    crate::lore_warn!(
+        "{path}: the link registry still records a link the tree no longer holds at this path; \
+         run `lore link remove {path}`, then `lore link add` with `--pin` to mount it again"
+    );
+}
+
+/// Warns that the link registry holds a stale row ([`is_stale_row`]) of `repository` at
+/// `local_node`, a node whose path can't be read.
+pub(crate) fn warn_stale_row_without_path(repository: RepositoryId, local_node: NodeID) {
+    crate::lore_warn!(
+        "The link registry still records a link to repository {repository} at node {local_node}, \
+         which the tree no longer holds at any path"
+    );
 }
 
 /// Reserialize each linked state inner -> outer and fold its new signature into
@@ -2723,6 +2950,7 @@ pub async fn drain_link_tracker(
             staged_ref.branch,
             new_signature,
             only,
+            None,
         )
         .await?;
 
@@ -2916,8 +3144,8 @@ impl LinkAtPath {
     }
 }
 
-/// Each link in `state`'s registry. Drops stale registry entries whose node is
-/// gone from the tree.
+/// Each link in `state`'s registry whose local node has a readable path, stale rows
+/// ([`is_stale_row`]) included. A path read the store slows down, or a cancellation, fails it.
 pub async fn link_pins_by_path(
     state: &Arc<State>,
     repository: Arc<RepositoryContext>,
@@ -2943,6 +3171,9 @@ async fn links_at_paths(
             .await
         {
             Ok(path) => path,
+            Err(err) if err.is_slow_down_or_cancelled() => {
+                return Err(err).forward::<LinkError>("Failed to read the path of a link");
+            }
             Err(err) => {
                 lore_debug!(
                     "Skipping link registry entry for node {} with no resolvable path: {err}",
@@ -2976,8 +3207,7 @@ pub async fn diff_link_pins(
     state_from: &Arc<State>,
     state_to: &Arc<State>,
 ) -> Result<Vec<LinkPinChange>, LinkError> {
-    let from_pins = link_pins_by_path(state_from, repository.clone()).await?;
-    let to_pins = link_pins_by_path(state_to, repository).await?;
+    let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
     Ok(link_pin_changes(&from_pins, &to_pins))
 }
 
@@ -2988,13 +3218,53 @@ pub async fn link_registries_differ(
     state_from: &Arc<State>,
     state_to: &Arc<State>,
 ) -> Result<bool, LinkError> {
-    let (from_pins, to_pins) = tokio::try_join!(
-        link_pins_by_path(state_from, repository.clone()),
-        link_pins_by_path(state_to, repository),
-    )?;
+    let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
     Ok(touched_link_repositories(&from_pins, &to_pins)
         .next()
         .is_some())
+}
+
+/// Whether a link of `state_from`'s registry moves its pin, branch or flags in `state_to`, per
+/// [`link_repinned`].
+pub async fn links_repinned(
+    repository: Arc<RepositoryContext>,
+    state_from: &Arc<State>,
+    state_to: &Arc<State>,
+) -> Result<bool, LinkError> {
+    let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
+    let from_by_path: HashMap<&str, &LinkAtPath> = from_pins
+        .iter()
+        .map(|from| (from.path.as_str(), from))
+        .collect();
+    Ok(to_pins.iter().any(|to| {
+        from_by_path
+            .get(to.path.as_str())
+            .is_some_and(|from| link_repinned(from, to))
+    }))
+}
+
+/// Whether `to` holds the link `from` holds, at its path and of its repository, at another pin,
+/// branch or flags. The mount is not compared: its node ids differ between pins.
+pub fn link_repinned(from: &LinkAtPath, to: &LinkAtPath) -> bool {
+    let (from_row, to_row) = (&from.reference, &to.reference);
+    from.path == to.path
+        && from_row.repository() == to_row.repository()
+        && (from_row.signature() != to_row.signature()
+            || from_row.branch() != to_row.branch()
+            || from_row.flags() != to_row.flags())
+}
+
+/// The links of `state_from` and of `state_to` at their paths ([`link_pins_by_path`]), read
+/// side by side.
+async fn pins_of_both(
+    repository: Arc<RepositoryContext>,
+    state_from: &Arc<State>,
+    state_to: &Arc<State>,
+) -> Result<(Vec<LinkAtPath>, Vec<LinkAtPath>), LinkError> {
+    tokio::try_join!(
+        link_pins_by_path(state_from, repository.clone()),
+        link_pins_by_path(state_to, repository),
+    )
 }
 
 /// [`diff_link_pins`] over the pins [`link_pins_by_path`] returned.
@@ -3383,20 +3653,27 @@ async fn realize_link_pin_diff(
 
 /// Realizes each of `pins`, a pin move of the linked repository its context names, verifying the
 /// working tree at every mount before it writes to any, so a local modification at one leaves
-/// every mount as it was. Where the provider holds its state, serves each link at its new pin
-/// instead ([`serve_resolved_link_pin`]).
+/// every mount as it was.
 pub(crate) async fn realize_resolved_link_pins_in_operation(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
 ) -> Result<(), LinkError> {
+    let verified = verify_resolved_link_pins(operation, pins).await?;
+    apply_verified_link_pins(operation, repository, pins, verified).await
+}
+
+/// The changes that realize each of `pins` in the working tree, verified against it at every
+/// mount. Of the working tree this writes only the executable bit of a file already holding its
+/// new content. Where the provider holds its state, there is nothing to verify.
+pub(crate) async fn verify_resolved_link_pins(
+    operation: &Arc<InstanceOperationImpl>,
+    pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
+) -> Result<Vec<VerifiedChanges>, LinkError> {
     if operation.holds_state() {
-        for (_, pin) in pins {
-            serve_resolved_link_pin(operation, pin).await?;
-        }
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let verified = futures::future::try_join_all(pins.iter().map(async |(link_context, pin)| {
+    futures::future::try_join_all(pins.iter().map(async |(link_context, pin)| {
         let diff = link_pin_diff(link_context, pin).await?;
         verify_link_pin_diff(
             operation,
@@ -3407,7 +3684,24 @@ pub(crate) async fn realize_resolved_link_pins_in_operation(
         )
         .await
     }))
-    .await?;
+    .await
+}
+
+/// Realizes `pins` with `verified`, the changes [`verify_resolved_link_pins`] verified, in the
+/// working tree. Where the provider holds its state, serves each link at its new pin instead
+/// ([`serve_resolved_link_pin`]).
+pub(crate) async fn apply_verified_link_pins(
+    operation: &Arc<InstanceOperationImpl>,
+    repository: Arc<RepositoryContext>,
+    pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
+    verified: Vec<VerifiedChanges>,
+) -> Result<(), LinkError> {
+    if operation.holds_state() {
+        for (_, pin) in pins {
+            serve_resolved_link_pin(operation, pin).await?;
+        }
+        return Ok(());
+    }
     futures::future::try_join_all(
         verified
             .into_iter()
@@ -3488,14 +3782,6 @@ pub struct ResolvedLink {
     pub parent_state: Arc<State>,
     /// Node id of the link within `parent_state`.
     pub local_node: NodeID,
-}
-
-/// The fields of a link that must be read out of the linked repository, shared
-/// by `link list` and `link info`. The caller supplies what it already holds —
-/// the link context, the link node and the pin.
-pub struct DescribedLink {
-    pub link_state: Arc<State>,
-    pub source_path: RelativePath,
 }
 
 /// Where the working tree materializes the subtree at `source` of a repository.
@@ -3614,27 +3900,6 @@ pub(crate) async fn link_remounted(
         link_source_path(link_context.clone(), state_to, to.child),
     )?;
     Ok(from_mount.as_lowercase_str() != to_mount.as_lowercase_str())
-}
-
-/// Reads the pinned state of a linked repository and the path the link exposes
-/// from it.
-pub async fn describe_link(
-    link_context: Arc<RepositoryContext>,
-    signature: Hash,
-    link_node: &Node,
-) -> Result<DescribedLink, LinkError> {
-    let link_state = State::deserialize(link_context.clone(), signature)
-        .await
-        .forward::<LinkError>("Failed deserializing state node block")?;
-
-    let source_path = link_source_path(link_context, &link_state, link_node.child)
-        .await
-        .forward::<LinkError>("Failed resolving link source path")?;
-
-    Ok(DescribedLink {
-        link_state,
-        source_path,
-    })
 }
 
 /// Rejects an incoming mount whose source subtree nests with one `state_target` already holds, or
@@ -4051,7 +4316,9 @@ pub async fn stage_link_pin(
     let in_view = !repository
         .filter
         .excludes_tree(&link_path, true, FilterMode::View);
-    let realize_here = in_view && matches!(realize, LinkPinRealize::WorkingTree);
+    let realize_here = in_view
+        && matches!(realize, LinkPinRealize::WorkingTree)
+        && can_read(&repository, link_context.id);
     let node_target = match mount_source {
         LinkMountSource::Node(node) if !realize_here => node,
         LinkMountSource::SamePath if !realize_here && link_node.mounts_root() => ROOT_NODE,
@@ -4129,8 +4396,10 @@ pub struct PlannedLinkPin {
     link_node: Node,
     target: LinkReference,
     incoming: LinkReference,
-    /// The path the merged branch mounts and its node at the pin the link lands on, for a remount.
-    remount: Option<(RelativePath, NodeID)>,
+    /// The node the link mounts at the pin it lands on, where it may differ from this branch's.
+    remount: Option<NodeID>,
+    /// The path the merged branch's remount exposes.
+    exposes: Option<RelativePath>,
     /// The merged branch's row as this branch would store it, with the node it mounts.
     source: (LinkReference, NodeID),
 }
@@ -4149,8 +4418,8 @@ impl PlannedLinkPin {
 
     /// Where the link's mount lands at the pin it moves to.
     fn mount_source(&self) -> LinkMountSource {
-        match &self.remount {
-            Some((_, node)) => LinkMountSource::Node(*node),
+        match self.remount {
+            Some(node) => LinkMountSource::Node(node),
             None => LinkMountSource::SamePath,
         }
     }
@@ -4225,7 +4494,15 @@ pub(crate) async fn verify_link_pin_change(
     {
         return Ok(());
     }
-    let pin = ResolvedLinkPin::resolve(link_context, target).await?;
+    let link_path = target.link_path.clone();
+    let Some(pin) = skip_denied(
+        (link_context.id, &link_path),
+        ResolvedLinkPin::resolve(link_context, target),
+    )
+    .await?
+    else {
+        return Ok(());
+    };
     let diff = link_pin_diff(link_context, &pin).await?;
     verify_link_pin_diff(
         operation,
@@ -4448,6 +4725,49 @@ fn changes_at<'a>(changes: &'a [NodeChange], path: &str) -> impl Iterator<Item =
         .take_while(move |change| change.path().as_str() == path)
 }
 
+/// A link a state holds: where it mounts, its node, and its row.
+pub(crate) struct LinkMount {
+    pub path: RelativePath,
+    pub node: Node,
+    pub row: LinkReference,
+}
+
+/// The links to `linked` that `state`, a state of `repository`, holds.
+pub(crate) async fn mounts_of(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    linked: RepositoryId,
+) -> Result<Vec<LinkMount>, LinkError> {
+    let mut mounts = link_mounts(repository, state).await?;
+    mounts.retain(|mount| mount.row.repository() == linked);
+    Ok(mounts)
+}
+
+/// The links `state`, a state of `repository`, holds.
+pub(crate) async fn link_mounts(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+) -> Result<Vec<LinkMount>, LinkError> {
+    let rows = state
+        .link_list(repository.clone())
+        .await
+        .forward::<LinkError>("listing the links")?;
+    try_join_links(
+        rows.into_iter()
+            .map(async |row| {
+                let (path, node) = tokio::try_join!(
+                    state.node_path(repository.clone(), row.local_node),
+                    state.node(repository.clone(), row.local_node),
+                )
+                .forward::<LinkError>("reading a link")?;
+                let Ok(path) = RelativePath::from_str(&path);
+                Ok(LinkMount { path, node, row })
+            })
+            .collect(),
+    )
+    .await
+}
+
 /// A state's link rows, read once and sorted by the node and repository each names.
 #[lore_macro::test_pub]
 pub(crate) struct LinkRows {
@@ -4563,14 +4883,15 @@ struct LinkPinSides<'a> {
 /// here instead. Where both sides follow their own parent's branch, the pin only
 /// means something on the parent branch whose mirror produced it, so it moves by
 /// the link's own branch merge. Links whose node is in `skip_nodes` keep the pin
-/// that merge gave them.
+/// that merge gave them. Those in `chosen`, whose pin a branch chose, merge the pin three ways
+/// with the rest of the row.
 pub fn classify_link_pins<'a>(
     repository: Arc<RepositoryContext>,
     state_staged: &'a Arc<State>,
     staged_branch: BranchId,
     state_incoming: &'a Arc<State>,
     resolution: LinkPinResolution,
-    skip_nodes: &'a [NodeID],
+    (skip_nodes, chosen): (&'a [NodeID], &'a [NodeID]),
 ) -> impl Future<Output = Result<LinkPinClassification, LinkError>> + 'a {
     classify_link_pins_except(
         repository,
@@ -4578,7 +4899,7 @@ pub fn classify_link_pins<'a>(
         staged_branch,
         state_incoming,
         resolution,
-        skip_nodes,
+        (skip_nodes, chosen),
         &[],
     )
 }
@@ -4595,6 +4916,7 @@ pub fn classify_link_pins_before_merge<'a>(
     state_incoming: &'a Arc<State>,
     resolution: LinkPinResolution,
     left_out: &'a [NodeID],
+    chosen: &'a [NodeID],
 ) -> impl Future<Output = Result<LinkPinClassification, LinkError>> + 'a {
     classify_link_pins_except(
         repository,
@@ -4602,7 +4924,7 @@ pub fn classify_link_pins_before_merge<'a>(
         current_branch,
         state_incoming,
         resolution,
-        &[],
+        (&[], chosen),
         left_out,
     )
 }
@@ -4614,7 +4936,7 @@ async fn classify_link_pins_except(
     staged_branch: BranchId,
     state_incoming: &Arc<State>,
     resolution: LinkPinResolution,
-    skip_nodes: &[NodeID],
+    (skip_nodes, chosen): (&[NodeID], &[NodeID]),
     left_out: &[NodeID],
 ) -> Result<LinkPinClassification, LinkError> {
     let mut link_list = state_staged
@@ -4657,7 +4979,7 @@ async fn classify_link_pins_except(
         link_list
             .iter()
             .map(|link_reference| {
-                classify_link_pin(&repository, &sides, skip_nodes, link_reference)
+                classify_link_pin(&repository, &sides, (skip_nodes, chosen), link_reference)
             })
             .collect(),
     )
@@ -4672,6 +4994,7 @@ async fn classify_link_pins_except(
             None => unchanged.push(link_reference),
         }
     }
+    refuse_unread_rows_left_behind(&repository, &classification.planned, &unchanged).await?;
     // One pin holds every link of a repository, so a row carried or kept beside a sibling left to
     // the user is left to the user with it.
     let conflicted: HashMap<RepositoryId, Hash> = classification
@@ -4752,11 +5075,124 @@ async fn kept_beside_a_conflict(
     }))
 }
 
+/// Whether this caller reads linked repository `id`: `repository` grants it, and it refused nothing
+/// earlier in this call.
+pub(crate) fn can_read(repository: &RepositoryContext, id: RepositoryId) -> bool {
+    repository.can_read_link(id) && !denied(id)
+}
+
+/// Whether the caller can read the repository `id` linked at `path`. Where no read in this call
+/// answered that yet, reads its revision `pin` to find out.
+pub(crate) async fn readable(
+    repository: &RepositoryContext,
+    (id, pin): (RepositoryId, Hash),
+    path: &str,
+) -> Result<bool, LinkError> {
+    if !repository.can_read_link(id) {
+        return Ok(false);
+    }
+    if let Some(granted) = access(id) {
+        return Ok(granted);
+    }
+    let link_context = repository.to_link_context(id).await;
+    let read = skip_denied((id, path), State::deserialize(link_context, pin))
+        .await
+        .forward::<LinkError>("reading a linked repository")?;
+    if read.is_some() {
+        record_access(id, true);
+    }
+    Ok(read.is_some())
+}
+
+/// [`readable`], refusing the merge where the caller cannot read the repository.
+pub(crate) async fn require_readable(
+    repository: &RepositoryContext,
+    link: (RepositoryId, Hash),
+    path: &str,
+) -> Result<(), LinkError> {
+    if readable(repository, link, path).await? {
+        Ok(())
+    } else {
+        refuse_unread_merge()
+    }
+}
+
+/// The states of the two pins of a link, at the target's `link_node` and the incoming
+/// `incoming_node`, and the subtree each mounts, where the two differ. Node ids do not compare
+/// across revisions, so a subtree mount is read as a path from each revision it pins.
+async fn read_remount(
+    link_context: &Arc<RepositoryContext>,
+    (link_node, target_pin): (&Node, Hash),
+    (incoming_node, incoming_pin): (&Node, Hash),
+) -> Result<Option<(Arc<State>, Arc<State>, RelativePath, RelativePath)>, LinkError> {
+    let (state_target_pin, state_incoming_pin) = if incoming_pin == target_pin {
+        let state = State::deserialize(link_context.clone(), target_pin)
+            .await
+            .forward::<LinkError>("Failed deserializing state")?;
+        (state.clone(), state)
+    } else {
+        tokio::try_join!(
+            State::deserialize(link_context.clone(), target_pin),
+            State::deserialize(link_context.clone(), incoming_pin),
+        )
+        .forward::<LinkError>("Failed deserializing state")?
+    };
+    let (current_mount, incoming_mount) = tokio::try_join!(
+        link_source_path(link_context.clone(), &state_target_pin, link_node.child),
+        link_source_path(
+            link_context.clone(),
+            &state_incoming_pin,
+            incoming_node.child
+        ),
+    )
+    .forward::<LinkError>("Failed resolving the subtree a link exposes")?;
+    Ok(
+        (current_mount.as_lowercase_str() != incoming_mount.as_lowercase_str()).then_some((
+            state_target_pin,
+            state_incoming_pin,
+            current_mount,
+            incoming_mount,
+        )),
+    )
+}
+
+/// Refuses where `planned` moves a repository this caller cannot read and one of its rows in
+/// `unchanged` stays at another pin, as one pin holds every link of a repository.
+async fn refuse_unread_rows_left_behind(
+    repository: &RepositoryContext,
+    planned: &[PlannedLinkPin],
+    unchanged: &[&LinkReference],
+) -> Result<(), LinkError> {
+    for planned in planned {
+        let id = planned.target.repository;
+        if unchanged
+            .iter()
+            .any(|row| row.repository == id && row.signature != planned.incoming.signature())
+        {
+            require_readable(
+                repository,
+                (id, planned.target.signature),
+                &planned.link_path,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a merge that has to read a linked repository this caller cannot read. It names
+/// no link, so as not to tell the caller what it cannot read.
+pub(crate) fn refuse_unread_merge<T>() -> Result<T, LinkError> {
+    Err::<T, LinkError>(NotAuthorized.into()).forward(
+        "This merge changes linked content you can't read. Ask someone with access to run it",
+    )
+}
+
 /// [`classify_link_pins`] for one link.
 async fn classify_link_pin(
     repository: &Arc<RepositoryContext>,
     sides: &LinkPinSides<'_>,
-    skip_nodes: &[NodeID],
+    (skip_nodes, chosen): (&[NodeID], &[NodeID]),
     link_reference: &LinkReference,
 ) -> Result<Option<LinkPinClass>, LinkError> {
     let link_path = sides
@@ -4824,55 +5260,63 @@ async fn classify_link_pin(
         }
         None => None,
     };
-    if base
-        .as_ref()
-        .is_some_and(|(base_node, base_row, base_branch)| {
-            base_node.address == incoming_node.address
-                && base_node.child == incoming_node.child
-                && base_row.same_row(*base_branch, &incoming, sides.incoming_branch)
-        })
-    {
+    let left_at_base = |node: &Node, row: &LinkReference, branch: BranchId| {
+        base.as_ref()
+            .is_some_and(|(base_node, base_row, base_branch)| {
+                base_node.address == node.address
+                    && base_node.child == node.child
+                    && base_row.same_row(*base_branch, row, branch)
+            })
+    };
+    if left_at_base(&incoming_node, &incoming, sides.incoming_branch) {
         return Ok(None);
     }
     let three_way = sides.base.is_some();
     let mut conflicted = false;
+    let carried = incoming_row.carried(sides.incoming_branch, sides.staged_branch);
 
     let link_id: RepositoryId = link_node.address.context.into();
+    // A row this branch changed too cannot be merged without reading the repository.
+    let two_sided = three_way && !left_at_base(&link_node, &target, sides.staged_branch);
+    let unread = |link_path, link_node: Node| {
+        if two_sided {
+            return refuse_unread_merge();
+        }
+        Ok(Some(LinkPinClass::Planned(PlannedLinkPin {
+            link_path,
+            link_node,
+            target,
+            incoming: carried,
+            remount: Some(incoming_node.child),
+            exposes: None,
+            source: (carried, incoming_node.child),
+        })))
+    };
+    let reads = if two_sided {
+        readable(repository, (link_id, target_pin), &link_path).await?
+    } else {
+        can_read(repository, link_id)
+    };
+    if !reads {
+        return unread(link_path, link_node);
+    }
     let link_context = repository.to_link_context(link_id).await;
-    // Node ids do not compare across revisions, so a subtree mount is read as a path from each
-    // revision it pins. A linked repository this caller cannot read keeps the mount it has.
-    let mut remount = if (link_node.mounts_root() && incoming_node.mounts_root())
-        || !repository.can_read_link(link_id)
-    {
+    let mut remount = if link_node.mounts_root() && incoming_node.mounts_root() {
         None
     } else {
-        let (state_target_pin, state_incoming_pin) = if incoming_pin == target_pin {
-            let state = State::deserialize(link_context.clone(), target_pin)
-                .await
-                .forward::<LinkError>("Failed deserializing state")?;
-            (state.clone(), state)
-        } else {
-            tokio::try_join!(
-                State::deserialize(link_context.clone(), target_pin),
-                State::deserialize(link_context.clone(), incoming_pin),
-            )
-            .forward::<LinkError>("Failed deserializing state")?
-        };
-        let (current_mount, incoming_mount) = tokio::try_join!(
-            link_source_path(link_context.clone(), &state_target_pin, link_node.child),
-            link_source_path(
-                link_context.clone(),
-                &state_incoming_pin,
-                incoming_node.child
+        let read = skip_denied(
+            (link_id, &link_path),
+            read_remount(
+                &link_context,
+                (&link_node, target_pin),
+                (&incoming_node, incoming_pin),
             ),
         )
-        .forward::<LinkError>("Failed resolving the subtree a link exposes")?;
-        (current_mount.as_lowercase_str() != incoming_mount.as_lowercase_str()).then_some((
-            state_target_pin,
-            state_incoming_pin,
-            current_mount,
-            incoming_mount,
-        ))
+        .await?;
+        match read {
+            Some(remount) => remount,
+            None => return unread(link_path, link_node),
+        }
     };
 
     // This branch's remount, where the merged branch left the mount alone, with the revision the
@@ -4912,8 +5356,10 @@ async fn classify_link_pin(
     let mut adopt_row = !row_unchanged;
 
     // Rows following their own parent's branch on both sides differ in the pin alone, which
-    // resolves against whichever branch the state ends up on, so it moves by the link's own merge.
+    // resolves against whichever branch the state ends up on, so it moves by the link's own merge,
+    // except where a branch chose the pin.
     if adopt_row
+        && !chosen.contains(&link_reference.local_node)
         && incoming.foreign_branch(sides.incoming_branch).is_none()
         && target.foreign_branch(sides.staged_branch).is_none()
     {
@@ -4946,16 +5392,7 @@ async fn classify_link_pin(
             .is_ok_and(|found| found.is_valid_or_root());
     }
 
-    let carried = incoming_row.carried(sides.incoming_branch, sides.staged_branch);
-    let readable = repository.can_read_link(link_id);
     let conflict = |source: LinkReference, source_mount: NodeID| {
-        if !readable {
-            return Err(LinkError::internal(format!(
-                "Link conflict at {link_path}: both branches changed a link to a repository this \
-                 user cannot read, so its row cannot be settled here. Merge as a user who can \
-                 read it"
-            )));
-        }
         Ok(Some(LinkPinClass::Conflict(LinkPinConflict {
             link_path: link_path.clone(),
             source,
@@ -4993,12 +5430,14 @@ async fn classify_link_pin(
         return Ok(None);
     }
 
+    let (exposes, remount) = remount.unzip();
     Ok(Some(LinkPinClass::Planned(PlannedLinkPin {
         link_path,
         link_node,
         target,
         incoming: if adopt_row { carried } else { target },
         remount,
+        exposes,
         source: (carried, incoming_node.child),
     })))
 }
@@ -5018,7 +5457,7 @@ pub async fn apply_link_pins(
             link_node,
             target,
             incoming,
-            remount,
+            exposes,
             ..
         } = planned_pin;
 
@@ -5026,14 +5465,14 @@ pub async fn apply_link_pins(
             .to_link_context(link_node.address.context.into())
             .await;
 
-        if target.signature() != incoming.signature() {
+        if target.signature() != incoming.signature() && can_read(&repository, link_context.id) {
             lore_info!(
                 "Link {link_path} pin {} -> {} from merged branch",
                 target.signature(),
                 incoming.signature()
             );
         }
-        if let Some((path, _)) = &remount {
+        if let Some(path) = &exposes {
             lore_info!("Link {link_path} exposes {path} from the merged branch");
         }
 
@@ -5185,7 +5624,7 @@ pub async fn merge_link_pins(
         staged_branch,
         state_incoming,
         resolution,
-        skip_nodes,
+        (skip_nodes, &[]),
     )
     .await?;
     // Only a three-way comparison leaves a row for the user to settle.
@@ -5230,19 +5669,17 @@ pub async fn check_link_merge_eligible(
         return LinkMergeEligibility::AutoFollowDisabled;
     }
 
-    let link_remote = match link_context.remote().await {
-        Ok(remote) => remote,
-        Err(_) => return LinkMergeEligibility::Skip,
+    let refused = match link_context.remote().await {
+        Ok(remote) => match branch::load_remote(remote, link_context.id, target_branch).await {
+            Ok(_) => return LinkMergeEligibility::Eligible,
+            Err(err) => is_refusal(&err),
+        },
+        Err(err) => is_refusal(&err),
     };
-
-    if branch::load_remote_latest(link_remote, link_context.id, target_branch)
-        .await
-        .is_err()
-    {
-        return LinkMergeEligibility::Skip;
+    if refused {
+        record_access(link_context.id, false);
     }
-
-    LinkMergeEligibility::Eligible
+    LinkMergeEligibility::Skip
 }
 
 /// Checks whether a linked repository has content divergence between two branches.

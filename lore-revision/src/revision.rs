@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use lore_base::error::Cancelled;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
@@ -41,6 +42,7 @@ use crate::errors::Oversized;
 use crate::errors::RevisionNotFound;
 use crate::errors::absent_unless;
 use crate::errors::absent_unless_refused;
+use crate::errors::slowed_or_cancelled;
 use crate::event;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
@@ -60,6 +62,7 @@ use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
+use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
@@ -296,7 +299,10 @@ pub(crate) async fn reported_metadata(
 /// [`FilterInstance::add_path_inclusion`](crate::filter::FilterInstance::add_path_inclusion).
 /// Were the blanket exclusion refused, the filter would be empty, and target's
 /// walk would run unscoped and without the repository's view and ignore rules.
-fn filter_from_source_changes(source_changes: &[NodeChange]) -> Filter {
+///
+/// A change below a link is left out: the linked repository merges on its own, and the
+/// conflicts of this diff can only spell nodes of `repository`.
+fn filter_from_source_changes(source_changes: &[NodeChange], repository: RepositoryId) -> Filter {
     let mut filter = match Filter::excluding_all_from_view() {
         Ok(filter) => filter,
         Err(err) => {
@@ -304,7 +310,10 @@ fn filter_from_source_changes(source_changes: &[NodeChange]) -> Filter {
             return Filter::default();
         }
     };
-    for change in source_changes {
+    for change in source_changes
+        .iter()
+        .filter(|change| change.resolved_side().mapping.repository.id == repository)
+    {
         filter.view.add_path_inclusion(change.path());
         if let Some(from_path) = change.move_source() {
             filter.view.add_path_inclusion(from_path);
@@ -547,7 +556,7 @@ pub async fn diff3_with_source_cap(
     let mut conflicting_mounts: Vec<RelativePath> = Vec::new();
 
     let target_filter = if source_changes.len() < SOURCE_FILTER_THRESHOLD {
-        Arc::new(filter_from_source_changes(&source_changes))
+        Arc::new(filter_from_source_changes(&source_changes, repository.id))
     } else {
         repository.filter.clone()
     };
@@ -954,9 +963,8 @@ fn stands_unwalked(
     merges: MergesAcross,
 ) -> bool {
     merges == MergesAcross::NoneAboveBase
-        && [&source.from, &source.to, &target.from, &target.to]
-            .iter()
-            .all(|side| side.mapping.repository.id == repository)
+        && source.belongs_to(repository)
+        && target.belongs_to(repository)
 }
 
 #[lore_macro::test_pub]
@@ -2980,6 +2988,7 @@ async fn drop_kept_file_ids(changes: &mut Vec<NodeChange>) -> Result<(), StateEr
 
 /// For each of the `count` changes `change_at` gives, whether it changes a file's ID alone and the
 /// revision that last changed the side's file is in the history of the revision it starts from.
+#[lore_macro::test_pub]
 async fn kept_file_ids<'a>(
     count: usize,
     change_at: impl Fn(usize) -> &'a NodeChange,
@@ -2994,7 +3003,9 @@ async fn kept_file_ids<'a>(
     let mut changed = ChangedNodes::default();
     let mut resident = ResidentBlock::default();
     let mut unreadable = 0usize;
+    let cancellation = CancellationCheck::current();
     for index in churn {
+        cancellation.check()?;
         let change = change_at(index);
         let side = &change.to.mapping;
         let changed_here = changed.of(side).await?.is_some();
@@ -3020,7 +3031,11 @@ async fn kept_file_ids<'a>(
         {
             found
         } else {
-            bases.push(BaseHistory::new(base.repository.clone(), &base.state));
+            bases.push(BaseHistory::new(
+                base.repository.clone(),
+                &base.state,
+                cancellation.clone(),
+            ));
             bases.len() - 1
         };
         let key = (base.state.revision(), revision);
@@ -3226,8 +3241,11 @@ async fn held_names(
 
 /// The history of a 3-way diff's base, walked through both parents as far as [`Self::holds`] asks
 /// and kept across the diff's questions, unlike [`branch::search_common_ancestor_from_merges`].
+#[lore_macro::test_pub]
 struct BaseHistory {
     repository: Arc<RepositoryContext>,
+    /// The cancellation of the call the diff serves.
+    cancellation: CancellationCheck,
     revision: Hash,
     number: u64,
     reached: HashSet<Hash>,
@@ -3235,11 +3253,17 @@ struct BaseHistory {
 }
 
 impl BaseHistory {
-    fn new(repository: Arc<RepositoryContext>, state_base: &State) -> Self {
+    #[lore_macro::test_pub]
+    fn new(
+        repository: Arc<RepositoryContext>,
+        state_base: &State,
+        cancellation: CancellationCheck,
+    ) -> Self {
         let revision = state_base.revision();
         let number = state_base.revision_number();
         BaseHistory {
             repository,
+            cancellation,
             revision,
             number,
             reached: HashSet::from([revision]),
@@ -3253,6 +3277,7 @@ impl BaseHistory {
 
     /// Whether `revision` is the base or reached from it through either parent. A revision numbers
     /// one above its higher parent: the walk stops once none left to read numbers above `revision`.
+    #[lore_macro::test_pub]
     async fn holds(&mut self, revision: Hash) -> Result<bool, StateError> {
         if self.reached.contains(&revision) {
             return Ok(true);
@@ -3262,6 +3287,7 @@ impl BaseHistory {
             return Ok(false);
         }
         loop {
+            self.cancellation.check()?;
             let Some(&(above, _, _)) = self.unread_parents.peek() else {
                 return Ok(false);
             };
@@ -3559,31 +3585,24 @@ pub enum ResolveSearchLocation {
 ///
 /// `backup_source` is a latest another source has already produced. A usable one
 /// means the resolution can still succeed without this result, so every failure
-/// here becomes `Ok(None)` and the caller falls through to that source. With no
-/// usable `backup_source` this result is the last one that can answer, and a
-/// failure `propagate` selects has to reach the caller rather than arrive as a
-/// missing revision.
+/// here but a cancel becomes `Ok(None)` and the caller falls through to that
+/// source. With no usable `backup_source` this result is the last one that can
+/// answer, and a failure `propagate` selects has to reach the caller rather than
+/// arrive as a missing revision.
 ///
 /// A zero `backup_source` counts as none, leaving this result as the sole
 /// answer.
 #[track_caller]
-fn absent_unless_sole_source<T, Source: ErrorSet>(
+fn absent_unless_sole_source<T, Source: ErrorSet + FfiError>(
     result: Result<T, Source>,
     backup_source: Option<Hash>,
     propagate: impl FnOnce(&Source) -> bool,
     context: &str,
 ) -> Result<Option<T>, StateError> {
     if backup_source.is_some_and(|hash| !hash.is_zero()) {
-        return Ok(result.ok());
+        return absent_unless(result, |err| err.ffi_code() == Cancelled::FFI_CODE, context);
     }
     absent_unless(result, propagate, context)
-}
-
-/// Whether a failed search by number has to reach the caller rather than read as a missing
-/// revision: a throttled search would answer differently on retry, and a cancelled one is not
-/// wanted at all.
-fn stops_resolution(err: &find::FindError) -> bool {
-    err.is_slow_down() || err.is_cancelled()
 }
 
 /// A revision resolved from a specifier, with the branch it is taken on.
@@ -3616,7 +3635,7 @@ async fn recorded_branch(
 /// share. Naming a branch is what picks that revision's other side, and it is
 /// answered from the branch's own metadata, so it is taken first and costs no
 /// read of the revision.
-async fn resolved_branch(
+pub(crate) async fn resolved_branch(
     repository: Arc<RepositoryContext>,
     revision: Hash,
     named: Option<(BranchId, Hash)>,
@@ -3759,7 +3778,7 @@ fn branch_target(suffix: &str, original_input: &str) -> Result<BranchTarget, Sta
 /// The latests a lookup on `branch` can anchor on, as `(remote, local)`.
 ///
 /// A remote that is throttled or can't be reached answers no latest, which the local latest covers.
-/// A remote that refuses the caller fails the lookup.
+/// A remote that refuses the caller fails the lookup, and so does a cancel of the call.
 async fn branch_latests(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -3768,7 +3787,7 @@ async fn branch_latests(
 ) -> Result<(Option<Hash>, Option<Hash>), StateError> {
     let remote_latest = if should_search_remote
         && let Some(remote) = absent_unless_refused::<_, _, StateError>(
-            repository.remote().await,
+            repository.remote_unless_cancelled().await,
             "connecting to the remote",
         )? {
         absent_unless_refused::<_, _, StateError>(
@@ -3785,7 +3804,7 @@ async fn branch_latests(
         absent_unless_sole_source(
             branch::load_latest(repository.clone(), branch).await,
             remote_latest,
-            branch::BranchError::is_slow_down,
+            slowed_or_cancelled,
             "loading branch latest",
         )?
     } else {
@@ -3800,7 +3819,8 @@ async fn branch_latests(
 /// The two sides only disagree between syncs. A remote that is ahead and
 /// convergent has revisions this instance has not seen yet and answers for
 /// both; anything else keeps the local one, which is the revision the working
-/// tree was realized against.
+/// tree was realized against, also where the two can't be compared. A cancelled
+/// comparison fails the lookup.
 async fn branch_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -3841,6 +3861,11 @@ async fn branch_latest(
                     } else {
                         local
                     }
+                }
+                Err(err) if err.is_cancelled() => {
+                    return Err(err).forward_any::<StateError>(
+                        "finding the branch point of the local and remote latest",
+                    );
                 }
                 Err(err) => {
                     lore_debug!(
@@ -3891,11 +3916,11 @@ async fn resolve_revision_number(
 
     if should_search_remote
         && let Some(connection) = absent_unless_refused::<_, _, StateError>(
-            repository.remote().await,
+            repository.remote_unless_cancelled().await,
             "connecting to the remote",
         )?
         && let Some(revision_service) = absent_unless_refused::<_, _, StateError>(
-            connection.revision(repository.id).await,
+            connection.revision_unless_cancelled(repository.id).await,
             "connecting to the remote revision service",
         )?
         && let Some(response) = absent_unless_refused::<_, _, StateError>(
@@ -3935,7 +3960,7 @@ async fn resolve_revision_number(
         let found = absent_unless_sole_source(
             find::revision_by_number(repository.clone(), branch, head, revision_number).await,
             local_latest,
-            stops_resolution,
+            slowed_or_cancelled,
             "finding revision by number",
         )?;
         if let Some(found_revision) = found {
@@ -3946,7 +3971,7 @@ async fn resolve_revision_number(
         && let Some(head) = local_latest
         && let Some(found_revision) = absent_unless::<_, _, StateError>(
             find::revision_by_number(repository.clone(), branch, head, revision_number).await,
-            stops_resolution,
+            slowed_or_cancelled,
             "finding revision by number",
         )?
     {
@@ -3966,9 +3991,14 @@ pub(crate) async fn resolve(
     signature: impl AsRef<str>,
     search_location: ResolveSearchLocation,
 ) -> Result<Hash, StateError> {
-    resolve_revision(repository, signature, None, search_location)
-        .await
-        .map(|(revision, _named_branch)| revision)
+    resolve_revision(
+        repository,
+        signature,
+        ImpliedBranch::Current,
+        search_location,
+    )
+    .await
+    .map(|(revision, _named_branch)| revision)
 }
 
 /// Boxed version of [`resolve`] for cross-crate use.
@@ -3998,8 +4028,13 @@ pub async fn resolve_in_branch(
     signature: impl AsRef<str>,
     search_location: ResolveSearchLocation,
 ) -> Result<ResolvedRevision, StateError> {
-    let (revision, named_branch) =
-        resolve_revision(repository.clone(), signature, None, search_location).await?;
+    let (revision, named_branch) = resolve_revision(
+        repository.clone(),
+        signature,
+        ImpliedBranch::Current,
+        search_location,
+    )
+    .await?;
 
     // Taken for the revision reached rather than the one named, since a `~<count>`
     // walk can cross the branch point into the branch this one was created from.
@@ -4008,16 +4043,32 @@ pub async fn resolve_in_branch(
     Ok(ResolvedRevision { revision, branch })
 }
 
+/// The branch a revision specifier that names no branch is taken on.
+#[derive(Clone, Copy, Debug)]
+#[lore_macro::test_pub]
+pub(crate) enum ImpliedBranch {
+    /// The branch the instance is on.
+    Current,
+    /// The given branch.
+    Given(BranchId),
+    /// The repository's default branch, which is read only for a specifier that names no
+    /// branch.
+    Default,
+}
+
 /// The revision a specifier names, and the branch it named to find it in.
 ///
 /// See [`resolve_in_branch`] for the specifier forms. A target given without a
-/// branch is taken on `implied_branch`, or on the branch the instance is on
-/// where that is `None`. The branch is reported as named rather than as the
-/// revision is taken on, which reads the revision.
+/// branch is taken on `implied_branch`. The branch is reported as named rather
+/// than as the revision is taken on, which reads the revision.
+///
+/// The read of [`ImpliedBranch::Default`] is boxed: a cold path, taken only by
+/// another repository's specifier that names no branch.
+#[lore_macro::test_pub]
 pub(crate) async fn resolve_revision(
     repository: Arc<RepositoryContext>,
     signature: impl AsRef<str>,
-    implied_branch: Option<BranchId>,
+    implied_branch: ImpliedBranch,
     search_location: ResolveSearchLocation,
 ) -> Result<(Hash, Option<(BranchId, Hash)>), StateError> {
     let original_input = signature.as_ref();
@@ -4065,10 +4116,14 @@ pub(crate) async fn resolve_revision(
 
         lore_debug!("Resolving branch {prefix} signature {signature}");
         let (branch, branch_metadata) = if prefix.is_empty() {
-            let branch = match implied_branch {
-                Some(branch) => branch,
-                None => current_anchor_branch(&repository).await?,
-            };
+            let branch =
+                match implied_branch {
+                    ImpliedBranch::Current => current_anchor_branch(&repository).await?,
+                    ImpliedBranch::Given(branch) => branch,
+                    ImpliedBranch::Default => Box::pin(repository::default_branch(&repository))
+                        .await
+                        .forward::<StateError>("reading the repository's default branch")?,
+                };
             (branch, Hash::default())
         } else {
             let branch_status = branch::resolve(repository.clone(), prefix)

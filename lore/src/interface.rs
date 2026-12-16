@@ -2353,7 +2353,8 @@ pub type LoreFileAuditArgs = crate::file::LoreFileAuditArgs;
 /// may stop reading; the events already delivered stand.
 ///
 /// A range names its revision and repository, not the revision's metadata. Read
-/// the metadata with `lore_revision_info`, once per distinct revision.
+/// the metadata with `lore_revision_info`, once per distinct revision and
+/// repository, passing the range's `repository` as its `repository`.
 ///
 /// An error that ends the walk, such as a lost connection to the remote, ends
 /// the audit: every line is still delivered, those the walk did not reach with
@@ -4875,7 +4876,7 @@ pub type LoreRepositoryCloneArgs = crate::repository::LoreRepositoryCloneArgs;
 /// | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when clone begins, includes remote URL and target path |
 /// | `LORE_EVENT_REPOSITORY_CLONE_PROGRESS` | `lore_repository_clone_progress_event_data_t` | Emitted periodically during clone with progress data |
 /// | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted only when the clone succeeds; `LORE_EVENT_COMPLETE` reports the outcome of every clone |
-/// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone prunes, as `lore_repository_instance_prune` reports it |
+/// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone removes because its data is missing from the local store or malformed, with `stale` 4. A clone reports no `stale` 1 to 3: it leaves a stale instance registered |
 /// | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted after resolving the target revision to sync during clone |
 /// | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file written during initial sync |
 /// | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during initial file sync |
@@ -4916,7 +4917,7 @@ pub extern "C" fn lore_repository_clone(
 /// | `LORE_EVENT_REPOSITORY_CLONE_BEGIN` | `lore_repository_clone_begin_event_data_t` | Emitted when clone begins, includes remote URL and target path |
 /// | `LORE_EVENT_REPOSITORY_CLONE_PROGRESS` | `lore_repository_clone_progress_event_data_t` | Emitted periodically during clone with progress data |
 /// | `LORE_EVENT_REPOSITORY_CLONE_END` | `lore_repository_clone_end_event_data_t` | Emitted only when the clone succeeds; `LORE_EVENT_COMPLETE` reports the outcome of every clone |
-/// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone prunes, as `lore_repository_instance_prune` reports it |
+/// | `LORE_EVENT_REPOSITORY_INSTANCE` | `lore_repository_instance_event_data_t` | Over a shared store, one for each instance registration the clone removes because its data is missing from the local store or malformed, with `stale` 4. A clone reports no `stale` 1 to 3: it leaves a stale instance registered |
 /// | `LORE_EVENT_REVISION_SYNC_TARGET` | `lore_revision_sync_target_event_data_t` | Emitted after resolving the target revision to sync during clone |
 /// | `LORE_EVENT_REVISION_SYNC_FILE` | `lore_revision_sync_file_event_data_t` | Emitted for each file written during initial sync |
 /// | `LORE_EVENT_REVISION_SYNC_PROGRESS` | `lore_revision_sync_progress_event_data_t` | Emitted periodically during initial file sync |
@@ -5271,7 +5272,10 @@ pub type LoreRepositoryFlushArgs = crate::repository::LoreRepositoryFlushArgs;
 
 /// Flush pending repository state to persistent storage.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the library's outstanding tasks.
+/// Those tasks run to their end without it, and a later `lore_repository_flush` and
+/// `lore_shutdown` wait for them. A cancel changes nothing a later call can observe.
 ///
 /// # Events
 ///
@@ -5297,7 +5301,10 @@ pub extern "C" fn lore_repository_flush(
 
 /// Asynchronous version of `lore_repository_flush`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for the library's outstanding tasks.
+/// Those tasks run to their end without it, and a later `lore_repository_flush` and
+/// `lore_shutdown` wait for them. A cancel changes nothing a later call can observe.
 ///
 /// # Events
 ///
@@ -5325,7 +5332,25 @@ pub type LoreRepositoryGcArgs = crate::repository::LoreRepositoryGcArgs;
 
 /// Run garbage collection to reclaim unreferenced storage in the repository.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, for the connection to the remote to be established as it opens the instance, and for a
+/// collection in flight, the library's own or another call's, to end its eviction or its step of
+/// compaction. It also stops before eviction, before each group of the store it evicts, before each
+/// step of compaction, and in each group it compacts before it sizes each bucket and before it
+/// evicts each bucket, after the group's eviction, and before each packfile it rewrites. The
+/// eviction done so far is written, or left to the library's delayed writes, and a packfile being
+/// rewritten is rewritten to its end first. These, an upgrade the open makes of a local store an
+/// earlier release created, the load of the store's index before eviction, and the measuring of
+/// the store at the start of compaction bound the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// A later `lore_repository_gc` resumes compaction at the step the call stopped in. Each
+/// `LORE_EVENT_EVICTION_BEGIN` and `LORE_EVENT_COMPACTION_BEGIN` the call sent is followed by its
+/// `LORE_EVENT_EVICTION_END` or `LORE_EVENT_COMPACTION_END`. A call whose collection ends as the
+/// cancel arrives, or whose step of compaction fails as the cancel stops it, completes with the
+/// status it has without the cancel. Collection the library runs by itself, periodically or after a
+/// call loads the store, is not stopped. The stores stay consistent and usable, as a process that
+/// dies at that point leaves them.
 ///
 /// # Events
 ///
@@ -5351,7 +5376,25 @@ pub extern "C" fn lore_repository_gc(
 
 /// Asynchronous version of `lore_repository_gc`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, for the connection to the remote to be established as it opens the instance, and for a
+/// collection in flight, the library's own or another call's, to end its eviction or its step of
+/// compaction. It also stops before eviction, before each group of the store it evicts, before each
+/// step of compaction, and in each group it compacts before it sizes each bucket and before it
+/// evicts each bucket, after the group's eviction, and before each packfile it rewrites. The
+/// eviction done so far is written, or left to the library's delayed writes, and a packfile being
+/// rewritten is rewritten to its end first. These, an upgrade the open makes of a local store an
+/// earlier release created, the load of the store's index before eviction, and the measuring of
+/// the store at the start of compaction bound the time from the cancel to `LORE_EVENT_COMPLETE`.
+/// A later `lore_repository_gc` resumes compaction at the step the call stopped in. Each
+/// `LORE_EVENT_EVICTION_BEGIN` and `LORE_EVENT_COMPACTION_BEGIN` the call sent is followed by its
+/// `LORE_EVENT_EVICTION_END` or `LORE_EVENT_COMPACTION_END`. A call whose collection ends as the
+/// cancel arrives, or whose step of compaction fails as the cancel stops it, completes with the
+/// status it has without the cancel. Collection the library runs by itself, periodically or after a
+/// call loads the store, is not stopped. The stores stay consistent and usable, as a process that
+/// dies at that point leaves them.
 ///
 /// # Events
 ///
@@ -6044,7 +6087,25 @@ pub type LoreRevisionInfoArgs = crate::revision::LoreRevisionInfoArgs;
 
 /// Retrieve metadata and delta information about a specific revision.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call or process to let go
+/// of the instance or of one of its stores, and while it waits for the connection to the remote to
+/// be established, at the open of the instance or before a lookup of a revision or a branch on the
+/// remote. It stops while a lookup on the remote waits to be sent again: after the remote asked it
+/// to slow down, and while the connection to the remote reconnects, waiting for another reconnect
+/// or between its connect attempts. It also stops before the next revision it walks back through,
+/// the next round of the comparison of a branch's local and remote latest, or the next change it
+/// reports. A connect the call waited for runs to its end without it, and a later call takes the
+/// connection it established. A reconnect the call stops leaves the connection as it was, and a
+/// later request on it that fails reconnects; one it waits for in another call goes on. The reads
+/// of the stores, which wait for the connection where they need the remote, the requests to the
+/// remote up to that point, a connect attempt of a reconnect in flight, which ends within 10
+/// seconds, the request sent again on the connection it makes, and the other requests already under
+/// way on the client the reconnect updates, which that update waits for, finish first, which bounds
+/// the time from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a
+/// local store an earlier release created, which runs to its end. Events sent before the cancel are
+/// still delivered. Apart from that connection, the call changes nothing a later call can observe,
+/// and neither does a cancel.
 ///
 /// # Events
 ///
@@ -6078,7 +6139,25 @@ pub extern "C" fn lore_revision_info(
 
 /// Asynchronous version of `lore_revision_info`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call or process to let go
+/// of the instance or of one of its stores, and while it waits for the connection to the remote to
+/// be established, at the open of the instance or before a lookup of a revision or a branch on the
+/// remote. It stops while a lookup on the remote waits to be sent again: after the remote asked it
+/// to slow down, and while the connection to the remote reconnects, waiting for another reconnect
+/// or between its connect attempts. It also stops before the next revision it walks back through,
+/// the next round of the comparison of a branch's local and remote latest, or the next change it
+/// reports. A connect the call waited for runs to its end without it, and a later call takes the
+/// connection it established. A reconnect the call stops leaves the connection as it was, and a
+/// later request on it that fails reconnects; one it waits for in another call goes on. The reads
+/// of the stores, which wait for the connection where they need the remote, the requests to the
+/// remote up to that point, a connect attempt of a reconnect in flight, which ends within 10
+/// seconds, the request sent again on the connection it makes, and the other requests already under
+/// way on the client the reconnect updates, which that update waits for, finish first, which bounds
+/// the time from the cancel to `LORE_EVENT_COMPLETE`, and so does an upgrade the call makes of a
+/// local store an earlier release created, which runs to its end. Events sent before the cancel are
+/// still delivered. Apart from that connection, the call changes nothing a later call can observe,
+/// and neither does a cancel.
 ///
 /// # Events
 ///
@@ -7731,7 +7810,13 @@ pub type LoreStoragePutArgs = crate::storage::put::LoreStoragePutArgs;
 
 /// Store one or more content-addressed buffers.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 ///
 /// # Events
 ///
@@ -7751,7 +7836,13 @@ pub extern "C" fn lore_storage_put(
 
 /// Store one or more content-addressed buffers (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_async(
     globals: &LoreGlobalArgs,
@@ -7766,7 +7857,13 @@ pub type LoreStorageGetArgs = crate::storage::get::LoreStorageGetArgs;
 
 /// Read one or more content-addressed buffers.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started.
 ///
 /// # Events
 ///
@@ -7787,7 +7884,13 @@ pub extern "C" fn lore_storage_get(
 
 /// Read one or more content-addressed buffers (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_async(
     globals: &LoreGlobalArgs,
@@ -7802,7 +7905,13 @@ pub type LoreStorageGetResolvedArgs = crate::storage::get_resolved::LoreStorageG
 
 /// Resolve one or more mutable keys and read the content they name, in one round trip.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started.
 ///
 /// `lore_storage_mutable_load` followed by `lore_storage_get`, performed by the server. The keys
 /// are read under the `LORE_KEY_TYPE_RESOLVE` key type, which is what `lore_storage_put_resolved`
@@ -7843,7 +7952,13 @@ pub extern "C" fn lore_storage_get_resolved(
 
 /// Resolve one or more mutable keys and read the content they name (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_resolved_async(
     globals: &LoreGlobalArgs,
@@ -7858,7 +7973,13 @@ pub type LoreStoragePutResolvedArgs = crate::storage::put_resolved::LoreStorageP
 
 /// Store one or more buffers and publish a mutable key naming each, in one round trip.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 ///
 /// `lore_storage_put` followed by `lore_storage_mutable_store`, with the mapping riding on
 /// whichever request carries the content's top-level fragment rather than costing one of its own.
@@ -7910,7 +8031,13 @@ pub extern "C" fn lore_storage_put_resolved(
 
 /// Store one or more buffers and publish a mutable key naming each (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_resolved_async(
     globals: &LoreGlobalArgs,
@@ -7969,7 +8096,12 @@ pub type LoreStorageFlushArgs = crate::storage::flush::LoreStorageFlushArgs;
 
 /// Flush pending writes through the handle's stores.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it flushes the immutable store, and between
+/// that flush and the flush of the mutable store. A flush it started runs to its end first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. The writes it did not flush stay
+/// pending, as before the call, for a later flush or the handle's close to write, and the stores
+/// stay consistent and usable.
 ///
 /// On disk-backed stores this writes as `globals.sync_data` and `globals.fast_flush` ask.
 /// On in-memory stores the underlying flush is a no-op and the call still
@@ -7985,7 +8117,12 @@ pub extern "C" fn lore_storage_flush(
 
 /// Flush pending writes through the handle's stores (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops before it flushes the immutable store, and between
+/// that flush and the flush of the mutable store. A flush it started runs to its end first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. The writes it did not flush stay
+/// pending, as before the call, for a later flush or the handle's close to write, and the stores
+/// stay consistent and usable.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_flush_async(
     globals: &LoreGlobalArgs,
@@ -8004,7 +8141,13 @@ pub type LoreStorageGetMetadataArgs = crate::storage::get_metadata::LoreStorageG
 /// answers is written to the handle's local store as an entry without its payload, marked stored
 /// durable, so a put of the same content uploads nothing.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_METADATA_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+/// A call that had started every item reports its own status. The items in flight bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+/// the items it started.
 ///
 /// # Events
 ///
@@ -8023,7 +8166,13 @@ pub extern "C" fn lore_storage_get_metadata(
 
 /// Fetch fragment metadata for one or more addresses (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_METADATA_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+/// A call that had started every item reports its own status. The items in flight bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+/// the items it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_metadata_async(
     globals: &LoreGlobalArgs,
@@ -8037,7 +8186,14 @@ pub type LoreStorageObliterateArgs = crate::storage::obliterate::LoreStorageObli
 
 /// Delete one or more `(partition, address)` entries from the store.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+/// call that had started every item reports its own status. The items in flight bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+/// items it started. While any item waits for the remote, the call takes no cancel, so the items
+/// that start meanwhile also run to their end.
 ///
 /// Idempotent on absent items; emits one `OBLITERATE_ITEM_COMPLETE` event
 /// per item carrying `local_success` / `remote_success` / `error_code`.
@@ -8052,7 +8208,14 @@ pub extern "C" fn lore_storage_obliterate(
 
 /// Delete content (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_OBLITERATE_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+/// call that had started every item reports its own status. The items in flight bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+/// items it started. While any item waits for the remote, the call takes no cancel, so the items
+/// that start meanwhile also run to their end.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_obliterate_async(
     globals: &LoreGlobalArgs,
@@ -8067,7 +8230,13 @@ pub type LoreStorageMutableLoadArgs = crate::storage::mutable_load::LoreStorageM
 
 /// Read one or more mutable key values.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_LOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+/// A call that had started every item reports its own status. The items in flight bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+/// the items it started.
 ///
 /// Each item acts on the local mutable store by default, or the remote mutable store when
 /// `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -8090,7 +8259,13 @@ pub extern "C" fn lore_storage_mutable_load(
 
 /// Read one or more mutable key values (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_LOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+/// A call that had started every item reports its own status. The items in flight bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+/// the items it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_load_async(
     globals: &LoreGlobalArgs,
@@ -8105,7 +8280,13 @@ pub type LoreStorageMutableStoreArgs = crate::storage::mutable_store::LoreStorag
 
 /// Write one or more mutable key-value pairs. Storing the null value removes the key.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_STORE_ITEM_COMPLETE`, and completes with
+/// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+/// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started.
 ///
 /// Each item acts on the local mutable store by default, or the remote mutable store when
 /// `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -8128,7 +8309,13 @@ pub extern "C" fn lore_storage_mutable_store(
 
 /// Write one or more mutable key-value pairs (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_STORE_ITEM_COMPLETE`, and completes with
+/// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+/// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_store_async(
     globals: &LoreGlobalArgs,
@@ -8146,7 +8333,13 @@ pub type LoreStorageMutableCompareAndSwapArgs =
 /// Conditionally swap one or more mutable key values. Each item updates the key to `value` when
 /// its current value matches `expected`, and reports the value the key held before the swap.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_COMPARE_AND_SWAP_ITEM_COMPLETE`, and completes with
+/// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+/// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started.
 ///
 /// Each item acts on the local mutable store by default, or the remote mutable store when
 /// `globals.remote` is set (or the handle was opened remote-bound), over the shared storage
@@ -8169,7 +8362,13 @@ pub extern "C" fn lore_storage_mutable_compare_and_swap(
 
 /// Conditionally swap one or more mutable key values (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_COMPARE_AND_SWAP_ITEM_COMPLETE`, and completes with
+/// `LORE_ERROR_CODE_CANCELLED`. A call that had started every item reports its own status. The
+/// items in flight bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_compare_and_swap_async(
     globals: &LoreGlobalArgs,
@@ -8184,7 +8383,13 @@ pub type LoreStorageMutableListArgs = crate::storage::mutable_list::LoreStorageM
 
 /// List the mutable key-value pairs of a given type for one or more partitions.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_LIST_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+/// A call that had started every item reports its own status. The items in flight bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+/// the items it started.
 ///
 /// Acts on the local mutable store only; a remote-targeted call (`globals.remote`, or a
 /// remote-bound handle) is rejected with `INVALID_ARGUMENTS`. A zero/default partition lists
@@ -8208,7 +8413,13 @@ pub extern "C" fn lore_storage_mutable_list(
 
 /// List mutable key-value pairs (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_MUTABLE_LIST_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`.
+/// A call that had started every item reports its own status. The items in flight bound the time
+/// from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only
+/// the items it started.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_mutable_list_async(
     globals: &LoreGlobalArgs,
@@ -8222,7 +8433,14 @@ pub type LoreStorageCopyArgs = crate::storage::copy::LoreStorageCopyArgs;
 
 /// Copy content from one partition to another within the same store.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_COPY_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started. It also stops before it has the remote authorize the next source partition, and then
+/// starts no item.
 ///
 /// Same-partition source/target rejects with `INVALID_ARGUMENTS`. The
 /// item's content hash is preserved; only the source address is carried
@@ -8238,7 +8456,14 @@ pub extern "C" fn lore_storage_copy(
 
 /// Copy content (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_COPY_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight bound the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the items
+/// it started. It also stops before it has the remote authorize the next source partition, and then
+/// starts no item.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_copy_async(
     globals: &LoreGlobalArgs,
@@ -8252,7 +8477,14 @@ pub type LoreStoragePutFileArgs = crate::storage::put_file::LoreStoragePutFileAr
 
 /// Read one or more files into the content-addressed store.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which reads its
+/// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+/// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+/// it did not start as failed.
 ///
 /// Empty files short-circuit to the zero-hash address without opening for read.
 ///
@@ -8274,7 +8506,14 @@ pub extern "C" fn lore_storage_put_file(
 
 /// Read files into the store (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which reads its
+/// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+/// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+/// it did not start as failed.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_file_async(
     globals: &LoreGlobalArgs,
@@ -8288,7 +8527,14 @@ pub type LoreStorageGetFileArgs = crate::storage::get_file::LoreStorageGetFileAr
 
 /// Write content-addressed payloads to filesystem paths.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which writes
+/// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started. The file of an item it did not start is left
+/// as it was.
 ///
 /// Each item emits `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`. No HEADER or DATA events are produced —
 /// the payload is written straight to disk. A multi-fragment write goes through `<path>.loretmp`,
@@ -8351,7 +8597,14 @@ pub extern "C" fn lore_storage_get_file(
 
 /// Write content to file (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which writes
+/// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started. The file of an item it did not start is left
+/// as it was.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_file_async(
     globals: &LoreGlobalArgs,
@@ -8368,7 +8621,14 @@ pub type LoreStoragePutFileResolvedArgs =
 
 /// Store one or more files and publish a mutable key naming each, in one round trip.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which reads its
+/// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+/// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+/// it did not start as failed.
 ///
 /// `lore_storage_put_resolved` reading its content from a path instead of a buffer, and identical
 /// to it in everything but the source: the key is published under `LORE_KEY_TYPE_RESOLVE`, the
@@ -8406,7 +8666,14 @@ pub extern "C" fn lore_storage_put_file_resolved(
 
 /// Store one or more files and publish a mutable key naming each (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_PUT_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which reads its
+/// whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the
+/// same call made with only the items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item
+/// it did not start as failed.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_put_file_resolved_async(
     globals: &LoreGlobalArgs,
@@ -8424,7 +8691,14 @@ pub type LoreStorageGetFileResolvedArgs =
 /// Resolve one or more mutable keys and write the content they name to filesystem paths, in one
 /// round trip.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which writes
+/// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started. The file of an item it did not start is left
+/// as it was.
 ///
 /// `lore_storage_get_resolved` writing to a path instead of to the callback. Nothing is held whole
 /// on either side of the boundary: the resolve and the read of the root fragment share one request,
@@ -8469,7 +8743,14 @@ pub extern "C" fn lore_storage_get_file_resolved(
 
 /// Resolve mutable keys and write the content they name to files (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_GET_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A call
+/// that had started every item reports its own status. The items in flight, each of which writes
+/// its whole file, bound the time from the cancel to `LORE_EVENT_COMPLETE`. The stores are as after
+/// the same call made with only the items it started. The file of an item it did not start is left
+/// as it was.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_get_file_resolved_async(
     globals: &LoreGlobalArgs,
@@ -8483,7 +8764,13 @@ pub type LoreStorageUploadArgs = crate::storage::upload::LoreStorageUploadArgs;
 
 /// Push locally-stored, not-yet-durable content to the remote store.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_UPLOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+/// call that had started every item reports its own status. The items in flight bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+/// items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 ///
 /// Whole-call pre-dispatch fails when the handle has no remote, when `globals.offline=1`,
 /// or when `globals.local=1`. Per-item: `partition == 0` → `INVALID_ARGUMENTS`; zero hash and
@@ -8509,7 +8796,13 @@ pub extern "C" fn lore_storage_upload(
 
 /// Upload deferred content (async variant).
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before the next item it would start. The call then starts no more items,
+/// waits for the items it started, which run to their end and report their own results, reports
+/// each item it did not start with `LORE_ERROR_CODE_CANCELLED` on its
+/// `LORE_EVENT_STORAGE_UPLOAD_ITEM_COMPLETE`, and completes with `LORE_ERROR_CODE_CANCELLED`. A
+/// call that had started every item reports its own status. The items in flight bound the time from
+/// the cancel to `LORE_EVENT_COMPLETE`. The stores are as after the same call made with only the
+/// items it started. `LORE_EVENT_STORAGE_PUT_STATS` counts each item it did not start as failed.
 #[unsafe(no_mangle)]
 pub extern "C" fn lore_storage_upload_async(
     globals: &LoreGlobalArgs,
@@ -9134,7 +9427,9 @@ pub extern "C" fn lore_cancel_token_create() -> LoreCancelToken {
 /// cancelled stops at a point where stopping is safe, then delivers
 /// `LORE_EVENT_COMPLETE` and `LORE_EVENT_END` as every call does. A call whose
 /// reference says "This call does not take a cancel yet." runs to its end and
-/// reports its own status.
+/// reports its own status. A call relayed to the service process runs to its
+/// end once relayed, and one whose token is cancelled before it starts still
+/// completes at once with `LORE_ERROR_CODE_CANCELLED`.
 ///
 /// Callable from any thread, more than once, and from inside an event
 /// callback. Not safe to call from a signal handler. Does nothing for zero, for
@@ -9447,10 +9742,17 @@ pub type LoreRepositoryInstancePruneArgs = crate::repository::LoreRepositoryInst
 /// says why. `lore_repository_instance_list` describes these warnings. Also
 /// removes each registration whose data is missing from
 /// the local store or malformed, reported with `stale` 4, and, where it finds any,
-/// then registers the current instance again where it has no registration. Under
-/// `globals.dry_run`
-/// the call removes and registers nothing and still reports each such
-/// registration.
+/// then registers the current instance again where it has no registration.
+///
+/// A path is judged as this machine sees it. An instance in use on another
+/// machine or in another container over the same store is
+/// removed as well: it loses its current branch, current revision
+/// and staged state, its files stay, and it then fails to open, so what it had
+/// not committed is recovered only by hand. No other call removes the
+/// registration of an instance other than the one it runs on.
+///
+/// Under `globals.dry_run` the call removes and registers nothing and still
+/// reports each instance and registration it would remove.
 ///
 /// This call does not take a cancel yet.
 #[unsafe(no_mangle)]

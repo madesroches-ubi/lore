@@ -243,14 +243,17 @@ impl lore_storage::MutableStore for FailingLoadStore {
     }
 }
 
-/// Holds each load of a gated key, after the first loads it lets through, until the test calls
-/// [`LoadGate::open`]. A held load counts as in flight until it returns or is cancelled, so a test
-/// can see how many loads run at once and whether cancelled loads are released.
+/// Allows the initial loads of a gated key through, then holds subsequent loads until the test
+/// calls [`LoadGate::open`]. A held load counts as in flight until it returns or is cancelled, so a
+/// test can check how many loads run at once and whether cancellation removes them from the
+/// in-flight count. A held load counts as released only if it resumes after the gate opens; a
+/// cancelled load never counts as released.
 pub struct LoadGate {
     gated: std::collections::HashSet<lore_base::types::Hash>,
     passing: std::sync::atomic::AtomicUsize,
     open: tokio::sync::watch::Sender<bool>,
     in_flight: tokio::sync::watch::Sender<usize>,
+    released: tokio::sync::watch::Sender<usize>,
     max_in_flight: std::sync::atomic::AtomicUsize,
 }
 
@@ -263,6 +266,7 @@ impl LoadGate {
             passing: std::sync::atomic::AtomicUsize::new(passing),
             open: tokio::sync::watch::Sender::new(false),
             in_flight: tokio::sync::watch::Sender::new(0),
+            released: tokio::sync::watch::Sender::new(0),
             max_in_flight: Default::default(),
         }
     }
@@ -283,6 +287,16 @@ impl LoadGate {
     /// Waits until the number of gated loads in flight satisfies `predicate`.
     pub async fn wait_for_in_flight(&self, predicate: impl FnMut(&usize) -> bool) {
         self.in_flight
+            .subscribe()
+            .wait_for(predicate)
+            .await
+            .expect("the gate owns the sender");
+    }
+
+    /// Waits until the number of held loads that resumed after the gate opened satisfies
+    /// `predicate`.
+    pub async fn wait_for_released(&self, predicate: impl FnMut(&usize) -> bool) {
+        self.released
             .subscribe()
             .wait_for(predicate)
             .await
@@ -310,6 +324,7 @@ impl LoadGate {
             .wait_for(|open| *open)
             .await
             .expect("the gate owns the sender");
+        self.released.send_modify(|count| *count += 1);
     }
 }
 
@@ -441,11 +456,13 @@ impl lore_storage::MutableStore for GatedLoadStore {
     }
 }
 
-/// An [`ImmutableStore`] that holds each payload read of a gated hash at its [`LoadGate`], while
-/// every other operation delegates to the wrapped store.
+/// An [`ImmutableStore`] that holds each payload read of a gated hash at its [`LoadGate`] and fails
+/// each payload read of a `failing` hash. It delegates every other operation to the wrapped store.
 pub struct GatedGetStore {
     inner: Arc<dyn ImmutableStore>,
     gate: LoadGate,
+    /// Hashes whose payload reads fail after a gated read is held.
+    failing: std::collections::HashSet<lore_base::types::Hash>,
 }
 
 impl GatedGetStore {
@@ -453,9 +470,34 @@ impl GatedGetStore {
         inner: Arc<dyn ImmutableStore>,
         gated: impl IntoIterator<Item = lore_base::types::Hash>,
     ) -> Arc<Self> {
+        Self::failing_after_held(inner, gated, [])
+    }
+
+    /// A store that lets the first `passing` reads of its gated hashes through, and holds the reads
+    /// after them.
+    pub fn passing_first(
+        inner: Arc<dyn ImmutableStore>,
+        gated: impl IntoIterator<Item = lore_base::types::Hash>,
+        passing: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            gate: LoadGate::new(gated, passing),
+            failing: Default::default(),
+        })
+    }
+
+    /// Also fails each payload read of a `failing` hash after a gated read is held, so a test can
+    /// fail one lookup while another is known to be waiting.
+    pub fn failing_after_held(
+        inner: Arc<dyn ImmutableStore>,
+        gated: impl IntoIterator<Item = lore_base::types::Hash>,
+        failing: impl IntoIterator<Item = lore_base::types::Hash>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             gate: LoadGate::new(gated, 0),
+            failing: failing.into_iter().collect(),
         })
     }
 }
@@ -503,6 +545,10 @@ impl ImmutableStore for GatedGetStore {
         partition: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
+        if self.failing.contains(&address.hash) {
+            self.gate.wait_for_in_flight(|held| *held > 0).await;
+            return Err(StoreError::internal("failed read"));
+        }
         self.gate.pass(address.hash).await;
         self.inner.clone().get(partition, address).await
     }
@@ -702,13 +748,13 @@ impl lore_storage::MutableStore for ListOmittingStore {
         key_type: lore_base::types::KeyType,
         consistency: lore_storage::ReadConsistency,
     ) -> Result<lore_storage::KeyValueStream, StoreError> {
-        let listed: Vec<_> = futures::StreamExt::collect(
+        let listed: Vec<_> = futures::TryStreamExt::try_collect(
             self.inner
                 .clone()
                 .list(partition, key_type, consistency)
                 .await?,
         )
-        .await;
+        .await?;
         let (stream, sender) = lore_storage::KeyValueStream::new();
         for (key, value) in listed {
             if !self.omitted.contains(&key) {
@@ -916,6 +962,33 @@ pub async fn store_branch_metadata(
         .expect("the metadata pointer stores");
     assert_eq!(previous, current, "the metadata pointer swaps");
     hash
+}
+
+/// A leaf of [`lore_storage::test_util::LEAF_SIZE`] bytes that `seed` makes distinct, stored in
+/// `repository` where `store` is set ([`lore_storage::test_util::put_leaf`]).
+pub async fn put_leaf(
+    repository: &lore_revision::repository::RepositoryContext,
+    seed: u64,
+    store: bool,
+) -> lore_storage::Hash {
+    lore_storage::test_util::put_leaf(&repository.immutable_store(), repository.id, seed, store)
+        .await
+}
+
+/// A fragment list of `entries`, each a hash and its offset, declaring `size_content` bytes,
+/// stored in `repository` ([`lore_storage::test_util::put_list`]).
+pub async fn put_list(
+    repository: &lore_revision::repository::RepositoryContext,
+    entries: &[(lore_storage::Hash, u64)],
+    size_content: u64,
+) -> Address {
+    lore_storage::test_util::put_list(
+        &repository.immutable_store(),
+        repository.id,
+        entries,
+        size_content,
+    )
+    .await
 }
 
 /// A [`lore_storage::MutableStore`] in which another writer stores a value of `racing` under the
@@ -1292,4 +1365,57 @@ pub async fn unbound(
         Err(err) if err.is_address_not_found() => true,
         Err(err) => panic!("reading the mapping of {name}: {err}"),
     }
+}
+
+/// `mutable_store`, with every read of the metadata pointer of repository `id` failing with an
+/// internal store error.
+pub fn failing_metadata_reads(
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    id: lore_revision::lore::RepositoryId,
+) -> Arc<dyn lore_storage::MutableStore> {
+    let (key, _key_type) = lore_revision::repository::mutable_key(
+        lore_revision::repository::SALT_LORE,
+        lore_revision::repository::METADATA,
+        id,
+    );
+    FailingLoadStore::for_key(
+        mutable_store,
+        key,
+        StoreError::internal("injected metadata read failure"),
+    )
+}
+
+/// Whether `mutable_store` holds no metadata of branch `branch` of repository `id`.
+pub async fn branch_absent(
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    id: lore_revision::lore::RepositoryId,
+    branch: lore_base::types::Context,
+) -> bool {
+    let (key, key_type) = lore_revision::branch::mutable_key(
+        lore_revision::repository::SALT_LORE,
+        lore_revision::branch::METADATA,
+        id,
+        branch,
+    );
+    match mutable_store.load(id, key, key_type).await {
+        Ok(_) => false,
+        Err(err) if err.is_address_not_found() => true,
+        Err(err) => panic!("reading branch {branch} of {id}: {err}"),
+    }
+}
+
+/// A server context of repository `id` over the two stores.
+pub fn server_context(
+    immutable_store: Arc<dyn ImmutableStore>,
+    mutable_store: Arc<dyn lore_storage::MutableStore>,
+    id: lore_revision::lore::RepositoryId,
+) -> Arc<lore_revision::repository::RepositoryContext> {
+    Arc::new(
+        lore_revision::repository::RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            id,
+            lore_revision::state::allow_all_repositories(),
+        ),
+    )
 }

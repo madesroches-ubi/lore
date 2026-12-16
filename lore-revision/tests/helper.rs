@@ -37,96 +37,8 @@ pub async fn test_store_create() -> Result<
         .await
 }
 
-/// Stores `content` as raw chunks of `chunk_size` bytes and a fragment list naming them,
-/// returning the address of the list: content as a fragmented payload, as it was written under
-/// the old 64 KiB chunking threshold.
-#[allow(dead_code)]
-pub async fn store_as_legacy_chunks(
-    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
-    context: lore_base::types::Context,
-    content: &[u8],
-    chunk_size: usize,
-) -> lore_base::types::Address {
-    let chunks: Vec<&[u8]> = content.chunks(chunk_size).collect();
-
-    // Store each chunk as a raw fragment
-    let mut refs = Vec::with_capacity(chunks.len());
-    let mut offset: u64 = 0;
-    for chunk in &chunks {
-        let chunk_bytes = bytes::Bytes::copy_from_slice(chunk);
-        let hash = lore_base::types::Hash::hash_buffer(chunk);
-        let address = lore_base::types::Address { hash, context };
-        let fragment = lore_base::types::Fragment {
-            flags: lore_base::types::FragmentFlags::PayloadStoredLocal.bits(),
-            size_payload: chunk.len() as u32,
-            size_content: chunk.len() as u64,
-        };
-        lore_revision::immutable::store_raw(
-            repository.clone(),
-            address,
-            fragment,
-            chunk_bytes,
-            true,
-            false,
-        )
-        .await
-        .expect("Failed to store chunk fragment");
-
-        refs.push(lore_base::types::FragmentReference {
-            hash,
-            offset_content: offset,
-        });
-        offset += chunk.len() as u64;
-    }
-
-    // Serialize the fragment reference list to bytes
-    let list_bytes: Vec<u8> = zerocopy::IntoBytes::as_bytes(refs.as_slice()).to_vec();
-    let list_bytes = bytes::Bytes::from(list_bytes);
-    let list_hash = lore_base::types::Hash::hash_buffer(list_bytes.as_ref());
-
-    // Store the fragment list with PayloadFragmented flag
-    let list_address = lore_base::types::Address {
-        hash: list_hash,
-        context,
-    };
-    let list_fragment = lore_base::types::Fragment {
-        flags: lore_base::types::FragmentFlags::PayloadStoredLocal.bits()
-            | lore_base::types::FragmentFlags::PayloadFragmented.bits(),
-        size_payload: list_bytes.len() as u32,
-        size_content: content.len() as u64,
-    };
-    lore_revision::immutable::store_raw(
-        repository.clone(),
-        list_address,
-        list_fragment,
-        list_bytes,
-        true,
-        false,
-    )
-    .await
-    .expect("Failed to store fragment list");
-
-    list_address
-}
-
-#[allow(dead_code)]
-pub fn default_repository_creation_args(
-    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
-    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
-) -> lore_revision::repository::RepositoryContextCreationArgs {
-    lore_revision::repository::RepositoryContextCreationArgs {
-        paths: None,
-        immutable_store,
-        mutable_store,
-        id: lore_base::types::Context::from(uuid::Uuid::now_v7()).into(),
-        instance_id: lore_revision::instance::InstanceId::generate(),
-        remote: Err(lore_transport::ProtocolError::from(
-            lore_base::error::NoRemote,
-        )),
-        filter: std::sync::Arc::default(),
-        filesystem_provider: None,
-    }
-}
+#[allow(unused_imports)]
+pub use lore_revision::test_util::default_repository_creation_args;
 
 #[allow(dead_code)]
 pub trait RepositoryContextCreationArgsExt {
@@ -843,6 +755,21 @@ pub fn setup_test_execution() -> std::sync::Arc<lore_revision::interface::Execut
     test_execution_with(lore_revision::interface::LoreGlobalArgs::default())
 }
 
+/// A client execution that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn cancellable_test_execution(
+    cancellation: lore_revision::runtime::Cancellation,
+) -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
+    std::sync::Arc::new(
+        lore_revision::interface::ExecutionContext::new_client_with_user_id(
+            lore_revision::interface::LoreGlobalArgs::default(),
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+            "test-user".to_string(),
+        )
+        .with_cancellation(cancellation),
+    )
+}
+
 /// An execution whose global arguments are `args`.
 pub fn test_execution_with(
     args: lore_revision::interface::LoreGlobalArgs,
@@ -1115,6 +1042,71 @@ pub async fn committed_repository(
     (repository, tempdir)
 }
 
+/// The staged state of `repository`'s current revision with each of `mounts`, a name, a repository
+/// and a pin, mounted at the root of the working tree.
+#[allow(dead_code)]
+pub async fn stage_mounts(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    mounts: &[(
+        &str,
+        lore_revision::lore::RepositoryId,
+        lore_base::types::Hash,
+    )],
+) {
+    let token = repository
+        .try_write_token()
+        .expect("The repository was opened for writing");
+    let (revision, _branch) = lore_revision::instance::load_current_anchor_boxed(repository)
+        .await
+        .expect("loading the current anchor");
+    let state = lore_revision::state::State::deserialize(repository.clone(), revision)
+        .await
+        .expect("reading the committed state");
+    for (name, linked, pin) in mounts {
+        let node = in_memory::add(
+            &state,
+            repository.clone(),
+            lore_revision::node::ROOT_NODE,
+            in_memory::link_node(name, *linked, *pin),
+            name,
+        )
+        .await;
+        state
+            .link_add(
+                repository.clone(),
+                *linked,
+                lore_base::types::BranchId::default(),
+                *pin,
+                node,
+                lore_revision::link::LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a mount");
+    }
+    state.reparent_onto(revision);
+    let staged = state
+        .serialize(repository.clone(), token)
+        .await
+        .expect("storing the staged state");
+    lore_revision::instance::store_staged_anchor(repository, staged)
+        .await
+        .expect("staging the mounts");
+}
+
+/// The link path of each link `events` report.
+#[allow(dead_code)]
+pub fn listed_paths(events: &[lore_revision::interface::LoreEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            lore_revision::interface::LoreEvent::LinkEntry(entry) => {
+                Some(entry.link_path.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Creates the branch `name` in `category` off the current branch of `repository`'s instance, as
 /// `lore_branch_create` does: under `id` where one is given, and forced where `force` is set.
 #[allow(dead_code)]
@@ -1340,42 +1332,97 @@ pub async fn mount_intermediate_at(
     linked_id: lore_revision::lore::RepositoryId,
     staged: bool,
 ) {
+    let intermediate = lore_revision::node::Node {
+        flags: lore_revision::node::NodeFlags::File.bits(),
+        ..Default::default()
+    };
+    let (revision, _) =
+        linked_tree(repository, linked_id, &[("src/Intermediate", intermediate)]).await;
+    mount_at(
+        repository,
+        mount,
+        linked_id,
+        revision,
+        lore_revision::node::ROOT_NODE,
+        staged,
+    )
+    .await;
+}
+
+/// A committed revision of the repository `linked_id`, written through `repository`'s write token,
+/// holding each node of `nodes` at its path, below the directories leading to it, with the tree
+/// holding them.
+#[allow(dead_code)]
+pub async fn linked_tree(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    linked_id: lore_revision::lore::RepositoryId,
+    nodes: &[(&str, lore_revision::node::Node)],
+) -> (
+    lore_base::types::Hash,
+    std::sync::Arc<lore_revision::state::State>,
+) {
     let linked = repository.to_link_context(linked_id).await;
+    let tree = lore_revision::state::State::new();
+    for (path, node) in nodes {
+        let mut parent = lore_revision::node::ROOT_NODE;
+        let mut steps = path.split('/').peekable();
+        while let Some(step) = steps.next() {
+            let name_hash = lore_storage::hash::hash_string(step);
+            if steps.peek().is_none() {
+                tree.node_add(
+                    linked.clone(),
+                    parent,
+                    lore_revision::node::Node { name_hash, ..*node },
+                    step,
+                )
+                .await
+                .expect("Adding a node of the linked tree failed");
+            } else if let Ok(found) = tree.find_subnode(linked.clone(), parent, name_hash).await {
+                parent = found;
+            } else {
+                parent = tree
+                    .node_add(
+                        linked.clone(),
+                        parent,
+                        lore_revision::node::Node {
+                            name_hash,
+                            ..Default::default()
+                        },
+                        step,
+                    )
+                    .await
+                    .expect("Adding a directory of the linked tree failed");
+            }
+        }
+    }
+    tree.set_revision_number(1);
+    let revision = tree
+        .serialize(
+            linked,
+            repository
+                .try_write_token()
+                .expect("The repository was opened for writing"),
+        )
+        .await
+        .expect("Serializing the linked tree failed");
+    (revision, tree)
+}
+
+/// Mounts at `mount`, in the root or in a directory the staged tree holds, a link to `source` of
+/// `revision` of the repository `linked_id`, staged for the next commit where `staged` says so. The
+/// tree is stored as staged on the revision the instance is on.
+#[allow(dead_code)]
+pub async fn mount_at(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    mount: &str,
+    linked_id: lore_revision::lore::RepositoryId,
+    revision: lore_base::types::Hash,
+    source: lore_revision::node::NodeID,
+    staged: bool,
+) {
     let token = repository
         .try_write_token()
         .expect("The repository was opened for writing");
-    let linked_tree = lore_revision::state::State::new();
-    let src = linked_tree
-        .node_add(
-            linked.clone(),
-            lore_revision::node::ROOT_NODE,
-            lore_revision::node::Node {
-                name_hash: lore_storage::hash::hash_string("src"),
-                ..Default::default()
-            },
-            "src",
-        )
-        .await
-        .expect("Adding src failed");
-    linked_tree
-        .node_add(
-            linked.clone(),
-            src,
-            lore_revision::node::Node {
-                flags: lore_revision::node::NodeFlags::File.bits(),
-                name_hash: lore_storage::hash::hash_string("Intermediate"),
-                ..Default::default()
-            },
-            "Intermediate",
-        )
-        .await
-        .expect("Adding src/Intermediate failed");
-    linked_tree.set_revision_number(1);
-    let revision = linked_tree
-        .serialize(linked, token)
-        .await
-        .expect("Serializing the linked tree failed");
-
     let tree = next_tree(repository).await;
     let (directory, name) = mount.rsplit_once('/').unwrap_or(("", mount));
     let directory = tree
@@ -1386,7 +1433,7 @@ pub async fn mount_intermediate_at(
     let node = lore_revision::node::Node {
         flags: lore_revision::node::NodeFlags::Link.bits(),
         name_hash: lore_storage::hash::hash_string(name),
-        child: lore_revision::node::ROOT_NODE,
+        child: source,
         address: lore_base::types::Address {
             hash: revision,
             context: linked_id.into(),
@@ -1553,34 +1600,22 @@ pub mod in_memory {
     use lore_base::types::Hash;
     use lore_base::types::TypedBytes as _;
     use lore_revision::commit::BasedOn;
-    use lore_revision::commit::commit_in_memory_revision;
     use lore_revision::commit::weave_changes;
     use lore_revision::link::LinkFlags;
     use lore_revision::lore::RepositoryId;
-    use lore_revision::metadata::Metadata;
     use lore_revision::node::Node;
     use lore_revision::node::NodeDelta;
     use lore_revision::node::NodeFlags;
     use lore_revision::node::NodeID;
     use lore_revision::node::ROOT_NODE;
-    use lore_revision::repository::InMemoryContext;
     use lore_revision::repository::RepositoryContext;
-    use lore_revision::repository::RepositoryWriteToken;
     use lore_revision::state::Content;
     use lore_revision::state::Mark;
     use lore_revision::state::Rewrite;
     use lore_revision::state::State;
+    #[allow(unused_imports)]
+    pub use lore_revision::test_util::in_memory::*;
     use lore_storage::hash::hash_string;
-
-    use super::RepositoryContextCreationArgsExt;
-
-    struct Marker;
-    impl InMemoryContext for Marker {}
-    const MARKER: Marker = Marker;
-
-    pub fn token() -> RepositoryWriteToken {
-        RepositoryWriteToken::in_memory(&MARKER)
-    }
 
     /// A path-less repository on the stores, writing through [`token`].
     pub fn repository(
@@ -1588,34 +1623,6 @@ pub mod in_memory {
         mutable: Arc<dyn lore_storage::MutableStore>,
     ) -> Arc<RepositoryContext> {
         repository_in(immutable, mutable, RepositoryId::from(uuid::Uuid::now_v7()))
-    }
-
-    /// [`repository`] as a new instance of the repository `id`.
-    pub fn repository_in(
-        immutable: Arc<dyn lore_storage::ImmutableStore>,
-        mutable: Arc<dyn lore_storage::MutableStore>,
-        id: RepositoryId,
-    ) -> Arc<RepositoryContext> {
-        Arc::new(
-            RepositoryContext::new(
-                super::default_repository_creation_args(immutable, mutable).with_id(id),
-            )
-            .with_write_token(token()),
-        )
-    }
-
-    pub fn file(name: &str) -> Node {
-        Node {
-            flags: NodeFlags::File.bits(),
-            mode: 0o644,
-            size: 10,
-            address: Address {
-                hash: Hash::from_u64(0x5a),
-                context: Context::from(uuid::Uuid::now_v7()),
-            },
-            name_hash: hash_string(name),
-            ..Default::default()
-        }
     }
 
     pub fn directory(name: &str) -> Node {
@@ -1627,45 +1634,12 @@ pub mod in_memory {
         }
     }
 
-    pub fn branch_id() -> BranchId {
-        Context::from(uuid::Uuid::now_v7())
-    }
-
-    /// A link named `name` to the root of the revision `pin` of `link_repository`.
-    pub fn link_node(name: &str, link_repository: RepositoryId, pin: Hash) -> Node {
-        Node {
-            flags: NodeFlags::Link.bits(),
-            mode: 0o755,
-            name_hash: hash_string(name),
-            child: ROOT_NODE,
-            address: Address {
-                hash: pin,
-                context: Context::from(link_repository),
-            },
-            ..Default::default()
-        }
-    }
-
     /// A revision of the repository `link_repository` holding `l.txt`.
     pub async fn linked_revision(
         repository: &Arc<RepositoryContext>,
         link_repository: RepositoryId,
     ) -> Hash {
         linked_revision_holding(repository, link_repository, &["l.txt"]).await
-    }
-
-    /// A revision of the repository `link_repository` holding a file at each of `names`.
-    pub async fn linked_revision_holding(
-        repository: &Arc<RepositoryContext>,
-        link_repository: RepositoryId,
-        names: &[&str],
-    ) -> Hash {
-        let linked = repository.to_link_context(link_repository).await;
-        let state = State::new();
-        for name in names {
-            add(&state, linked.clone(), ROOT_NODE, file(name), name).await;
-        }
-        commit(&linked, &state, Hash::default(), branch_id()).await
     }
 
     /// What [`linked_revision_storing`] places at a path.
@@ -1747,72 +1721,6 @@ pub mod in_memory {
         commit(&linked, &state, Hash::default(), branch_id()).await
     }
 
-    /// Adds `node` as `name` under `parent`, staged as an add. Every write verb marks its staged
-    /// action and dirties the ancestors, which is what the freeze walks; `node_add` alone leaves
-    /// neither.
-    pub async fn add(
-        state: &State,
-        repository: Arc<RepositoryContext>,
-        parent: NodeID,
-        node: Node,
-        name: &str,
-    ) -> NodeID {
-        add_staged(state, repository, parent, node, name, NodeFlags::StagedAdd).await
-    }
-
-    /// Adds `node` as `name` under `parent`, staged with `staged`, such as an add a merge takes
-    /// from its other side.
-    pub async fn add_staged(
-        state: &State,
-        repository: Arc<RepositoryContext>,
-        parent: NodeID,
-        node: Node,
-        name: &str,
-        staged: NodeFlags,
-    ) -> NodeID {
-        let node_id = state
-            .node_add(repository.clone(), parent, node, name)
-            .await
-            .expect("adding the node must succeed");
-        state
-            .node_mark(
-                &repository,
-                node_id,
-                Mark::staged_and_dirty(staged, NodeFlags::DirtyAdd),
-            )
-            .await
-            .expect("marking the addition must succeed");
-        node_id
-    }
-
-    pub fn metadata_on(branch: BranchId) -> Metadata {
-        let mut metadata = Metadata::new();
-        metadata
-            .set_branch(branch)
-            .expect("setting the branch must succeed");
-        metadata
-    }
-
-    /// Commits `state` on top of `current` on `branch`.
-    pub async fn commit(
-        repository: &Arc<RepositoryContext>,
-        state: &Arc<State>,
-        current: Hash,
-        branch: BranchId,
-    ) -> Hash {
-        commit_in_memory_revision(
-            repository.clone(),
-            &token(),
-            state.clone(),
-            metadata_on(branch),
-            current,
-            Hash::default(),
-            branch,
-        )
-        .await
-        .expect("committing the revision must succeed")
-    }
-
     /// A State linking a new repository at `a` and `b`, both pinned at `pin`, with that repository
     /// and the nodes of the two mounts.
     pub async fn linking_twice(
@@ -1845,12 +1753,6 @@ pub mod in_memory {
             mounts.push(node);
         }
         (state, linked, mounts[0], mounts[1])
-    }
-
-    pub async fn revision_state(repository: &Arc<RepositoryContext>, revision: Hash) -> Arc<State> {
-        State::deserialize(repository.clone(), revision)
-            .await
-            .expect("deserializing the revision must succeed")
     }
 
     /// Sets the content of file `node_id` of `state` to `address`, staged with `staged`.
@@ -1983,4 +1885,46 @@ pub fn verified_temp_dir(prefix: &str) -> lore_base::test_util::TempDir {
         lore_io::test_util::verified_scratch_base(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")))
     });
     lore_base::test_util::TempDir::new_in(&BASE, prefix)
+}
+
+/// Stores at `address` in `partition` of `store` a fragment list of one hole declaring
+/// `size_content` bytes, in place of any content stored there.
+#[allow(dead_code)]
+pub async fn store_list_of_one_hole(
+    store: &std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    partition: lore_storage::Partition,
+    address: lore_storage::Address,
+    size_content: u64,
+) {
+    use zerocopy::IntoBytes;
+
+    match store
+        .clone()
+        .obliterate(partition, address, std::sync::Arc::default())
+        .await
+    {
+        Ok(()) => {}
+        Err(err) if err.is_address_not_found() => {}
+        Err(err) => panic!("obliterating {address}: {err:?}"),
+    }
+    let hole = lore_storage::FragmentReference {
+        hash: lore_storage::Hash::default(),
+        offset_content: 0,
+    };
+    let payload = bytes::Bytes::copy_from_slice(hole.as_bytes());
+    store
+        .clone()
+        .put(
+            partition,
+            address,
+            lore_storage::Fragment {
+                flags: lore_storage::FragmentFlags::PayloadFragmented.bits(),
+                size_payload: payload.len() as u32,
+                size_content,
+            },
+            Some(payload),
+            false,
+        )
+        .await
+        .expect("storing a list of one hole");
 }

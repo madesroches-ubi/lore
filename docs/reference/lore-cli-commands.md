@@ -647,7 +647,10 @@ Instance management
 * `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
   hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
   is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
-  external directory can't be checked, as while the external root is unavailable
+  external directory can't be checked, as while the external root is unavailable. Paths are judged as this machine sees
+  them, so this can discard work: an instance in use on another machine or in another container is removed too, and
+  loses its current branch, current revision and staged state. Its files stay, but it no longer opens and has to be
+  cloned again. Run with --dry-run first to list what would be removed and remove nothing
 * `delete` — Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete
   associated directories
 * `move` — Move the current instance to a new path
@@ -675,7 +678,10 @@ warning gives the reason
 Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now hold a
 different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance is kept
 while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose external
-directory can't be checked, as while the external root is unavailable
+directory can't be checked, as while the external root is unavailable. Paths are judged as this machine sees them, so
+this can discard work: an instance in use on another machine or in another container is removed too, and loses its
+current branch, current revision and staged state. Its files stay, but it no longer opens and has to be cloned again.
+Run with --dry-run first to list what would be removed and remove nothing
 
 **Usage:** `lore repository instance prune`
 
@@ -1226,6 +1232,7 @@ Get info about a revision
 
 * `--delta` — Show delta information
 * `--metadata` — Show file metadata information
+* `--repository-id <id>` — Read the revision in the repository with this ID, through this instance. In another repository, a revision that names no branch, or no revision, is taken on its default branch
 
 ## `lore revision commit`
 
@@ -2059,7 +2066,8 @@ Reset changes to a path or file to the current revision, discarding your local c
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
 * `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
-  branch point from this branch if no merge has been performed
+  branch point from this branch if no merge has been performed. The branch is one the current branch was created
+  from, or one created from the current branch
 * `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
   resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with
@@ -2374,8 +2382,8 @@ Link to the given point in the repository and subpath from the given repository
 
 ###### **Options:**
 
-* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the main branch, or to the
-  revision the other mounts of the repository pin
+* `--pin <pin>` — A branch or revision of the linked repository to pin the link to, defaulting to latest on the main
+  branch, or to the revision the other mounts of the repository pin
 * `--disable-branching` — Disable automatic branch creation in the linked repository
 
 ## `lore link remove`
@@ -2400,7 +2408,8 @@ Update every mount of the linked repository to a new pin
 
 ###### **Options:**
 
-* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the current branch
+* `--pin <pin>` — A branch or revision of the linked repository to pin the link to, defaulting to latest on the
+  current branch
 
 ## `lore link list`
 
@@ -2700,7 +2709,8 @@ keeps its lock until it is pushed or released with `lore lock release`.
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
 * `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
-  branch point from this branch if no merge has been performed
+  branch point from this branch if no merge has been performed. The branch is one the current branch was created
+  from, or one created from the current branch
 * `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
   resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with

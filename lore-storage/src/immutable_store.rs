@@ -18,6 +18,7 @@ use crate::FragmentReference;
 use crate::Partition;
 use crate::TypedBytes;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::Disconnected;
 use crate::errors::Maintenance;
 use crate::errors::NoRemote;
@@ -39,6 +40,7 @@ use crate::store_types::StoreObliterateStats;
 #[error_set(clone)]
 pub enum StoreError {
     AddressNotFound,
+    Cancelled,
     PayloadNotFound,
     SlowDown,
     Oversized,
@@ -788,6 +790,7 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// Evict fragments from the store until the given max capacity is reached.
     /// When `sync_data` is true, data is synced to the storage media (fsync).
     /// `sink`, when present, receives eviction lifecycle and per-bucket progress.
+    /// Fails with `Cancelled` where the cancel of the call it runs for stopped it before its end.
     async fn evict(
         self: Arc<Self>,
         max_capacity: usize,
@@ -799,6 +802,8 @@ pub trait ImmutableStore: Any + Send + Sync {
     /// resume point to denote it has completed a step.
     /// When `sync_data` is true, data is synced to the storage media (fsync).
     /// `sink`, when present, receives compaction lifecycle and per-group progress.
+    /// Fails with `Cancelled` where the cancel of the call it runs for stopped it before its end,
+    /// and with another failure of the step in its place.
     async fn compact(
         self: Arc<Self>,
         max_size: usize,

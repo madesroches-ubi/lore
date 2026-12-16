@@ -5,7 +5,7 @@ authors:
   - mattias.jansson
 status: Accepted
 created: 2026-11-25
-updated: 2026-12-07
+updated: 2026-12-13
 ---
 
 # Cancellable API Calls
@@ -100,7 +100,7 @@ A caller creates a token, sets it in the global arguments of a call, and makes t
 `lore_cancel` is a request. The library never stops a call where it stands: a cancelled call stops at the next point the library has chosen as safe to stop at, lets the work it has in flight finish, and reports. Lore's server already cancels requests this way (`docs/developing/code-standards/async-futures.md`, Cancellation), and client calls adopt the same mechanism. The call answers the request through the events it already sends, which addresses Goal 2:
 
 - The call keeps delivering events until it has stopped. Then it delivers `LORE_EVENT_COMPLETE` and `LORE_EVENT_END`, in that order, exactly once each. The synchronous form returns after `END`, with the status `COMPLETE` carried.
-- A call that stopped early reports `LORE_ERROR_CODE_CANCELLED`. The name is new in `lore_error_code_t`; its value, 33, is the code Lore's cancelled error already carries (`lore-base/src/error.rs`). Per-item and per-entry terminal events that a call sends, such as the item events of the storage calls, report the same code for each item that didn't finish.
+- A call that stopped early reports `LORE_ERROR_CODE_CANCELLED`. The name is new in `lore_error_code_t`; its value, 33, is the code Lore's cancelled error already carries (`lore-base/src/error.rs`). Per-item and per-entry terminal events that a call sends, such as the item events of the storage calls, report the same code for each item that didn't finish, and a call refused before it starts sends no item events.
 - A call that finished before the request reached it, or that was past the point where stopping is safe, reports its normal status: success, or its own error. The caller always learns what happened, and `CANCELLED` always means the operation didn't run to its end.
 - A buffer the caller lends to a call, for the library to read or to write, stays the caller's responsibility until `COMPLETE`, for a cancelled call as for any other. This makes one rule of the two `lore.h` states today: a buffer the library reads must live until `COMPLETE`, and a buffer the library writes must stay valid until `END`. The library copies every other argument before the call starts, as today. A synchronous call hands the memory back when it returns.
 
@@ -132,7 +132,7 @@ Every call that honors cancellation has one of three outcomes:
 
 Lore doesn't finish a cancelled call for the caller, and doesn't undo it. This proposal doesn't change what an operation leaves when it stops part way, and adds nothing for continuing from it: the instance is as it is after a process died there, and the caller treats it as such.
 
-**What the reference states.** Honoring cancellation with no effect is the default, and the reference says nothing for such a function. A function says so in its reference in two cases only: it ignores cancellation, or a cancel can leave part of its work in place. In the second case the reference states what the call can leave, on disk and on the remote.
+**What the reference states.** Every function a caller can pass a token to says in its reference whether a cancel stops it. A function that a cancel doesn't stop says whether that is by the rule for calls that ignore cancellation, or because it hasn't adopted cancellation. Functions adopt cancellation in steps (see [Adopting cancellation in steps](#adopting-cancellation-in-steps)), so this is how a caller learns which ones a cancel stops today. A call the service process runs is the exception until the last step (see [Calls the service process runs](#calls-the-service-process-runs)). A function that a cancel stops also states where the call can stop. A function with no effect says that a cancel changes nothing a later call can observe. Where a cancel can leave part of the work in place, the reference states what the call can leave, on disk and on the remote.
 
 **Requests that change the remote.** A cancel that arrives before the library sends such a request stops the call without sending it. A cancel that arrives after waits for the server's answer, and the call records the result before it completes, so a cancel never makes the caller lose an answer that arrives. A cancel can't do more than that: where the connection fails after the server applied the request and before its answer arrived, the call reports that failure, as it does today with no cancel, and not the cancelled status, and the caller doesn't know whether the request took effect until it reads the remote. Where one call makes several such requests, it can stop between two of them. A call that sends per-item events reports through them which requests took effect. For any other call, the reference states what a cancel between two requests can leave on the remote. The exception is a pair of requests where stopping between them leaves the remote worse than either end, such as deleting a branch in order to create it again: the pair is one indivisible step. Making these calls repeatable, so that a second call finds what the first did on the remote and continues, belongs to the later proposal on resuming.
 
@@ -174,7 +174,7 @@ Because a cancel is a request, a call that ignores it is correct: it reports its
 5. **Calls that change the remote:** push, branch create and delete, locks.
 6. **Relayed calls.** The cancel message between a client and the service process, as [Calls the service process runs](#calls-the-service-process-runs) describes. Until this step, a cancel reaches only the calls that run in the caller's own process.
 
-Until a function honors cancellation, its reference says that it ignores it. The change that makes a function honor cancellation audits that function: the state it holds in memory, the records it writes and their order, and what holds at each point where it can stop. The points where it stops, the note in its reference and its tests all follow from that audit. The function loses its note only when it meets every property in this proposal, and tests show it. Shutdown gains with each step: a call that doesn't honor cancellation yet can outlast the bound, and shutdown then reports it.
+Until a function honors cancellation, its reference says that it hasn't adopted cancellation. The change that makes a function honor cancellation audits that function: the state it holds in memory, the records it writes and their order, and what holds at each point where it can stop. The points where it stops, the note in its reference and its tests all follow from that audit. The function's reference changes to say that a cancel stops it only when the function meets every property in this proposal, and tests show it. Shutdown gains with each step: a call that doesn't honor cancellation yet can outlast the bound, and shutdown then reports it.
 
 ### How the guarantees are tested
 

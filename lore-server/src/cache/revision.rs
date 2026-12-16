@@ -55,6 +55,13 @@ const HEADER_SIZE: usize = std::mem::size_of::<branch::CachedRevisionListHeader>
 /// Item size in bytes — packed contiguously after the header.
 const ITEM_SIZE: usize = std::mem::size_of::<branch::CachedRevisionItem>();
 
+/// Largest cached list a segment of `step_size` revisions holds: the header and an item for each.
+fn cached_list_max_size(step_size: u64) -> u64 {
+    (ITEM_SIZE as u64)
+        .saturating_mul(step_size)
+        .saturating_add(HEADER_SIZE as u64)
+}
+
 /// Result of a parent-chain walk used to populate the list cache.
 pub(crate) struct SegmentWalk {
     /// Items in walk order (highest revision number first).
@@ -138,7 +145,7 @@ fn interpret_cache_read<T, E: ErrorSet>(
 fn acceleration_miss<T>(result: Result<Option<T>, StateError>) -> Result<Option<T>, StateError> {
     match result {
         Ok(value) => Ok(value),
-        Err(err) if err.is_slow_down() || err.is_cancelled() => Err(err),
+        Err(err) if err.is_slow_down_or_cancelled() => Err(err),
         Err(_) => Ok(None),
     }
 }
@@ -174,17 +181,25 @@ pub(crate) async fn load_cached_list(
         return Ok(None);
     };
 
-    // A blob whose payload has been reclaimed is as good as absent: the
-    // entry is rebuilt from the parent chain on the next backfill.
+    // A blob whose payload has been reclaimed, or that holds more than a
+    // segment, is as good as absent: the entry is rebuilt from the parent
+    // chain on the next backfill.
     let bytes = interpret_cache_read(
         immutable::read(
             repository.clone(),
             Address::zero_context_hash(blob_hash),
             None,
-            immutable::read_options_from_repository(repository).with_cache(),
+            immutable::read_options_from_repository(repository)
+                .with_cache()
+                .with_max_content_size(cached_list_max_size(step_size)),
         )
         .await,
-        |err| err.is_address_not_found() || err.is_payload_not_found() || err.is_not_found(),
+        |err| {
+            err.is_address_not_found()
+                || err.is_payload_not_found()
+                || err.is_not_found()
+                || err.is_oversized()
+        },
     )?;
 
     Ok(bytes.and_then(|bytes| {
@@ -277,6 +292,7 @@ pub(crate) async fn load_step_pointer(
 /// Store the cached list at the boundary containing `revision_number`.
 /// Skips empty lists (per the "don't write empty segments" invariant).
 /// Errors are silently ignored — the cache is best-effort.
+#[lore_macro::test_pub]
 pub(crate) async fn store_cached_list(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
@@ -362,7 +378,7 @@ pub(crate) async fn walk_segment_revisions(
         }
         let state = match State::deserialize(repository.clone(), hash).await {
             Ok(state) => state,
-            Err(err) if err.is_slow_down() || err.is_cancelled() => return Err(err),
+            Err(err) if err.is_slow_down_or_cancelled() => return Err(err),
             Err(_) => break,
         };
         let number = state.revision_number();

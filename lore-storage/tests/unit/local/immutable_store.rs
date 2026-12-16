@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use bytes::Bytes;
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_storage::Address;
 use lore_storage::Context;
 use lore_storage::Fragment;
@@ -30,6 +31,7 @@ use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
+mod cancelled_collection;
 mod info;
 #[cfg(feature = "oodle")]
 mod oodle_migration;
@@ -5275,6 +5277,67 @@ async fn invalidating_a_group_takes_the_surveyed_levels_and_clears_its_flags() {
     assert_eq!(group.bucket_count.load(atomic::Ordering::Relaxed), 64);
     assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), 32);
     assert_eq!(group.serialize_version.load(atomic::Ordering::Relaxed), 7);
+}
+
+/// **A cancel stops a store opening while it waits for the flock another process holds**, and the
+/// store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+
+    let dir = lore_base::test_util::TempDir::new("is_cancel_open_");
+    let directory = dir.to_path_buf().join("immutable");
+    std::fs::create_dir_all(&directory).unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&directory.join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (opened, sites) = cancelled_at_its_first_wait(LocalImmutableStore::new(
+        Some(dir.to_path_buf()),
+        quiet_settings(),
+    ))
+    .await;
+    assert!(matches!(
+        opened,
+        Err(LocalImmutableStoreError::Cancelled(_))
+    ));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(
+        LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
+            .await
+            .is_ok()
+    );
+}
+
+/// **A cancel stops a span claim waiting for the flock another process holds**, and the span is
+/// then claimed as before.
+#[tokio::test]
+async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("is_cancel_span_");
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), quiet_settings())
+        .await
+        .unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&dir.to_path_buf().join("immutable").join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (claimed, sites) = cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(store.clone().hold_for_command().await.unwrap().is_some());
 }
 
 /// **A write inside a span keeps the flock past the span until it is flushed.** The

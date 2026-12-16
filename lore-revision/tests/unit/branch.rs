@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::TryStreamExt;
 use lore_base::error::AddressNotFound;
 use lore_base::error::Disconnected;
 use lore_base::error::NotAuthorized;
@@ -53,8 +53,11 @@ use lore_transport::ProtocolError;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+mod advance;
+mod carry;
 mod push;
 mod races;
+mod repin;
 
 use lore_revision::branch::*;
 pub(crate) use lore_revision::test_util::write_not_a_state;
@@ -1473,6 +1476,37 @@ async fn common_ancestor_is_absent_only_for_unshared_stacks() {
     .await;
 }
 
+/// A stack naming its parent alone, as a linked repository's branches record it, completes from
+/// the stacks of the branches it names, up to the branch that names none.
+#[tokio::test]
+async fn a_stack_naming_its_parent_alone_completes_from_its_parents_stack() {
+    Box::pin(with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let (main, feature) = (branch_id(1), branch_id(2));
+        for (branch, stack) in [(main, vec![]), (feature, stack_of(&[main]))] {
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata_populate(&mut metadata, branch, "branch", "", "ana", 0, stack)
+                .expect("populating the branch's metadata");
+            let hash = metadata
+                .serialize(writer.clone())
+                .await
+                .expect("storing the branch's metadata");
+            mutable_store_metadata(writer.clone(), branch, hash)
+                .await
+                .expect("storing the branch's local metadata hash");
+        }
+
+        let mut stack = stack_of(&[feature]);
+        complete_stack(writer, &mut stack)
+            .await
+            .expect("completing the stack");
+
+        assert_eq!(stack, stack_of(&[feature, main]));
+    }))
+    .await;
+}
+
 /// An unreadable line cannot be followed, and the search says so rather than
 /// answering with the revision it was asked to look for.
 #[tokio::test]
@@ -1953,8 +1987,9 @@ async fn name_entries(repository: &Arc<RepositoryContext>) -> Vec<BranchId> {
     let mut entries: Vec<BranchId> = lore_revision::branch::list(repository.clone())
         .await
         .expect("listing the name mappings")
-        .collect()
-        .await;
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("the listing ends without an error");
     entries.sort();
     entries
 }
@@ -2073,6 +2108,47 @@ async fn archived_name_repository(name: &str) -> Arc<RepositoryContext> {
         .await
         .expect("the holder releases its name");
     repository
+}
+
+/// A teardown whose listing of the name mappings gives up after its first mapping removes the
+/// mapping it listed and leaves the one it never reached.
+#[tokio::test]
+async fn purging_mapped_branches_removes_the_mappings_listed_before_the_listing_gives_up() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let giving_up = Arc::new(RepositoryContext::new_null_context(
+            repository.immutable_store(),
+            HookedStore::giving_up_listing_after(
+                repository
+                    .try_mutable_store_arc()
+                    .expect("a null context holds a write token"),
+                KeyType::BranchId,
+                1,
+            ),
+            allow_all_repositories(),
+        ));
+        let names = [("first", branch_id(1)), ("second", branch_id(2))];
+        for (name, id) in names {
+            claim_name(repository.clone(), name, BranchId::default(), id)
+                .await
+                .expect("an absent mapping is claimed");
+        }
+
+        purge_mapped_branches(giving_up).await;
+
+        let mut left = Vec::new();
+        for (name, id) in names {
+            match mapped(&repository, name).await {
+                None => {}
+                Some(mapped) => {
+                    assert_eq!(mapped, id, "{name}");
+                    left.push(name);
+                }
+            }
+        }
+        assert_eq!(left.len(), 1, "{left:?}");
+    }))
+    .await;
 }
 
 /// A claim against an absent mapping takes the name, and a second claim that read it absent is

@@ -41,12 +41,32 @@ mod namespace;
 mod pending;
 mod relocate;
 mod reparent;
+mod repository_tests;
 mod save;
 mod scoped_diff;
 mod served;
 mod stream;
 mod sweep;
 mod unserved;
+
+/// A staged state is staged on the revision it takes as its first parent, or as the second parent
+/// of a merge reconciling divergent history, and on no other.
+#[test]
+fn a_state_is_staged_on_its_first_parent_or_the_revision_a_divergent_merge_reconciles() {
+    let (current, other) = (Hash::from([1; 32]), Hash::from([2; 32]));
+    let staged = lore_revision::state::State::new();
+    staged.set_parent_self(current);
+    let divergent = lore_revision::state::State::new();
+    divergent.set_merge();
+    divergent.set_parent_self(other);
+    divergent.set_parent_other(current);
+    let stale = lore_revision::state::State::new();
+    stale.set_parent_self(other);
+
+    assert!(staged.is_staged_on(current));
+    assert!(divergent.is_staged_on(current));
+    assert!(!stale.is_staged_on(current));
+}
 
 /// Each action the walk settles on records a dirty flag and the staged flag standing
 /// for the same change.
@@ -297,6 +317,20 @@ pub(crate) fn file(name: &str) -> Node {
     Node {
         flags: NodeFlags::File.bits(),
         name_hash: hash::hash_string(name),
+        ..Default::default()
+    }
+}
+
+/// A link named `name` pinned at `revision`, exposing node `child` of the linked State.
+pub(crate) fn link(name: &str, revision: u8, child: NodeID) -> Node {
+    Node {
+        flags: NodeFlags::Link.bits(),
+        name_hash: hash::hash_string(name),
+        address: Address {
+            hash: Hash::from([revision; 32]),
+            ..Address::default()
+        },
+        child,
         ..Default::default()
     }
 }
@@ -1263,14 +1297,7 @@ async fn a_find_through_blocks_in_memory_counts_its_steps() {
 
 /// `find`'s answer, with the allocations it makes on this thread.
 async fn counting_allocations<T>(find: impl std::future::Future<Output = T>) -> (T, u64) {
-    struct StopCounting;
-    impl Drop for StopCounting {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _stop = StopCounting;
+    let _counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let answer = find.await;
     (
@@ -1510,9 +1537,13 @@ async fn a_file_written_after_the_time_before_the_next_write_carries_a_later_tim
     );
 }
 
-/// A file written right after [`wait_until_settled`] returns for the time the filesystem stamped
-/// a file with carries a later time. Each round can write within the millisecond of the stamp.
-/// The probe directory is in no working tree and holds nothing afterward.
+/// A file written right after [`wait_until_settled`] reports settled for the time the filesystem
+/// stamped a file with carries a later time. Each round can write within the millisecond of the
+/// stamp. The probe directory is in no working tree and holds nothing afterward.
+///
+/// The wait gives up at its limit, which a loaded machine or a clock tick longer than the limit
+/// reaches, so a round waits again until the wait reports settled. No filesystem the tests run on
+/// keeps a tick longer than 2 s, so a round that has not settled in 60 s is a fault.
 #[tokio::test]
 async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     let dir = lore_base::test_util::TempDir::new("lore-state-test-");
@@ -1534,11 +1565,18 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     };
     for round in 0..64u8 {
         let stamped = written(round).await;
-        wait_until_settled(&probe, stamped).await;
+        let mut waits = 1u32;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !wait_until_settled(&probe, stamped).await {
+                waits += 1;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: not settled past {stamped} in 60 s"));
         let after = written(round).await;
         assert!(
             after > stamped,
-            "round {round}: written at {after}, settled past {stamped}"
+            "round {round}: written at {after}, settled past {stamped} after {waits} waits"
         );
     }
     assert_eq!(
@@ -1548,6 +1586,31 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
         0,
         "the probe is removed"
     );
+}
+
+/// A wait the limit ends, for a time the filesystem never stamps past, reports it did not settle
+/// and leaves no probe behind. Each round can reach the limit with a probe in flight.
+#[tokio::test]
+async fn a_wait_that_does_not_settle_removes_its_probe() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-test-");
+    let probe = dir.child("probe");
+    lore_io::IoDriver::global()
+        .create_dir_all(&probe)
+        .await
+        .expect("create the probe directory");
+    for round in 0..64u8 {
+        assert!(
+            !wait_until_settled(&probe, u64::MAX).await,
+            "round {round}: settled past the last time"
+        );
+        assert_eq!(
+            std::fs::read_dir(&probe)
+                .expect("list the probe directory")
+                .count(),
+            0,
+            "round {round}: the probe is removed"
+        );
+    }
 }
 
 /// A directory that cannot be stamped, or none, gives the process clock.

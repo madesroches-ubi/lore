@@ -219,6 +219,12 @@ impl NodeFlags {
         !(self.contains(NodeFlags::File) || self.contains(NodeFlags::Link))
     }
 
+    /// Whether a node of these flags is a directory or a link, as
+    /// [`Node::is_directory_or_link`] says.
+    pub fn is_directory_or_link(&self) -> bool {
+        !self.contains(NodeFlags::File)
+    }
+
     pub fn node_type(&self) -> LoreNodeType {
         if self.contains(NodeFlags::File) {
             LoreNodeType::File
@@ -560,11 +566,16 @@ impl Node {
         !self.is_file() && !self.is_link()
     }
 
+    /// Whether this node is a directory or a link, which mounts a directory.
+    pub fn is_directory_or_link(&self) -> bool {
+        !self.is_file()
+    }
+
     /// Whether the filter is asked about a path a command names as a directory, where the tree
-    /// holds `node` there: unless it is a file, a link counting as the directory it mounts, and
+    /// holds `node` there: as [`is_directory_or_link`](Self::is_directory_or_link) says, and
     /// where the tree holds nothing.
     pub fn asked_as_directory(node: Option<&Node>) -> bool {
-        node.is_none_or(|node| !node.is_file())
+        node.is_none_or(Node::is_directory_or_link)
     }
 
     pub fn node_type(&self) -> LoreNodeType {
@@ -1254,9 +1265,11 @@ pub enum PatchKind {
     Detached,
 }
 
-/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached.
-/// `block` is the node's block, weak so a patch pins nothing and forms no cycle: a VFS listing
-/// reads an attached node's record from it with no State lock.
+/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached, or
+/// an attach of a child the chain holds already, logged for a listing that left it out
+/// ([`crate::state::ServedNodes::node_relist`]). `block` is the node's block, weak so a patch
+/// pins nothing and forms no cycle: a VFS listing reads an attached node's record from it with
+/// no State lock.
 #[derive(Clone, Debug)]
 pub struct ChainPatch {
     pub name_hash: u64,

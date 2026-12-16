@@ -818,7 +818,7 @@ async fn commit_staged_with_layers(
         .await
         .unwrap_or_default();
     if !globals.force() && !branch_latest.is_zero() && branch_latest != current_revision {
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     let state_staged =
@@ -876,8 +876,13 @@ async fn commit_staged_with_layers(
     let merge_parent_other = state_staged.parent_other();
 
     state_staged.hold_base(state_current.clone());
-    let pruned =
-        prune_dirty_for_commit(state_staged.clone(), repository.clone(), current_revision).await?;
+    let pruned = prune_dirty_for_commit(
+        state_staged.clone(),
+        repository.clone(),
+        current_revision,
+        &[],
+    )
+    .await?;
     let left_out: Vec<NodeID> = pruned.left_out().collect();
     let mut left = LeftToMark::default();
 
@@ -1321,7 +1326,7 @@ async fn commit_layer_only(
         .await
         .unwrap_or_default();
     if !globals.force() && !layer_branch_latest.is_zero() && layer_branch_latest != layer.current {
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     // Build metadata using the resolved (per-layer or fallback) message and
@@ -1603,13 +1608,6 @@ async fn commit_link_only_moving(
     )
     .await?;
     let link_base = link_branch_base(&link_state_staged, based_on);
-    let link_previous = latest_to_replace(
-        &link_repository,
-        link_branch,
-        &link_state_staged,
-        &link_path_rel,
-    )
-    .await?;
     let link_state_current = State::deserialize(link_repository.clone(), link_base)
         .await
         .forward_with::<CommitError, _>(|| {
@@ -1641,6 +1639,36 @@ async fn commit_link_only_moving(
     )
     .await?;
 
+    for (i, level) in chain.levels.iter().enumerate() {
+        if level.stored_branch.is_zero() {
+            let (child_state, child_repository) = chain.child_at(i);
+            make_followed_branch(
+                &level.repository,
+                &child_repository,
+                level.branch,
+                &child_state,
+                link_commits,
+            )
+            .await?;
+        }
+    }
+    if resolved_staged.link_reference.is_tracking() {
+        make_followed_branch(
+            &owner_repository,
+            &link_repository,
+            link_branch,
+            &link_state_staged,
+            link_commits,
+        )
+        .await?;
+    }
+    let link_previous = latest_to_replace(
+        &link_repository,
+        link_branch,
+        &link_state_staged,
+        &link_path_rel,
+    )
+    .await?;
     let link_built_on = link_state_staged.committed_revision();
     let metadata = build_commit_metadata(
         link_repository.clone(),
@@ -2298,8 +2326,13 @@ async fn commit_staged_revision(
     };
 
     state_staged.hold_base(state_current.clone());
-    let pruned =
-        prune_dirty_for_commit(state_staged.clone(), repository.clone(), revision_current).await?;
+    let pruned = prune_dirty_for_commit(
+        state_staged.clone(),
+        repository.clone(),
+        revision_current,
+        &roots,
+    )
+    .await?;
     let gone = (missing == MissingPaths::Settle).then(|| {
         Arc::new(Gone {
             added: left.is_some().then(parking_lot::Mutex::default),
@@ -2616,7 +2649,7 @@ async fn complete_commit_cut_short(
                      Unstage them, or run `lore sync` to take the revision, then stage them again."
                 );
             }
-            return Err(BranchAdvanced.into());
+            return Err(BranchAdvanced::SYNC.into());
         }
         cut => {
             if matches!(cut, CutShort::StagedSince { .. }) {
@@ -2643,7 +2676,7 @@ async fn complete_commit_cut_short(
             "The commit of revision {intent} was interrupted; the command will finish it first. A \
              dry run leaves it as it is."
         );
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     lore_info!("Completing the interrupted commit of revision {intent}");
@@ -3801,7 +3834,9 @@ async fn link_conflict(
     conflict: NodeID,
 ) -> CommitError {
     Conflict {
-        path: walk_path_for_message(repository, state, mount, conflict).await,
+        path: walk_path_for_message(repository, state, mount, conflict)
+            .await
+            .text,
     }
     .into()
 }
@@ -3872,6 +3907,9 @@ pub(crate) struct LinkCommits {
     >,
     /// Each linked branch the commit moved, in the order it moved them.
     moved: parking_lot::Mutex<Vec<MovedLinkBranch>>,
+    /// Each branch the commit made in a linked repository for a link following it, with the pin it
+    /// made it at.
+    made: parking_lot::Mutex<Vec<(Arc<RepositoryContext>, BranchId, Hash)>>,
 }
 
 /// A linked branch a commit moved from `previous` to `signature`, with whether its latest was
@@ -3906,6 +3944,12 @@ impl LinkCommits {
         self.moved.lock().push(moved);
     }
 
+    /// Records `branch`, which the commit made in `linked` at `pin` for a link following it.
+    #[lore_macro::test_pub]
+    pub(crate) fn record_made(&self, linked: Arc<RepositoryContext>, branch: BranchId, pin: Hash) {
+        self.made.lock().push((linked, branch, pin));
+    }
+
     /// [`Self::roll_back`], unless the failed commit published `published`, its revision, as the
     /// latest of `branch` of `repository`.
     #[lore_macro::test_pub]
@@ -3924,7 +3968,7 @@ impl LinkCommits {
     /// Moves each linked branch the commit moved back to the latest it replaced, newest first,
     /// with the latest status it had, for a commit that fails before it publishes the revision
     /// pinning them: a push would otherwise publish revisions no parent pins. A branch moved since
-    /// is left where it is.
+    /// is left where it is. Then takes back each branch the commit made for a link following it.
     #[lore_macro::test_pub]
     pub(crate) async fn roll_back(&self) {
         let moved = std::mem::take(&mut *self.moved.lock());
@@ -3958,6 +4002,10 @@ impl LinkCommits {
                     moved.signature
                 ),
             }
+        }
+        let made = std::mem::take(&mut *self.made.lock());
+        for (linked, branch, pin) in made {
+            branch::take_back_followed_branch(&linked, branch, pin).await;
         }
     }
 }
@@ -6283,15 +6331,142 @@ fn hand_directories(
     );
 }
 
+/// Refuses the discard of `roots`, the nodes of `state` a commit drops, and of `below`, the nodes
+/// below them, each with its flags: with [`Conflict`] where a node below holds a conflict nobody
+/// resolved, whose record the discard would drop, and with [`InvalidArguments`] where a dropped
+/// link keeps its row in the link registry, with no link node left to mount it.
+#[lore_macro::test_pub]
+async fn reject_unsettled_discard(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    walk_roots: &[(RelativePath, NodeID)],
+    roots: &[(NodeID, u16)],
+    below: &[(NodeID, u16)],
+) -> Result<(), CommitError> {
+    let is_link = |flags: u16| NodeFlags::from_bits_retain(flags).contains(NodeFlags::Link);
+    let mut links: Vec<NodeID> = roots
+        .iter()
+        .filter(|&&(_, flags)| is_link(flags))
+        .map(|&(node, _)| node)
+        .collect();
+    for &(node, flags) in below {
+        if NodeFlags::from_bits_retain(flags).is_staged_merge_unresolved() {
+            return Err(Conflict {
+                path: roots_path_for_message(repository, state, walk_roots, node)
+                    .await
+                    .text,
+            }
+            .into());
+        }
+        if is_link(flags) {
+            links.push(node);
+        }
+    }
+    if links.is_empty() {
+        return Ok(());
+    }
+    Box::pin(reject_links_kept_registered(
+        repository, state, walk_roots, &links,
+    ))
+    .await
+}
+
+/// Fails where the link registry of `state` keeps the row of one of `links`, link nodes a commit
+/// drops: the cold path of [`reject_unsettled_discard`].
+async fn reject_links_kept_registered(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    walk_roots: &[(RelativePath, NodeID)],
+    links: &[NodeID],
+) -> Result<(), CommitError> {
+    let link_list = state
+        .link_list(repository.clone())
+        .await
+        .forward::<CommitError>("Failed reading the link registry")?;
+    let Some(&node) = links
+        .iter()
+        .find(|&&node| link_list.iter().any(|row| row.local_node() == node))
+    else {
+        return Ok(());
+    };
+    let path = roots_path_for_message(repository, state, walk_roots, node).await;
+    let text = &path.text;
+    let reason = if path.in_working_tree {
+        format!(
+            "the link at {text} is staged for deletion but still recorded; run `lore link remove \
+             {text}`"
+        )
+    } else {
+        format!("the link at {text} is staged for deletion but still recorded")
+    };
+    Err(InvalidArguments { reason }.into())
+}
+
+/// Refuses a registry row whose link node the commit leaves out (not staged, not in `base`), as
+/// the row would mount nothing.
+async fn reject_links_left_out(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    base: Hash,
+    walk_roots: &[(RelativePath, NodeID)],
+) -> Result<(), CommitError> {
+    if state
+        .link_list_matches_base(repository, base)
+        .await
+        .forward::<CommitError>("Failed reading the revision the staged tree was built on")?
+    {
+        return Ok(());
+    }
+    let link_list = state
+        .link_list(repository.clone())
+        .await
+        .forward::<CommitError>("Failed reading the link registry")?;
+    let mut unstaged = Vec::new();
+    for row in link_list
+        .iter()
+        .filter(|row| row.local_node().is_valid_node_id())
+    {
+        let node = state
+            .node(repository.clone(), row.local_node())
+            .await
+            .forward::<CommitError>("Failed reading a link node of the registry")?;
+        if node.is_link() && !node.is_staged() && !node.is_discarded() {
+            unstaged.push((row.local_node(), NodeFlags::from_bits_retain(node.flags)));
+        }
+    }
+    if unstaged.is_empty() {
+        return Ok(());
+    }
+    unstaged.sort_unstable_by_key(|&(node, _)| node);
+    let left_out = state
+        .base_lacks(repository, base, unstaged)
+        .await
+        .forward::<CommitError>("Failed reading the revision the staged tree was built on")?;
+    let Some(&node) = left_out.first() else {
+        return Ok(());
+    };
+    let path = roots_path_for_message(repository, state, walk_roots, node).await;
+    let text = &path.text;
+    let reason = if path.in_working_tree {
+        format!(
+            "the link at {text} is recorded but not staged, so the commit would leave it out; run \
+             `lore --force unstage {text}` to drop it, then `lore link add` to add it again"
+        )
+    } else {
+        format!("the link at {text} is recorded but not staged, so the commit would leave it out")
+    };
+    Err(InvalidArguments { reason }.into())
+}
+
 /// Frees the nodes staged for deletion, `discard`, and the nodes below them a walk collected,
 /// `subnodes_to_discard`, each with its flags, recording each deletion in the delta as `base` says
 /// ([`unrecorded_deletions`]): a root under the flags it is listed with, and a node below one as a
 /// deletion whatever change it is listed with ([`deleted_flags`]). Each root is detached before
 /// anything below it is freed (H6).
 ///
-/// Refuses an unresolved conflict among the nodes below them, which no walk visits, named by its
-/// working-tree path below one of `walk_roots`, the nodes the walks start at, each with its
-/// working-tree path ([`roots_path_for_message`]).
+/// Refuses what [`reject_unsettled_discard`] refuses, named by its working-tree path below one of
+/// `walk_roots`, the nodes the walks start at, each with its working-tree path
+/// ([`roots_path_for_message`]).
 #[allow(clippy::too_many_arguments)]
 async fn commit_discard(
     repository: Arc<RepositoryContext>,
@@ -6316,15 +6491,7 @@ async fn commit_discard(
             collected.len()
         );
 
-        if let Some(&(node, _)) = collected
-            .iter()
-            .find(|&&(_, flags)| NodeFlags::from_bits_retain(flags).is_staged_merge_unresolved())
-        {
-            return Err(Conflict {
-                path: roots_path_for_message(&repository, &state, walk_roots, node).await,
-            }
-            .into());
-        }
+        reject_unsettled_discard(&repository, &state, walk_roots, &roots, &collected).await?;
 
         let records = !matches!(base, DeletionBase::Unrecorded);
         let unrecorded =
@@ -7197,6 +7364,16 @@ async fn commit_link_node(
                     branch_id,
                     link_messages.get(relative_path.as_str()),
                 )?;
+                if link_reference.is_tracking() {
+                    make_followed_branch(
+                        &repository,
+                        &link_repository,
+                        branch_id,
+                        &link_state,
+                        &link_commits,
+                    )
+                    .await?;
+                }
                 let (link_latest, link_node_id) = commit_link(
                     operation,
                     link_repository.clone(),
@@ -7428,8 +7605,7 @@ fn link_branch_base(state: &State, based_on: BasedOn) -> Hash {
 /// checked before anything is written: a branch moved on from the revision the state was staged
 /// on since the parent pinned it fails the commit as advanced. A merge holds either of its
 /// parents, so either may be the latest. A branch with no latest here, and a forced commit, take
-/// the latest as it is. The refusal names `mount`, a working-tree path of the link, and the merge
-/// that brings the newer revisions in.
+/// the latest as it is, and so does a latest behind them ([`latest_behind_or_advanced`]).
 async fn latest_to_replace(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
@@ -7439,21 +7615,87 @@ async fn latest_to_replace(
     let latest = branch::load_latest(repository.clone(), branch)
         .await
         .unwrap_or_default();
-    let holds = if state.is_merge() {
-        latest == state.parent_self() || latest == state.parent_other()
+    let bases: SmallVec<[Hash; 2]> = if state.is_merge() {
+        SmallVec::from_buf([state.parent_self(), state.parent_other()])
     } else {
-        latest == state.committed_revision()
+        SmallVec::from_elem(state.committed_revision(), 1)
     };
-    if !latest.is_zero() && !holds && !execution_context().globals().force() {
-        let mount = link::display_path(mount.as_str());
-        let mut advanced = CommitError::from(BranchAdvanced);
-        advanced.push_context(format!(
-            "the branch of the link at {mount} has newer revisions; merge them in with \
-             `lore branch merge start <branch> --link {mount}`"
-        ));
-        return Err(advanced);
+    if latest.is_zero() || bases.contains(&latest) || execution_context().globals().force() {
+        return Ok(latest);
     }
-    Ok(latest)
+    Box::pin(latest_behind_or_advanced(
+        repository, branch, mount, &bases, latest,
+    ))
+    .await
+}
+
+/// `latest`, the latest of `branch` here, where it is on the history of one of `bases`, the
+/// revisions a commit through the link at `mount` builds on ([`branch::is_on_history_of`]): what a
+/// sync that could not advance the latest onto the pin leaves. Otherwise the refusal, naming the
+/// mount, the pin and `latest`, with its remedy: a move of the link onto `latest` where `latest`
+/// holds the pin, followed by a merge of the branch, which brings in the pin, where neither holds
+/// the other. Either refuses changes
+/// staged under the mount, so the remedy unstages them first. Boxed by its caller as the cold
+/// path: most commits replace a base itself.
+#[lore_macro::test_pub]
+async fn latest_behind_or_advanced(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    mount: &RelativePath,
+    bases: &[Hash],
+    latest: Hash,
+) -> Result<Hash, CommitError> {
+    for base in bases {
+        if branch::is_on_history_of(repository, latest, *base).await {
+            return Ok(latest);
+        }
+    }
+    let pin = bases[0];
+    let mount = link::display_path(mount.as_str());
+    let mut advanced = CommitError::from(BranchAdvanced {
+        reason: format!(
+            "the link at {mount} pins {pin}, but this instance's latest of its branch is {latest}"
+        )
+        .into(),
+    });
+    const UNSTAGE: &str = "unstage the changes with `lore file unstage .`, run";
+    if branch::is_on_history_of(repository, pin, latest).await {
+        advanced.push_context(format!(
+            "{UNSTAGE} `lore link update {mount} --pin {latest}`, then stage them again and \
+             commit; a commit with `--force` instead commits over {latest}, which drops its \
+             revisions from the branch so the push fails as diverged"
+        ));
+    } else {
+        let name = branch::display_name(repository.clone(), branch).await;
+        advanced.push_context(format!(
+            "{UNSTAGE} `lore link update {mount} --pin {latest}`, then `lore branch merge start \
+             {name} --link {mount}`, then stage them again and commit"
+        ));
+    }
+    Err(advanced)
+}
+
+/// Makes `branch` in `linked` for a commit through a link following it that `holder` holds, where
+/// `state`, the link's staged state, is not committed yet ([`branch::make_followed_branch`]),
+/// recording it in `link_commits`, which takes it back where the commit fails.
+async fn make_followed_branch(
+    holder: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    branch: BranchId,
+    state: &State,
+    link_commits: &LinkCommits,
+) -> Result<(), CommitError> {
+    if state.revision_number() != 0 {
+        return Ok(());
+    }
+    let pin = state.committed_revision();
+    if branch::make_followed_branch(holder, linked, branch, pin)
+        .await
+        .forward::<CommitError>("making the branch the link follows")?
+    {
+        link_commits.record_made(linked.clone(), branch, pin);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7491,7 +7733,7 @@ async fn commit_link(
     );
 
     let base = state.committed_revision();
-    let pruned = prune_dirty_for_commit(state.clone(), repository.clone(), base).await?;
+    let pruned = prune_dirty_for_commit(state.clone(), repository.clone(), base, &roots).await?;
     if let Some(replaced) = replaced.as_ref().filter(|_| !pruned.deleted.is_empty()) {
         Box::pin(link_replaced_paths(
             &repository,
@@ -7922,12 +8164,13 @@ async fn path_for_message(
 /// [`walk_path_for_message`] from the first of `walk_roots`, each a node a commit walk starts at and
 /// its working-tree path, that holds `node_id`, else from the first of them, or from the root
 /// where there are none.
+#[lore_macro::test_pub]
 async fn roots_path_for_message(
     repository: &Arc<RepositoryContext>,
     state: &State,
     walk_roots: &[(RelativePath, NodeID)],
     node_id: NodeID,
-) -> String {
+) -> MessagePath {
     let root = RelativePath::new();
     let mut walk_root = walk_roots
         .first()
@@ -7944,6 +8187,14 @@ async fn roots_path_for_message(
     walk_path_for_message(repository, state, walk_root, node_id).await
 }
 
+/// A path naming a node in a message.
+#[lore_macro::test_pub]
+struct MessagePath {
+    text: String,
+    /// Whether `text` is the node's path in the working tree.
+    in_working_tree: bool,
+}
+
 /// The working-tree path of `node_id` for a message, below `walk_root`, the node a commit walk
 /// starts at and its working-tree path: the tree of a link or a layer holds its paths from its own
 /// root. A node outside the walk's root, which a link mounting a subtree has, has no working-tree
@@ -7953,7 +8204,7 @@ async fn walk_path_for_message(
     state: &State,
     walk_root: (&RelativePath, NodeID),
     node_id: NodeID,
-) -> String {
+) -> MessagePath {
     let (root_path, root) = walk_root;
     let path = path_for_message(repository, state, node_id).await;
     let root_in_tree = if root == ROOT_NODE {
@@ -7961,17 +8212,25 @@ async fn walk_path_for_message(
     } else {
         path_for_message(repository, state, root).await
     };
+    let outside = |text| MessagePath {
+        text,
+        in_working_tree: false,
+    };
     let below = match path.strip_prefix(root_in_tree.as_str()) {
         Some(below) if root_in_tree.is_empty() || below.is_empty() || below.starts_with('/') => {
             below.trim_start_matches('/')
         }
-        _ if root_path.is_empty() => return format!("{path} (outside /{root_in_tree})"),
-        _ => return format!("{root_path}: {path} (outside /{root_in_tree})"),
+        _ if root_path.is_empty() => return outside(format!("{path} (outside /{root_in_tree})")),
+        _ => return outside(format!("{root_path}: {path} (outside /{root_in_tree})")),
     };
-    match (root_path.is_empty(), below.is_empty()) {
+    let text = match (root_path.is_empty(), below.is_empty()) {
         (true, _) => below.to_string(),
         (false, true) => root_path.as_str().to_string(),
         (false, false) => format!("{root_path}/{below}"),
+    };
+    MessagePath {
+        text,
+        in_working_tree: true,
     }
 }
 
@@ -8654,11 +8913,18 @@ async fn apply_merge_carry(
 /// same invariant `collect_dirty_paths` walks by). Clean subtrees are untouched, so the
 /// empty-directory collapse only applies to directories on dirty paths. A staged node is seen
 /// among the children read whether or not it is dirty.
+///
+/// Before the walk, it refuses what [`reject_links_left_out`] refuses, named by its working-tree
+/// path below one of `walk_roots`.
 pub(crate) async fn prune_dirty_for_commit(
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
     base: Hash,
+    walk_roots: &[(RelativePath, NodeID)],
 ) -> Result<Pruned, CommitError> {
+    if state.registers_link() {
+        Box::pin(reject_links_left_out(&repository, &state, base, walk_roots)).await?;
+    }
     let root = state
         .block(repository.clone(), NodeBlock::index(ROOT_NODE))
         .await
@@ -9647,7 +9913,7 @@ pub async fn commit_in_memory_revision(
         lore_debug!(
             "Branch {branch} is at {observed_tip}, not at the loaded revision {parent_self}"
         );
-        return Err(InMemoryCommitFailure::rejected(BranchAdvanced));
+        return Err(InMemoryCommitFailure::rejected(BranchAdvanced::SYNC));
     }
 
     let has_staged = has_staged_children(repository.clone(), &state_staged)
@@ -9879,7 +10145,7 @@ async fn freeze_in_memory_tree(
     stats: Arc<CommitStats>,
     tracker: Arc<lore_storage::write_tracker::WriteTracker>,
 ) -> Result<Bytes, CommitError> {
-    let delta = freeze_tree(repository.clone(), state.clone(), base, stats).await?;
+    let delta = freeze_tree_reporting(repository.clone(), state.clone(), base, stats).await?;
     let delta = {
         let mut changes = delta.write();
         if !state.parent_other().is_zero() {
@@ -9956,6 +10222,24 @@ pub async fn merge_tree_changes(
     state::apply_tree_changes(repository.clone(), state.clone(), source, changes)
         .await
         .forward_any::<CommitError>("applying the merged changes")?;
+    let delta = freeze_tree_reporting(
+        repository.clone(),
+        state.clone(),
+        state.parent_self(),
+        CommitStats::new(),
+    )
+    .await?;
+    record_first_parent_delta(repository, state, delta)
+        .await
+        .map(drop)
+}
+
+/// Freezes the staged tree of `state` against its first parent as [`freeze_tree`] does, sending no
+/// commit events, then records the delta as [`record_first_parent_delta`] does and answers it.
+pub(crate) async fn record_staged_tree(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+) -> Result<Bytes, CommitError> {
     let delta = freeze_tree(
         repository.clone(),
         state.clone(),
@@ -9963,6 +10247,16 @@ pub async fn merge_tree_changes(
         CommitStats::new(),
     )
     .await?;
+    record_first_parent_delta(repository, state, delta).await
+}
+
+/// Writes `delta`, the changes of a tree frozen against the first parent of `state`, as the
+/// state's node delta and weaves the file history from it, answering it aligned to [`NodeDelta`].
+async fn record_first_parent_delta(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    delta: Arc<parking_lot::RwLock<BytesMut>>,
+) -> Result<Bytes, CommitError> {
     let delta = delta.write().split().freeze();
     generate_delta_block(repository.clone(), state.clone(), delta.clone(), None).await?;
     let delta = delta.to_aligned::<NodeDelta>();
@@ -9973,7 +10267,26 @@ pub async fn merge_tree_changes(
         delta.as_type_slice::<NodeDelta>(),
         None,
     )
-    .await
+    .await?;
+    Ok(delta)
+}
+
+/// [`freeze_tree`], sending the commit's begin, progress and end events.
+async fn freeze_tree_reporting(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    base: Hash,
+    stats: Arc<CommitStats>,
+) -> Result<Arc<parking_lot::RwLock<BytesMut>>, CommitError> {
+    event::LoreEvent::RevisionCommitBegin(LoreRevisionCommitBeginEventData::default()).send();
+    let delta = freeze_tree(repository, state, base, stats.clone()).await?;
+    stats.discovery.complete.store(true, Ordering::Relaxed);
+    stats.send_progress();
+    event::LoreEvent::RevisionCommitEnd(LoreRevisionCommitEndEventData {
+        count: LoreRevisionCommitCountData::new(stats),
+    })
+    .send();
+    Ok(delta)
 }
 
 /// Freeze a staged tree whose every leaf carries its address into the shape a revision records:
@@ -9998,6 +10311,7 @@ async fn freeze_tree(
             state.clone(),
             repository.clone(),
             base,
+            &[],
         ))
         .await?;
     }
@@ -10005,8 +10319,6 @@ async fn freeze_tree(
     let delta = Arc::new(parking_lot::RwLock::new(BytesMut::new()));
     let discard = Arc::new(parking_lot::RwLock::new(vec![]));
     let subnodes_to_discard = Arc::new(parking_lot::RwLock::new(vec![]));
-
-    event::LoreEvent::RevisionCommitBegin(LoreRevisionCommitBeginEventData::default()).send();
 
     freeze_directory(
         repository.clone(),
@@ -10020,9 +10332,6 @@ async fn freeze_tree(
     )
     .await?;
 
-    stats.discovery.complete.store(true, Ordering::Relaxed);
-    stats.send_progress();
-
     commit_discard(
         repository.clone(),
         state.clone(),
@@ -10034,11 +10343,6 @@ async fn freeze_tree(
         stats.clone(),
     )
     .await?;
-
-    event::LoreEvent::RevisionCommitEnd(LoreRevisionCommitEndEventData {
-        count: LoreRevisionCommitCountData::new(stats),
-    })
-    .send();
 
     rehash_directory(repository.clone(), state.clone(), ROOT_NODE).await?;
 
@@ -10178,7 +10482,9 @@ async fn freeze_path_for_message(
     mounts: &[(RelativePath, NodeID)],
     node_id: NodeID,
 ) -> String {
-    Box::pin(roots_path_for_message(repository, state, mounts, node_id)).await
+    Box::pin(roots_path_for_message(repository, state, mounts, node_id))
+        .await
+        .text
 }
 
 /// Whether the staged file or link `node` holds content stored already: a file with an address,

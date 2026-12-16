@@ -2218,9 +2218,91 @@ async fn a_deleted_link_keeps_another_spelling_beside_a_tracked_entry() {
     .await;
 }
 
+/// Removing a link's mount walks a directory the view excludes while a rule re-includes files
+/// below it, and takes the file the link tracks there that the view keeps, as a clone wrote it.
+/// It keeps a file the link doesn't track, a file the link tracks that the view excludes, a
+/// directory the view excludes with everything below it, and the directories holding them. A
+/// walked directory left with nothing goes with the mount.
+#[tokio::test]
+async fn a_removed_link_mount_walks_a_directory_the_view_reaches_into() {
+    Box::pin(with_execution(async {
+        for keeps_entries in [true, false] {
+            let dir = lore_base::test_util::TempDir::new("lore-realize-test-");
+            let mut filter = Filter::default();
+            filter.view.add_exclusion("/*").unwrap();
+            filter
+                .view
+                .add_inclusion(&format!("/{SOURCE}/Nested/*.txt"))
+                .unwrap();
+            let repository = working_tree_repository_filtered(dir.path(), filter).await;
+            let tracked = ["Nested/kept.txt", "Nested/excluded.bin", "Other/other.txt"];
+            let written: &[&str] = if keeps_entries {
+                &[
+                    "Nested/kept.txt",
+                    "Nested/excluded.bin",
+                    "Nested/untracked.txt",
+                    "Other/other.txt",
+                ]
+            } else {
+                &["Nested/kept.txt"]
+            };
+            let files: Vec<(String, &[u8])> = written
+                .iter()
+                .map(|path| (format!("{SOURCE}/{path}"), b"linked".as_slice()))
+                .collect();
+            let files: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(path, content)| (path.as_str(), *content))
+                .collect();
+            write_working_files(&repository, &files).await;
+            let linked_id: RepositoryId =
+                lore_base::types::Context::from(uuid::Uuid::now_v7()).into();
+            let linked = repository.to_link_context(linked_id).await;
+            let tree = State::new();
+            for name in ["Nested", "Other"] {
+                let parent =
+                    in_memory::add(&tree, linked.clone(), ROOT_NODE, directory(name), name).await;
+                for path in tracked {
+                    if let Some(file) = path.strip_prefix(&format!("{name}/")) {
+                        in_memory::add(&tree, linked.clone(), parent, linked_file(file), file)
+                            .await;
+                    }
+                }
+            }
+
+            let operation = repository.file_system().begin_operation().await.unwrap();
+            Box::pin(remove_link_mount(
+                &operation,
+                &repository.filter,
+                repository.path(),
+                &relative(SOURCE),
+                Some((ROOT_NODE, (linked, tree))),
+                &[],
+            ))
+            .await
+            .expect("the mount is removed");
+
+            if keeps_entries {
+                let mut left = files_below(dir.path().join(SOURCE));
+                left.sort();
+                assert_eq!(
+                    left,
+                    [
+                        "Nested/excluded.bin",
+                        "Nested/untracked.txt",
+                        "Other/other.txt"
+                    ]
+                );
+            } else {
+                assert!(!working_path_exists(&repository, SOURCE).await);
+            }
+        }
+    }))
+    .await;
+}
+
 /// A file node named `name` holding what [`a_removed_link_mount_takes_each_spelling_its_tree_tracks`]
-/// writes.
-#[cfg(target_os = "linux")]
+/// and [`a_removed_link_mount_walks_a_directory_the_view_reaches_into`] write.
 fn linked_file(name: &str) -> Node {
     let mut node = file_node(b"linked");
     node.name_hash = hash::hash_string(name);
@@ -4291,6 +4373,182 @@ async fn a_coalesced_move_keeps_the_mark_of_a_kept_file_beside_its_source() {
                 .collect::<Vec<_>>(),
             [(FileAction::Move, true)]
         );
+    }))
+    .await;
+}
+
+/// Staging a delete, or a move from, a path below a link fails as an internal error and stages
+/// nothing in the tree searched: the lookup crosses the link and names a node of the linked tree.
+#[tokio::test]
+async fn staging_a_change_below_a_link_fails_and_stages_nothing() {
+    Box::pin(with_execution(async {
+        let (immutable, mutable, _execution) =
+            test_store_create().await.expect("making test stores");
+        let repository = in_memory::repository(immutable, mutable);
+        let linked_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision_holding(&repository, linked_id, &["x.txt"]).await;
+        let state = State::new();
+        let link = in_memory::add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            in_memory::link_node("lib", linked_id, pin),
+            "lib",
+        )
+        .await;
+        let other = in_memory::add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            file("other.txt"),
+            "other.txt",
+        )
+        .await;
+        let side = |path: &str| {
+            NodeChangeState::absent(
+                repository.clone(),
+                state.clone(),
+                RelativePath::new_from_initial_path(path).expect("the path"),
+            )
+        };
+        let flags_of = async || {
+            let mut flags = Vec::new();
+            for node in [link, other] {
+                flags.push(
+                    state
+                        .node(repository.clone(), node)
+                        .await
+                        .expect("the node")
+                        .flags,
+                );
+            }
+            flags
+        };
+        let staged_before = flags_of().await;
+
+        let delete = NodeChange {
+            action: FileAction::Delete,
+            flags: change::Flags::None,
+            from: side("lib/x.txt"),
+            to: side("lib/x.txt"),
+        };
+        let refused = stage_realized_delete(&repository, &state, &delete, true)
+            .await
+            .expect_err("the delete lies below the link");
+        assert!(refused.is_internal(), "{refused:?}");
+        let moved = NodeChange {
+            action: FileAction::Move,
+            flags: change::Flags::None,
+            from: side("lib/x.txt"),
+            to: side("moved.txt"),
+        };
+        let refused = stage_realized_change(&repository, &state, &moved, file("moved.txt"), true)
+            .await
+            .expect_err("the move's source lies below the link");
+        assert!(refused.is_internal(), "{refused:?}");
+
+        assert_eq!(flags_of().await, staged_before);
+    }))
+    .await;
+}
+
+/// A realized delete of a link takes the row of the repository the deleted link node links out of
+/// the registry, whatever the change's source side names: another repository's link, or a file.
+#[tokio::test]
+async fn a_realized_delete_of_a_link_drops_the_row_of_the_repository_it_links() {
+    Box::pin(with_execution(async {
+        let (immutable, mutable, _execution) =
+            test_store_create().await.expect("making test stores");
+        let repository = in_memory::repository(immutable, mutable);
+        let other = RepositoryId::from(uuid::Uuid::now_v7());
+        for from_flags in [NodeFlags::Link, NodeFlags::File] {
+            let (state, linked, _, b) =
+                in_memory::linking_twice(&repository, lore_base::types::Hash::from_u64(1)).await;
+            let mut from = NodeChangeState::absent(
+                repository.clone(),
+                state.clone(),
+                RelativePath::new_from_initial_path("a").expect("the path"),
+            );
+            from.flags = from_flags;
+            from.address.context = other.into();
+            let delete = NodeChange {
+                action: FileAction::Delete,
+                flags: change::Flags::None,
+                to: from.clone(),
+                from,
+            };
+
+            stage_realized_delete(&repository, &state, &delete, true)
+                .await
+                .expect("the delete stages");
+
+            let rows: Vec<(RepositoryId, NodeID)> = state
+                .link_list(repository.clone())
+                .await
+                .expect("listing the links")
+                .into_iter()
+                .map(|row| (row.repository, row.local_node))
+                .collect();
+            assert_eq!(rows, [(linked, b)], "{from_flags:?}");
+        }
+    }))
+    .await;
+}
+
+/// Relinking a move into a path below a link fails as an internal error and moves and stages
+/// nothing in the tree searched: the lookup of the destination's directory crosses the link.
+#[tokio::test]
+async fn relinking_a_move_into_a_path_below_a_link_fails_and_stages_nothing() {
+    Box::pin(with_execution(async {
+        let (immutable, mutable, _execution) =
+            test_store_create().await.expect("making test stores");
+        let repository = in_memory::repository(immutable, mutable);
+        let linked_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision_holding(&repository, linked_id, &["x.txt"]).await;
+        let state = State::new();
+        let link = in_memory::add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            in_memory::link_node("lib", linked_id, pin),
+            "lib",
+        )
+        .await;
+        let other = in_memory::add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            file("other.txt"),
+            "other.txt",
+        )
+        .await;
+        let placed = async || {
+            let mut placed = Vec::new();
+            for node in [link, other] {
+                let node = state
+                    .node(repository.clone(), node)
+                    .await
+                    .expect("the node");
+                placed.push((node.flags, node.parent));
+            }
+            placed
+        };
+        let placed_before = placed().await;
+        let relative = |path: &str| RelativePath::new_from_initial_path(path).expect("the path");
+
+        let refused = relink_moved_node(
+            &state,
+            &repository,
+            &relative("other.txt"),
+            other,
+            &relative("lib/x.txt/moved.txt"),
+            true,
+        )
+        .await
+        .expect_err("the destination lies below the link");
+
+        assert!(refused.is_internal(), "{refused:?}");
+        assert_eq!(placed().await, placed_before);
     }))
     .await;
 }

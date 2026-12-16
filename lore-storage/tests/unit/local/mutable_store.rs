@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic;
 
+use lore_base::cancellation::test_util::cancelled_at_its_first_wait;
 use lore_storage::FlushOptions;
 use lore_storage::Hash;
 use lore_storage::Partition;
@@ -717,8 +718,14 @@ async fn a_list_leaves_out_no_key_a_fan_out_moves_while_it_walks() {
 
 /// The keys `stream` sends, sorted.
 async fn listed_keys(stream: lore_storage::store_types::KeyValueStream) -> Vec<Hash> {
-    use futures::StreamExt;
-    sorted_keys(stream.map(|(key, _)| key).collect::<Vec<_>>().await)
+    use futures::TryStreamExt;
+    sorted_keys(
+        stream
+            .map_ok(|(key, _)| key)
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("the listing ends without an error"),
+    )
 }
 
 /// `keys`, typed as branch metadata as the store keeps them, sorted.
@@ -2354,6 +2361,77 @@ async fn a_store_joins_only_a_claim_it_already_holds() {
     assert!(!lock.is_held());
 }
 
+/// **A cancel stops a store opening while it waits for the flock another process holds**, and the
+/// store then opens as before.
+#[tokio::test]
+async fn a_cancel_stops_an_opening_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+
+    let dir = lore_base::test_util::TempDir::new("ms_cancel_open_");
+    let directory = dir.to_path_buf().join("mutable");
+    std::fs::create_dir_all(&directory).unwrap();
+    let elsewhere = FSLock::acquire_exact_path(&directory.join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let immutable = make_in_memory_immutable().await;
+    let (opened, sites) = cancelled_at_its_first_wait(LocalMutableStore::new(
+        Some(dir.to_path_buf()),
+        MutableStoreSettings::default(),
+        immutable.clone(),
+    ))
+    .await;
+    assert!(matches!(opened, Err(LocalMutableStoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(
+        LocalMutableStore::new(
+            Some(dir.to_path_buf()),
+            MutableStoreSettings::default(),
+            immutable,
+        )
+        .await
+        .is_ok()
+    );
+}
+
+/// **A cancel stops a span claim waiting for the flock another process holds**, and the span is
+/// then claimed as before.
+#[tokio::test]
+async fn a_cancel_stops_a_span_claim_waiting_for_the_flock() {
+    use lore_base::fs::lock::FSLock;
+    use lore_storage::immutable_store::StoreError;
+    use lore_storage::mutable_store::MutableStore;
+
+    let dir = lore_base::test_util::TempDir::new("ms_cancel_span_");
+    let store = Arc::new(
+        LocalMutableStore::new(
+            Some(dir.to_path_buf()),
+            MutableStoreSettings::default(),
+            make_in_memory_immutable().await,
+        )
+        .await
+        .unwrap(),
+    );
+    let elsewhere = FSLock::acquire_exact_path(&dir.to_path_buf().join("mutable").join("lock"))
+        .await
+        .expect("another process takes the flock");
+
+    let (claimed, sites) = cancelled_at_its_first_wait(store.clone().hold_for_command()).await;
+    assert!(matches!(claimed, Err(StoreError::Cancelled(_))));
+    assert!(
+        matches!(sites.as_slice(), [site] if site.file().ends_with("store_lock.rs")),
+        "{sites:?}"
+    );
+
+    drop(elsewhere);
+    assert!(store.clone().hold_for_command().await.unwrap().is_some());
+}
+
 /// **A store reloads at its first claim after its flock was released, although the epoch is
 /// unchanged, unless it reuses its state across holds.** The claim records whether it reloaded.
 #[tokio::test]
@@ -3190,8 +3268,7 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
 
         // Phase 1: insert one Instance and one BranchMetadata in the same bucket and
         // verify list(Instance) finds the Instance. The simple two-entry shape is the
-        // original failing case from the test_background_prune_during_clone smoke
-        // flake.
+        // original failing case, which a listing of instances after a clone hit.
         let d1_inst1 = 0u8;
         let d1_meta = if stride >= 2 { 1u8 } else { 0u8 };
 
@@ -3226,7 +3303,7 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
             .unwrap();
         let mut found_phase1: Vec<(Hash, Hash)> = Vec::new();
         while let Some(item) = stream.next().await {
-            found_phase1.push(item);
+            found_phase1.push(item.unwrap());
         }
         assert_eq!(
             found_phase1.len(),
@@ -3309,8 +3386,8 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
             .await
             .unwrap();
         let mut found_phase3: Vec<Hash> = Vec::new();
-        while let Some((_k, v)) = stream.next().await {
-            found_phase3.push(v);
+        while let Some(item) = stream.next().await {
+            found_phase3.push(item.unwrap().1);
         }
         found_phase3.sort();
         let mut expected = vec![v_inst1, v_inst2, v_inst3];
@@ -3368,8 +3445,8 @@ async fn list_finds_typed_entries_at_each_fan_out_level() {
                 .await
                 .unwrap();
             let mut found_phase4: Vec<Hash> = Vec::new();
-            while let Some((_k, v)) = stream.next().await {
-                found_phase4.push(v);
+            while let Some(item) = stream.next().await {
+                found_phase4.push(item.unwrap().1);
             }
             found_phase4.sort();
             let mut expected = vec![v_inst1, v_inst2, v_inst3];

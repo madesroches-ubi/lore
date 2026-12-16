@@ -20,6 +20,7 @@ from link_helpers import (
 )
 from lore_parsers import parse_jsonl
 from test_utils import (
+    link_entries,
     pins_by_link_path,
     registered_links,
     read_text,
@@ -32,6 +33,65 @@ from test_utils import (
 pytestmark = pytest.mark.own_vfs(
     "links a repository, which a virtual clone does not hold"
 )
+
+
+@pytest.mark.smoke
+def test_mapped_link_list_names_each_repository_branch_once_with_its_mounts(
+    new_lore_repo,
+):
+    """`link list` prints a repository mounted from three folders as one group, under the name of
+    the branch it follows, and a repository pinned on another branch as a group of its own, under
+    that branch's name. `--json` reports every mount, in the same order, with its branch name, and
+    `link info` names the branch too."""
+    parent, linked = make_mapped_parent(new_lore_repo)
+    add_a_link(parent, linked, "/baz", link_path=MAPPED_BAZ)
+    other = make_repo(new_lore_repo, {"o.txt": "o\n"})
+    other.branch_create("release")
+    release_pin = push_revision(other, "Release", {"o.txt": "release\n"})
+    add_a_link(
+        parent,
+        other,
+        link_path="other",
+        pin=f"release@{release_pin}",
+        disable_branching=True,
+    )
+    linked_pin = pins_by_link_path(parent)[MAPPED_FOO]
+    main = linked.branch_info()
+    release = other.branch_info()
+
+    listed = parent.link_list()
+
+    assert listed.splitlines() == [
+        f"Link {linked.get_id()}",
+        f"  Branch: main ({main.id}) [tracking]",
+        f"  Revision: {linked_pin}",
+        "  Flags: None (0x0)",
+        "  Mounts:",
+        f"    {MAPPED_FOO} <- foo",
+        f"    {MAPPED_BAR} <- bar",
+        f"    {MAPPED_BAZ} <- baz",
+        "",
+        f"Link {other.get_id()}",
+        f"  Branch: release ({release.id}) [pinned]",
+        f"  Revision: {release_pin}",
+        "  Flags: DisableAutoFollow (0x1)",
+        "  Mounts:",
+        "    other <- /",
+        "",
+    ], listed
+    assert [
+        (entry["linkPath"], entry["branch"], entry["branchName"])
+        for entry in link_entries(parent)
+    ] == [
+        (MAPPED_FOO, main.id, "main"),
+        (MAPPED_BAR, main.id, "main"),
+        (MAPPED_BAZ, main.id, "main"),
+        ("other", release.id, "release"),
+    ]
+    info = parent.link_info("other")
+    assert f"  Branch: release ({release.id}) [pinned]" in info.splitlines(), info
+    [info] = parse_jsonl(parent.link_info("other", json=True), "linkInfo")
+    assert info["entry"]["branchName"] == "release"
 
 
 @pytest.mark.smoke
@@ -348,13 +408,13 @@ def test_mapped_link_nested_links_are_named_where_each_mount_holds_them(new_lore
     dumped = parse_jsonl(urc.repository_dump(json=True), "repositoryStateDumpNode")
     assert sorted(node["name"] for node in dumped) == [
         "a.txt",
-        "n1",
+        "n1/",
         "n1/n.txt",
-        "n1/pn",
+        "n1/pn/",
         "n1/pn/pn.txt",
-        "n2",
+        "n2/",
         "n2/n.txt",
-        "n2/pn",
+        "n2/pn/",
         "n2/pn/pn.txt",
     ]
     shallow = parse_jsonl(
@@ -362,12 +422,12 @@ def test_mapped_link_nested_links_are_named_where_each_mount_holds_them(new_lore
     )
     assert sorted(node["name"] for node in shallow) == [
         "a.txt",
-        "n1",
+        "n1/",
         "n1/n.txt",
-        "n1/pn",
-        "n2",
+        "n1/pn/",
+        "n2/",
         "n2/n.txt",
-        "n2/pn",
+        "n2/pn/",
     ]
 
 
@@ -396,9 +456,9 @@ def test_mapped_link_merged_in_reports_branches_where_the_working_tree_holds_the
     dumped = parse_jsonl(urc.repository_dump(json=True), "repositoryStateDumpNode")
     assert sorted(node["name"] for node in dumped) == [
         "a.txt",
-        "hh",
+        "hh/",
         "hh/h.txt",
-        "hh/xb",
+        "hh/xb/",
         "hh/xb/x.txt",
         "release.txt",
     ]

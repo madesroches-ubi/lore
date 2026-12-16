@@ -1625,6 +1625,13 @@ impl LinkReference {
             .then_some(branch)
     }
 
+    /// The pin of this row where it follows its parent's branch under a parent on `parent_branch`.
+    pub(crate) fn followed_pin(&self, parent_branch: BranchId) -> Option<Hash> {
+        self.foreign_branch(parent_branch)
+            .is_none()
+            .then_some(self.signature)
+    }
+
     /// Whether both carry the same pin, flags and branch, each row read under its own parent's
     /// branch, which is all a merge carries of a row.
     #[lore_macro::test_pub]
@@ -3333,14 +3340,18 @@ impl State {
         Ok(())
     }
 
+    /// The delta of this revision, refused as [`Oversized`] past [`DELTA_MAX_SIZE`] or where it
+    /// holds more entries than the tree's `delta_count`.
     pub async fn delta_block(
         &self,
         repository: Arc<RepositoryContext>,
     ) -> Result<Bytes, StateError> {
         let tree = self.tree(repository.clone()).await?;
+        let counted = u64::from(tree.delta_count) * size_of::<NodeDelta>() as u64;
         let options = immutable::read_options_from_repository(&repository)
             .with_cache()
-            .with_priority();
+            .with_priority()
+            .with_max_content_size(counted.min(DELTA_MAX_SIZE));
         immutable::read(
             repository,
             Address::zero_context_hash(tree.hash_delta),
@@ -3808,6 +3819,27 @@ impl State {
         Box::pin(self.block_file_metadata_load(repository, block_index)).await
     }
 
+    /// The address of the file metadata this tree records for `node`, zero where it records none.
+    ///
+    /// Answers [`Self::block_file_metadata`]'s future itself, mapped, so the caller's future holds
+    /// no second copy of the arguments.
+    pub fn file_metadata_hash(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> impl Future<Output = Result<Hash, StateError>> + Send + '_ {
+        let metadata_node = node_to_file_metadata(node);
+        futures::FutureExt::map(
+            self.block_file_metadata(repository, NodeFileMetadataBlock::index(metadata_node)),
+            move |block| {
+                Ok(block?
+                    .read()
+                    .node(NodeFileMetadata::index(metadata_node))
+                    .metadata)
+            },
+        )
+    }
+
     /// [`Self::block_file_metadata`] for a block that was not resident when asked for.
     #[lore_macro::test_pub]
     async fn block_file_metadata_load(
@@ -3934,16 +3966,9 @@ impl State {
         #[cfg(feature = "state-hooks")]
         let waiting =
             crate::state::node::hooks::waiting(crate::state::node::hooks::Wait::FileMetadata);
-        let mut addresses = Box::pin(immutable::read(
-            repository.clone(),
-            Address::zero_context_hash(hash_file_metadata),
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(repository)
-                .with_cache()
-                .with_priority(),
-        ))
-        .await
-        .forward::<StateError>("Failed to deserialize file metadata block list")?;
+        let mut addresses = Box::pin(read_block_address_list(repository, hash_file_metadata))
+            .await
+            .forward::<StateError>("Failed to deserialize file metadata block list")?;
         #[cfg(feature = "state-hooks")]
         drop(waiting);
         if addresses.count::<Hash>() < block_count {
@@ -4044,16 +4069,9 @@ impl State {
         #[cfg(feature = "state-hooks")]
         let waiting =
             crate::state::node::hooks::waiting(crate::state::node::hooks::Wait::BlockLoad);
-        let mut addresses = immutable::read(
-            repository.clone(),
-            Address::zero_context_hash(hash_node),
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let mut addresses = read_block_address_list(repository, hash_node)
+            .await
+            .forward::<StateError>("Failed to deserialize node block list")?;
         #[cfg(feature = "state-hooks")]
         drop(waiting);
         if addresses.count::<Hash>() < block_count {
@@ -4847,6 +4865,14 @@ impl State {
     /// first parent and stays the first-parent line.
     pub fn reconciles_divergent_history(&self, current_revision: Hash) -> bool {
         self.is_merge() && self.parent_other() == current_revision
+    }
+
+    /// Whether the state is staged on `current_revision`, its tree built from that revision's: as
+    /// its first parent, or as the second parent of a merge that
+    /// [reconciles divergent history](Self::reconciles_divergent_history).
+    pub fn is_staged_on(&self, current_revision: Hash) -> bool {
+        self.parent_self() == current_revision
+            || self.reconciles_divergent_history(current_revision)
     }
 
     pub fn is_cherry_pick(&self) -> bool {
@@ -6239,12 +6265,8 @@ impl State {
             }
             Stop::Link(link) => link,
         };
-        if !repository.can_read_link(link.repository) {
-            lore_debug!(
-                "Path resolution stops at unauthorized repository {}",
-                link.repository,
-            );
-            return futures::future::Either::Left(std::future::ready(Err(NodeNotFound.into())));
+        if let Err(err) = ensure_link_readable(&repository, link.repository) {
+            return futures::future::Either::Left(std::future::ready(Err(err)));
         }
         let rest = path.get(stop.length + 1..).unwrap_or_default();
         futures::future::Either::Right(async move {
@@ -6253,7 +6275,7 @@ impl State {
             let found = link_state
                 .locate_node_below_boxed(repository.clone(), link.node, rest)
                 .await?;
-            Ok(found.or_held((repository, link_state)))
+            Ok(found.or_held((repository, link_state), rest))
         })
     }
 
@@ -7027,7 +7049,8 @@ impl State {
         parse_link_merge_state(data.as_ref())
     }
 
-    /// The link registry as the state was last serialized with, ignoring the runtime copy.
+    /// The link registry as the state was last serialized with, ignoring the runtime copy, refused
+    /// as [`Oversized`] past [`MAX_LINK_COUNT`] links.
     async fn serialized_link_list(
         &self,
         repository: Arc<RepositoryContext>,
@@ -7043,7 +7066,8 @@ impl State {
             None,
             immutable::read_options_from_repository(&repository)
                 .with_cache()
-                .with_priority(),
+                .with_priority()
+                .with_max_content_size(LINK_LIST_MAX_SIZE),
         )
         .await
         .forward::<StateError>("Failed to read state data")?
@@ -7070,6 +7094,35 @@ impl State {
         }
 
         self.serialized_link_list(repository).await
+    }
+
+    /// The hash of the link registry the state was serialized with, `None` once the runtime copy
+    /// is loaded, which may carry edits.
+    pub fn serialized_link_list_hash(&self) -> Option<Hash> {
+        self.runtime_read()
+            .link_list
+            .is_none()
+            .then(|| self.data_read().hash_link)
+    }
+
+    /// The hash the link registry serializes to, of the runtime copy where present.
+    fn link_list_signature(&self) -> Hash {
+        match self.runtime_read().link_list.as_ref() {
+            Some(link_list) if link_list.is_empty() => Hash::default(),
+            Some(link_list) => hash::hash_slice(link_list.as_bytes()),
+            None => self.data_read().hash_link,
+        }
+    }
+
+    /// Whether the link registry is the one `base`, a revision this tree shares its node IDs with,
+    /// holds.
+    pub(crate) async fn link_list_matches_base(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        base: Hash,
+    ) -> Result<bool, StateError> {
+        let held = Box::pin(self.base(repository, base)).await?;
+        Ok(held.link_list_signature() == self.link_list_signature())
     }
 
     /// Whether the link registry holds a link, answered from the runtime copy where present and
@@ -7170,26 +7223,9 @@ impl State {
             runtime.link_list.clone()
         };
 
-        let link_list = if let Some(link_list) = link_list {
-            link_list
-        } else {
-            let list_hash = { self.data_read().hash_link };
-            if !list_hash.is_zero() {
-                let data = immutable::read(
-                    repository.clone(),
-                    Address::zero_context_hash(list_hash),
-                    None,
-                    immutable::read_options_from_repository(&repository)
-                        .with_cache()
-                        .with_priority(),
-                )
-                .await
-                .forward::<StateError>("Failed to read state data")?
-                .to_aligned::<LinkReference>();
-                data.as_type_slice::<LinkReference>().to_vec()
-            } else {
-                vec![]
-            }
+        let link_list = match link_list {
+            Some(link_list) => link_list,
+            None => self.serialized_link_list(repository).await?,
         };
 
         for link in link_list.iter() {
@@ -7201,6 +7237,8 @@ impl State {
         Err(LinkNotFound.into())
     }
 
+    /// Registers the link of `link_id` at `local_node`, or moves an existing one to `signature`.
+    /// A new link is refused as [`Oversized`] where the registry holds [`MAX_LINK_COUNT`] links.
     #[allow(clippy::too_many_arguments)]
     pub async fn link_add(
         &self,
@@ -7219,6 +7257,11 @@ impl State {
                 }
             }
 
+            if link_list.len() >= MAX_LINK_COUNT {
+                return Err(StateError::from(Oversized {
+                    context: format!("link count limit reached: {MAX_LINK_COUNT}"),
+                }));
+            }
             link_list.push(LinkReference {
                 repository: link_id,
                 branch,
@@ -8578,13 +8621,14 @@ pub fn no_link_traversal() -> CanReadRepository {
     Arc::new(|_| false)
 }
 
-/// Maximum number of link hops a tree walk follows before giving up. Bounds
+/// Maximum number of link hops a tree walk follows before giving up, its path included. Bounds
 /// both unbounded link chains and link cycles so a walk terminates.
 pub const MAX_LINK_DEPTH: usize = 8;
 
 /// The entries of the tree of `state` below `path`, `max_depth` levels deep or all of them for 0,
-/// descending the links the link read policy of `repository` admits. With `include_last_revision`,
-/// each entry is attributed to the revision that last changed it.
+/// descending the links the link read policy of `repository` admits. A `path` naming a link mount
+/// lists the tree it mounts. With `include_last_revision`, each entry is attributed to the revision
+/// that last changed it.
 pub async fn gather_tree_paths(
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
@@ -8592,21 +8636,15 @@ pub async fn gather_tree_paths(
     max_depth: usize,
     include_last_revision: bool,
 ) -> Result<TreeWalk, StateError> {
-    let (walk_state, walk_repository, parent_node_id, starts_linked) = if path.is_empty() {
-        (state, repository, ROOT_NODE, false)
+    let own_id = repository.id;
+    let (walk_state, walk_repository, parent_node_id, link_depth) = if path.is_empty() {
+        (state, repository, ROOT_NODE, 0)
     } else {
-        let found = state.locate_node(repository.clone(), path.as_str()).await?;
-        if !found.is_valid() {
-            return Err(NodeNotFound.into());
-        }
-        let own_id = repository.id;
-        let (node, (walk_repository, walk_state)) = found.held((repository, state)).into_parts();
-        let starts_linked = walk_repository.id != own_id;
-        (walk_state, walk_repository, node, starts_linked)
+        locate_walk_root(state, repository, path.as_str()).await?
     };
 
     let mut walk = TreeWalk::default();
-    if starts_linked {
+    if walk_repository.id != own_id {
         walk.enter_repository(walk_repository.id);
     }
     enumerate_children(
@@ -8616,7 +8654,7 @@ pub async fn gather_tree_paths(
         path,
         0,
         max_depth,
-        0,
+        link_depth,
         &mut walk,
         include_last_revision,
     )
@@ -8626,6 +8664,53 @@ pub async fn gather_tree_paths(
     check_cancelled()?;
     walk.indices = HashMap::new();
     Ok(walk)
+}
+
+/// The node `path` names below the root of `state`, with the state and context holding it and the
+/// number of links crossed to reach it, read through each link the path crosses or ends at, so a
+/// mount names the tree it mounts. A link the link read policy of `repository` denies, whose
+/// linked state is absent, or past [`MAX_LINK_DEPTH`] links, where a walk from the root does not
+/// descend, resolves to nothing.
+async fn locate_walk_root(
+    mut state: Arc<State>,
+    mut repository: Arc<RepositoryContext>,
+    mut path: &str,
+) -> Result<(Arc<State>, Arc<RepositoryContext>, NodeID, usize), StateError> {
+    let mut root = ROOT_NODE;
+    let mut link_depth = 0;
+    loop {
+        check_cancelled()?;
+        let stop = state
+            .find_to_link::<true>(&repository, root, path, true)
+            .await?;
+        let link = match stop.at {
+            Stop::End if stop.node.is_valid_or_root_node_id() => {
+                return Ok((state, repository, stop.node, link_depth));
+            }
+            Stop::End | Stop::Missing => return Err(NodeNotFound.into()),
+            Stop::Link(link) => link,
+        };
+        if link_depth == MAX_LINK_DEPTH {
+            return Err(NodeNotFound.into());
+        }
+        ensure_link_readable(&repository, link.repository)?;
+        (repository, state) = link.open(&repository).await.map_err(|err| {
+            if !is_absent(&err) {
+                return err;
+            }
+            lore_debug!(
+                "Path resolution stops at absent linked state {} @ {}: {err}",
+                link.repository,
+                link.revision,
+            );
+            StateError::NodeNotFound(
+                NodeNotFound.chain_err_from(err, "opening the linked state a path crosses"),
+            )
+        })?;
+        link_depth += 1;
+        root = link.node;
+        path = path.get(stop.length + 1..).unwrap_or_default();
+    }
 }
 
 /// Walks the children of directory `parent_node_id` of `state` into `walk`. With
@@ -8699,12 +8784,8 @@ fn skip_linked_subtree(
     failures: Option<&mut AttributionFailures>,
 ) -> Result<(), StateError> {
     match err {
-        StateErrors::SlowDown(_) | StateErrors::Cancelled(_) => return Err(err),
-        StateErrors::NotFound(_)
-        | StateErrors::NodeNotFound(_)
-        | StateErrors::LinkNotFound(_)
-        | StateErrors::RevisionNotFound(_)
-        | StateErrors::AddressNotFound(_) => {
+        _ if err.is_slow_down_or_cancelled() => return Err(err),
+        _ if is_absent(&err) => {
             lore_debug!("{prefix} at {repository} @ {revision}: {err}");
         }
         _ => {
@@ -8715,6 +8796,18 @@ fn skip_linked_subtree(
         failures.failed(err);
     }
     Ok(())
+}
+
+/// Whether `err` says what was read is not there.
+fn is_absent(err: &StateError) -> bool {
+    matches!(
+        err,
+        StateErrors::NotFound(_)
+            | StateErrors::NodeNotFound(_)
+            | StateErrors::LinkNotFound(_)
+            | StateErrors::RevisionNotFound(_)
+            | StateErrors::AddressNotFound(_)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8944,6 +9037,39 @@ const TREE_MAGIC: u32 = 0x3C71BF05u32;
 /// Maximum number of blocks in a tree. Guards against malicious or corrupt
 /// tree headers triggering unbounded allocations when blocks are accessed.
 pub const MAX_TREE_BLOCK_COUNT: u32 = 1_000_000;
+
+/// Largest delta [`State::delta_block`] reads. A larger one fails as [`Oversized`].
+pub const DELTA_MAX_SIZE: u64 = 1 << 30;
+
+/// Maximum number of links a revision registers. [`State::link_add`] refuses a link past it as
+/// [`Oversized`], and a larger link list fails to read as [`Oversized`].
+pub const MAX_LINK_COUNT: usize = 1_048_576;
+
+/// Largest link list a revision holds: a [`LinkReference`] for each of [`MAX_LINK_COUNT`] links.
+const LINK_LIST_MAX_SIZE: u64 = MAX_LINK_COUNT as u64 * size_of::<LinkReference>() as u64;
+
+/// Largest block address list a tree holds: a hash for each of [`MAX_TREE_BLOCK_COUNT`] blocks.
+const BLOCK_ADDRESS_LIST_MAX_SIZE: u64 = MAX_TREE_BLOCK_COUNT as u64 * size_of::<Hash>() as u64;
+
+/// Reads the block address list `list` names whole, refused as [`Oversized`] past
+/// [`BLOCK_ADDRESS_LIST_MAX_SIZE`].
+///
+/// Returns the read's future, without a future of its own.
+#[inline]
+fn read_block_address_list(
+    repository: &Arc<RepositoryContext>,
+    list: Hash,
+) -> impl Future<Output = Result<Bytes, ImmutableError>> + use<> {
+    immutable::read(
+        repository.clone(),
+        Address::zero_context_hash(list),
+        None,
+        immutable::read_options_from_repository(repository)
+            .with_cache()
+            .with_priority()
+            .with_max_content_size(BLOCK_ADDRESS_LIST_MAX_SIZE),
+    )
+}
 
 /// Tree format version identifiers
 #[repr(u32)]
@@ -9299,6 +9425,19 @@ pub async fn whole_move(change: &NodeChange) -> Result<Option<NodeChange>, State
         FileAction::Delete => moved(change.from.clone(), other),
         _ => moved(other, change.to.clone()),
     }))
+}
+
+/// Path resolution stops at a link into `linked` that the link read policy of `repository` denies,
+/// as at a path that names nothing.
+fn ensure_link_readable(
+    repository: &RepositoryContext,
+    linked: RepositoryId,
+) -> Result<(), StateError> {
+    if repository.can_read_link(linked) {
+        return Ok(());
+    }
+    lore_debug!("Path resolution stops at unauthorized repository {linked}");
+    Err(NodeNotFound.into())
 }
 
 /// Where a walk of a path stops, as [`State::find_to_link`] answers it: at `node`, which the
@@ -12154,7 +12293,7 @@ impl RecordedModifiedTimes {
 /// Name of the file stamped to read the working copy's own clock.
 const MODIFIED_TIME_PROBE: &str = "mtime-probe";
 
-/// The whole time [`wait_until_settled`] may spend on the filesystem's clock.
+/// The time after which [`wait_until_settled`] starts no further probe of the filesystem's clock.
 ///
 /// A filesystem whose stamps do not advance — one keeping a clock coarser than the tick the
 /// wait assumes, one handing out a single time for the whole run, or one failing every probe —
@@ -12269,28 +12408,41 @@ pub(crate) async fn time_before_next_write(dir: Option<&std::path::Path>) -> u64
 /// A file carrying the stamp the filesystem is still handing out can be written again without
 /// that stamp changing, so a time recorded for it cannot tell the two states apart. Holding
 /// the operation open until the filesystem has moved past every time it recorded leaves all
-/// of them able to, at the cost of at most the tick the filesystem is currently in — and never
-/// more than [`MODIFIED_TIME_SETTLE_LIMIT`], which is the ceiling on the whole wait rather than
-/// on the sleeps alone, so a probe that hangs cannot hold the operation either.
+/// of them able to, at the cost of at most the tick the filesystem is currently in — and no
+/// probe starts after [`MODIFIED_TIME_SETTLE_LIMIT`], so the wait ends at most one probe past it.
+/// The probe in flight at the limit is awaited: the IO driver carries out a dropped write, which
+/// could land after the probe is removed.
 ///
 /// A probe that failed says nothing about the clock — least of all that it has moved on — so
 /// the wait asks again rather than reading the failure as settled, and the limit is what ends a
 /// wait that cannot get an answer.
 ///
-/// The probe is removed on the way out however the wait ended, so a stamp file is not left
+/// The probe is removed on the way out however the wait returned, so a stamp file is not left
 /// behind in `dir`.
-pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) {
+///
+/// Answers whether the filesystem stamped later than `mtime_max`, `false` where the limit ended
+/// the wait first.
+pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) -> bool {
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
     let path = dir.join(MODIFIED_TIME_PROBE);
-    let _ = tokio::time::timeout(MODIFIED_TIME_SETTLE_LIMIT, async {
-        while stamp_probe(&path)
-            .await
-            .is_none_or(|stamp| mtime_max >= stamp)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let deadline = tokio::time::Instant::now() + MODIFIED_TIME_SETTLE_LIMIT;
+    let settled = loop {
+        if tokio::time::Instant::now() >= deadline {
+            break false;
         }
-    })
-    .await;
+        if stamp_probe(&path)
+            .await
+            .is_some_and(|stamp| stamp > mtime_max)
+        {
+            break true;
+        }
+        if deadline.saturating_duration_since(tokio::time::Instant::now()) <= POLL_INTERVAL {
+            break false;
+        }
+        tokio::time::sleep(POLL_INTERVAL).await;
+    };
     let _ = lore_io::IoDriver::global().remove_file(&path).await;
+    settled
 }
 
 /// The key a file's modification time is stored under in the mutable store.
@@ -12754,17 +12906,9 @@ async fn collect_node_blocks(
 
     let hash_node = state.tree(repository.clone()).await?.hash_node;
     if !hash_node.is_zero() {
-        let block_address = Address::zero_context_hash(hash_node);
-        let buffer = immutable::read(
-            repository.clone(),
-            block_address,
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(&repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let buffer = read_block_address_list(&repository, hash_node)
+            .await
+            .forward::<StateError>("Failed to deserialize node block list")?;
 
         let hash_slice = buffer.as_type_slice::<Hash>();
         addresses.reserve(hash_slice.len());
@@ -12784,17 +12928,9 @@ async fn collect_file_metadata_blocks(
 
     let hash_file_metadata = state.tree(repository.clone()).await?.hash_file_metadata;
     if !hash_file_metadata.is_zero() {
-        let block_address = Address::zero_context_hash(hash_file_metadata);
-        let buffer = immutable::read(
-            repository.clone(),
-            block_address,
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(&repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let buffer = read_block_address_list(&repository, hash_file_metadata)
+            .await
+            .forward::<StateError>("Failed to deserialize file metadata block list")?;
 
         let hash_slice = buffer.as_type_slice::<Hash>();
         addresses.reserve(hash_slice.len());
@@ -13708,6 +13844,22 @@ async fn collect_new_revision_metadata_fragments(
     Ok(addresses)
 }
 
+/// The addresses of every fragment of the content `addresses` name, the fragments their lists name
+/// included, that the local store holds no durable full match for ([`Collection::New`]).
+///
+/// Not an `async fn`, which would hold the collection's future in a state of its own.
+pub(crate) fn collect_new_content_fragments(
+    repository: Arc<RepositoryContext>,
+    addresses: &[Address],
+) -> impl Future<Output = Result<Vec<Address>, StateError>> + '_ {
+    collect_new_addresses(
+        repository,
+        addresses,
+        Collection::New,
+        Arc::new(StoreRequestTracker::default()),
+    )
+}
+
 /// The addresses among `addresses`, and among the fragments the lists of them name, that
 /// `collection` keeps. An address the local store holds no entry for is collected alone, unless
 /// [`Collection::Recovery`] finds the remote holds it as a list.
@@ -13884,6 +14036,8 @@ fn collect_new_addresses_recurse(
 /// Preconditions:
 /// - The changes must be conflict-free (no entries with `Flags::Conflict`)
 /// - All fragment data referenced by the changes must already exist in the immutable store
+/// - Every change must belong to `repository` ([`NodeChange::belongs_to`]), or the apply fails as
+///   an internal error
 #[lore_macro::test_pub]
 pub(crate) async fn apply_tree_changes(
     repository: Arc<RepositoryContext>,
@@ -13891,6 +14045,15 @@ pub(crate) async fn apply_tree_changes(
     source: &Arc<State>,
     changes: &mut [NodeChange],
 ) -> Result<(), StateError> {
+    if let Some(change) = changes
+        .iter()
+        .find(|change| !change.belongs_to(repository.id))
+    {
+        return Err(StateError::internal(format!(
+            "the merged change at {} lies below a link",
+            change.path()
+        )));
+    }
     crate::change::sort_by_path(changes);
 
     for change in changes
@@ -14282,7 +14445,7 @@ async fn walk_hierarchy(
             .child_tracked_reason(
                 level.states,
                 &path,
-                child_node.is_directory(),
+                child_node.is_directory_or_link(),
                 filter_mode.at_staged(child_node.is_staged()),
                 async || {
                     side.mapping

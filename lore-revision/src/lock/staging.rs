@@ -1265,7 +1265,7 @@ async fn lock_files(
                 "{} changed on the remote branch after the revision the instance is on",
                 path.as_str()
             );
-            Err(BranchAdvanced.into())
+            Err(BranchAdvanced::SYNC.into())
         }
         Err(error) => {
             locks.release(repository).await;

@@ -477,7 +477,8 @@ pub struct FileResetArgs {
 
     /// If given, the files will be reset to the last point of merge
     /// from this branch, or the branch point from this branch if no
-    /// merge has been performed.
+    /// merge has been performed. The branch is one the current branch
+    /// was created from, or one created from the current branch.
     #[clap(long, value_name = "branch")]
     last_merged_from: Option<String>,
 
@@ -988,6 +989,16 @@ pub fn handle_file_info(globals: LoreGlobalArgs, args: &FileInfoArgs) -> u8 {
                     anstyle::Reset,
                     status.join(", ")
                 );
+                if !data.link_repository.is_zero() {
+                    println!(
+                        "{}Linked from:{} {} ({}) at revision {}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset,
+                        display_path(data.link_path.as_str()),
+                        data.link_repository,
+                        data.link_revision
+                    );
+                }
             }
             LoreEvent::Metadata(data) => print_metadata(data, None, None),
             LoreEvent::Maintenance(data) => {
@@ -1482,9 +1493,14 @@ fn reset_info_total(count: &LoreFileResetCountData) -> u64 {
         + count.file_delete_count
 }
 
-fn reset_info_display(count: &LoreFileResetCountData) -> String {
+fn reset_info_display(count: &LoreFileResetCountData, dry_run: bool) -> String {
+    let (reset, deleted) = if dry_run {
+        ("Would reset", "would delete")
+    } else {
+        ("Reset", "deleted")
+    };
     format!(
-        "Reset {} ({} directories, {} files), deleted {} ({} directories, {} files)",
+        "{reset} {} ({} directories, {} files), {deleted} {} ({} directories, {} files)",
         count.directory_reset_count + count.file_reset_count,
         count.directory_reset_count,
         count.file_reset_count,
@@ -1500,18 +1516,22 @@ pub fn handle_file_reset(globals: LoreGlobalArgs, args: &FileResetArgs) -> u8 {
     // LoreFileResetCountData has no file_total field, so we use a spinner and
     // update the message on each Progress event via set_message.
     let bar = ProgressBar::new_spinner("Resetting...");
+    let dry_run = globals.dry_run();
 
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::FileResetBegin(_) if dry_run => {}
             LoreEvent::FileResetBegin(_data) => {
                 println!("Resetting file system changes");
             }
             LoreEvent::FileResetProgress(data) => {
-                bar.set_message(reset_info_display(&data.count));
+                bar.set_message(reset_info_display(&data.count, dry_run));
             }
             LoreEvent::FileResetEnd(data) => {
                 if reset_info_total(&data.count) > 0 {
-                    println!("{}", reset_info_display(&data.count));
+                    println!("{}", reset_info_display(&data.count, dry_run));
+                } else if dry_run {
+                    println!("No files would be reset");
                 } else {
                     println!("No files reset");
                 }
@@ -1767,7 +1787,7 @@ fn audit_row(
     format!("{span:>12}  {detail}")
 }
 
-/// The rows of the audit summary, reading each revision's attribution through
+/// The rows of the audit summary, reading each revision's attribution in its repository through
 /// `read_attribution`, which answers `None` for a revision it cannot read, and
 /// the authors' names through `resolve_names`, which maps each ID it knows to a
 /// name.
@@ -1779,7 +1799,7 @@ fn audit_row(
 #[lore_macro::test_pub]
 fn audit_rows(
     ranges: &[LoreFileAuditEventData],
-    mut read_attribution: impl FnMut(Hash) -> Option<AuditAttribution>,
+    mut read_attribution: impl FnMut(Partition, Hash) -> Option<AuditAttribution>,
     resolve_names: impl FnOnce(Vec<LoreString>) -> HashMap<String, String>,
 ) -> Vec<String> {
     let mut attributions: HashMap<(Partition, Hash), Option<AuditAttribution>> = HashMap::new();
@@ -1789,7 +1809,7 @@ fn audit_rows(
     {
         attributions
             .entry((data.repository, data.revision))
-            .or_insert_with(|| read_attribution(data.revision));
+            .or_insert_with(|| read_attribution(data.repository, data.revision));
     }
 
     let authors: Vec<LoreString> = attributions
@@ -1801,11 +1821,7 @@ fn audit_rows(
         .into_iter()
         .map(LoreString::from)
         .collect();
-    let names = if authors.is_empty() {
-        HashMap::new()
-    } else {
-        resolve_names(authors)
-    };
+    let names = resolve_names(authors);
 
     ranges
         .iter()
@@ -1858,13 +1874,18 @@ fn audit_attribution(reported: &[LoreMetadataEventData]) -> Option<AuditAttribut
     Some(AuditAttribution { author, timestamp })
 }
 
-/// Read a revision's attribution through `lore revision info`, and `None` where
+/// Read a revision's attribution in `repository` through `lore revision info`, and `None` where
 /// the call fails or its metadata cannot be read.
-fn read_audit_attribution(globals: LoreGlobalArgs, revision: Hash) -> Option<AuditAttribution> {
+fn read_audit_attribution(
+    globals: LoreGlobalArgs,
+    repository: Partition,
+    revision: Hash,
+) -> Option<AuditAttribution> {
     let info_args = LoreRevisionInfoArgs {
         revision: LoreString::from(revision.to_string()),
         delta: 0,
         metadata: 0,
+        repository,
     };
 
     let reported: Arc<Mutex<Vec<LoreMetadataEventData>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1949,7 +1970,7 @@ pub fn handle_file_audit(globals: LoreGlobalArgs, args: &FileAuditArgs) -> u8 {
     ranges.sort_unstable_by_key(|data| data.line_first);
     for row in audit_rows(
         &ranges,
-        |revision| read_audit_attribution(globals.clone(), revision),
+        |repository, revision| read_audit_attribution(globals.clone(), repository, revision),
         |user_ids| auth::resolve_user_ids(globals.clone(), user_ids),
     ) {
         println!("{row}");

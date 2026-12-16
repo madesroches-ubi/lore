@@ -1159,8 +1159,12 @@ pub struct ExecutionContext {
     /// or shutdown cancels it. `None` for a call nothing can cancel, such as a client command that
     /// is not armed.
     cancellation: Option<crate::runtime::Cancellation>,
-    /// The linked repositories that refused this call's caller, which the rest of the call skips.
-    denied_repositories: parking_lot::Mutex<std::collections::HashSet<crate::lore::RepositoryId>>,
+    /// The remote's answers to the branch queries of this call, while a [`KeptRemoteBranches`] lives.
+    remote_branches: arc_swap::ArcSwapOption<crate::branch::RemoteBranches>,
+    /// Whether each linked repository this call read granted the caller access, so the rest of the
+    /// call neither skips a readable one nor asks a refusing one again.
+    repository_access:
+        parking_lot::Mutex<std::collections::HashMap<crate::lore::RepositoryId, bool>>,
     /// The span this call runs in, read from `globals.trace_parent` when the context is built.
     /// `None` for a call with no valid `trace_parent`.
     trace: Option<opentelemetry::trace::SpanContext>,
@@ -1370,12 +1374,32 @@ impl ExecutionContext {
             .get_or_init(crate::branch::push::PushBudget::default)
     }
 
-    pub(crate) fn deny_repository(&self, id: crate::lore::RepositoryId) {
-        self.denied_repositories.lock().insert(id);
+    /// Keeps the remote's answers to this call's branch queries until the returned guard drops.
+    pub(crate) fn keep_remote_branches(self: &Arc<Self>) -> KeptRemoteBranches {
+        self.remote_branches.store(Some(Arc::default()));
+        KeptRemoteBranches(self.clone())
     }
 
-    pub(crate) fn repository_denied(&self, id: crate::lore::RepositoryId) -> bool {
-        self.denied_repositories.lock().contains(&id)
+    /// The remote's answers to this call's branch queries, where the call keeps them.
+    pub(crate) fn remote_branches(&self) -> Option<Arc<crate::branch::RemoteBranches>> {
+        self.remote_branches.load_full()
+    }
+
+    pub(crate) fn record_repository_access(&self, id: crate::lore::RepositoryId, granted: bool) {
+        self.repository_access.lock().insert(id, granted);
+    }
+
+    pub(crate) fn repository_access(&self, id: crate::lore::RepositoryId) -> Option<bool> {
+        self.repository_access.lock().get(&id).copied()
+    }
+}
+
+/// Drops the remote's answers [`ExecutionContext::keep_remote_branches`] kept.
+pub(crate) struct KeptRemoteBranches(Arc<ExecutionContext>);
+
+impl Drop for KeptRemoteBranches {
+    fn drop(&mut self) {
+        self.0.remote_branches.store(None);
     }
 }
 
@@ -1393,7 +1417,8 @@ impl Default for ExecutionContext {
             fragment_stats: OnceLock::new(),
             push_stats: OnceLock::new(),
             push_budget: OnceLock::new(),
-            denied_repositories: Default::default(),
+            remote_branches: Default::default(),
+            repository_access: Default::default(),
             environment: None,
             cancellation: None,
             trace: None,

@@ -38,6 +38,8 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::allocator::GrowVec;
+use lore_base::cancellation::CancellationCheck;
+use lore_base::cancellation::unless_cancelled;
 use lore_error_set::Internal;
 use lore_error_set::prelude::*;
 use lore_telemetry::InstrumentProvider;
@@ -73,6 +75,7 @@ use crate::Partition;
 use crate::TypedBytes;
 use crate::compress;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::errors::NotSupported;
 use crate::errors::PayloadNotFound;
 #[cfg(feature = "failure_generator")]
@@ -104,6 +107,7 @@ use crate::store_types::StoreObliterateStats;
 
 #[error_set]
 pub enum LocalImmutableStoreError {
+    Cancelled,
     NotSupported,
     PayloadNotFound,
 }
@@ -648,6 +652,46 @@ impl Drop for GcStopRequest<'_> {
     fn drop(&mut self) {
         if !self.terminate {
             self.requests.fetch_sub(1, atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// What stops a garbage collection pass before its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcStop {
+    /// The call the pass runs for was cancelled.
+    CallCancelled,
+    /// The store's garbage collection was asked to stop.
+    Requested,
+}
+
+impl GcStop {
+    /// What a pass this stops reports: `Cancelled` for a cancel, nothing for a stop request.
+    fn reported(self) -> Result<(), StoreError> {
+        match self {
+            Self::CallCancelled => Err(StoreError::from(Cancelled)),
+            Self::Requested => Ok(()),
+        }
+    }
+}
+
+/// What an eviction pass of [`LocalImmutableStore::evict_oldest`] did.
+#[derive(Default)]
+pub struct Eviction {
+    /// How many entries it evicted.
+    pub evicted: usize,
+    /// The write claim it took at its first eviction, if it took one.
+    pub writing: Option<StoreGuard>,
+    /// What stopped it before its end, if anything did.
+    pub stopped: Option<GcStop>,
+}
+
+impl Eviction {
+    /// A pass `stop` stopped before it evicted anything.
+    fn stopped_before_start(stop: GcStop) -> Self {
+        Self {
+            stopped: Some(stop),
+            ..Self::default()
         }
     }
 }
@@ -1905,13 +1949,9 @@ impl LocalImmutableStore {
             .map(|guard| Some(Claim::Held(guard)))
     }
 
-    /// Claims this store with `intent` and a counted guard of its own: for a span of use, as
-    /// [`crate::immutable_store::ImmutableStore::hold_for_command`] describes, or for a pass
-    /// whose guard has to keep the flock however long it runs.
-    ///
-    /// Always a counted guard, where [`Self::hold`] answers `None` inside a span: the
-    /// span is what the operations inside it rely on, so it must be held even when
-    /// another span already is.
+    /// Claims this store with `intent` and a counted guard of its own, for a pass or a task
+    /// whose guard has to keep the flock however long it runs. Always a counted guard, where
+    /// [`Self::hold`] answers `None` inside a span.
     ///
     /// # Errors
     ///
@@ -1927,6 +1967,28 @@ impl LocalImmutableStore {
             .acquire(intent)
             .await
             .internal("Failed to acquire store lock")?;
+        self.settle_claim(guard).await.map(Some)
+    }
+
+    /// Claims this store for a span of use, as
+    /// [`crate::immutable_store::ImmutableStore::hold_for_command`] describes, as [`Self::claim`]
+    /// does with read intent, unless the call the current task serves is cancelled while it waits,
+    /// see [`StoreLock::acquire_unless_cancelled`]. Always a counted guard: the span is what the
+    /// operations inside it rely on, so it is held even when another span already is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hold`], and `Cancelled` at a cancel.
+    async fn claim_span(&self) -> Result<Option<StoreGuard>, crate::immutable_store::StoreError> {
+        let Some(lock) = self.lock.as_ref() else {
+            return Ok(None);
+        };
+        let guard = lock
+            .acquire_unless_cancelled(Intent::Read)
+            .await
+            .forward::<crate::immutable_store::StoreError>(
+            "Failed to claim the immutable store for a command",
+        )?;
         self.settle_claim(guard).await.map(Some)
     }
 
@@ -2343,7 +2405,9 @@ impl LocalImmutableStore {
     ///
     /// # Errors
     ///
-    /// [`LocalImmutableStoreError`] if the store cannot be claimed or read.
+    /// [`LocalImmutableStoreError`] if the store cannot be claimed or read, `Cancelled` where the
+    /// call the current task serves is cancelled while it waits for the claim, see
+    /// [`StoreLock::acquire_unless_cancelled`].
     pub async fn new_claimed(
         path: Option<PathBuf>,
         settings: ImmutableStoreSettings,
@@ -2406,9 +2470,11 @@ impl LocalImmutableStore {
         // under the flock, and returned to the caller.
         let mut opening = match lock.as_ref() {
             Some(lock) => Some(
-                lock.acquire(Intent::Read)
+                lock.acquire_unless_cancelled(Intent::Read)
                     .await
-                    .internal("Failed to acquire store lock")?,
+                    .forward::<LocalImmutableStoreError>(
+                        "Failed to claim the immutable store to open it",
+                    )?,
             ),
             None => None,
         };
@@ -3861,6 +3927,21 @@ impl LocalImmutableStore {
         self.stop_requests.load(atomic::Ordering::Relaxed) > 0
     }
 
+    /// What stops garbage collection here, if anything: the cancel of the call the pass runs
+    /// for, whose cancellation is `cancellation`, or a stop request. A pass the library starts by
+    /// itself runs for no call, so only a stop request stops it.
+    #[cfg_attr(feature = "test-util", track_caller)]
+    #[inline]
+    fn gc_stop(&self, cancellation: &CancellationCheck) -> Option<GcStop> {
+        if cancellation.check().is_err() {
+            Some(GcStop::CallCancelled)
+        } else if self.gc_stop_requested() {
+            Some(GcStop::Requested)
+        } else {
+            None
+        }
+    }
+
     /// Report the end of a compaction pass and what it reclaimed. Called from every exit
     /// past the `compaction_begin`, including the stopped and failed ones, so a sink that
     /// saw a pass start always sees it finish.
@@ -3874,8 +3955,9 @@ impl LocalImmutableStore {
     /// an equal part per bucket, until it is below its share or has nothing left to evict. Runs
     /// only when the group stores at least `target_size` bytes and holds a payload it may evict.
     /// A protected local payload counts toward the size but is never evicted. Each bucket that
-    /// evicts is written when the store has a `path`. A stop request, or a fan-out of the group,
-    /// ends the pass. Returns how many payloads were evicted and their size in bytes.
+    /// evicts is written when the store has a `path`. A stop request, the cancel of the call the
+    /// pass runs for, or a fan-out of the group, ends the pass. Returns how many payloads were
+    /// evicted and their size in bytes.
     #[lore_macro::test_pub]
     async fn evict_group_sized(
         self: Arc<Self>,
@@ -3885,11 +3967,18 @@ impl LocalImmutableStore {
         protect_local_fragment: bool,
         sync_data: bool,
     ) -> (usize, usize) {
+        let cancellation = CancellationCheck::current();
         let group = &self.group[group_index];
         let bucket_count = group.bucket_count.load(atomic::Ordering::Relaxed);
         let (mut run, mut candidates, mut evicted) = (vec![], vec![], vec![]);
         let Some(bucket_sizes) = self
-            .bucket_payload_sizes(group, bucket_count, protect_local_fragment, &mut run)
+            .bucket_payload_sizes(
+                group,
+                bucket_count,
+                protect_local_fragment,
+                &cancellation,
+                &mut run,
+            )
             .await
         else {
             return (0, 0);
@@ -3918,7 +4007,7 @@ impl LocalImmutableStore {
 
             #[cfg(feature = "test-util")]
             crate::test_util::pause_point(crate::test_util::PausePoint::Evicting).await;
-            if self.gc_stop_requested() {
+            if self.gc_stop(&cancellation).is_some() {
                 lore_base::lore_debug!(
                     "Size eviction for group {group_index} stopping at bucket {bucket_index}"
                 );
@@ -4024,18 +4113,19 @@ impl LocalImmutableStore {
     }
 
     /// Stored and evictable payload bytes of each of the group's first `bucket_count` buckets,
-    /// or `None` once garbage collection is asked to stop. `run` is as for
-    /// [`Self::visit_payloads`].
+    /// or `None` once garbage collection stops, as [`Self::gc_stop`] with `cancellation` says.
+    /// `run` is as for [`Self::visit_payloads`].
     async fn bucket_payload_sizes(
         &self,
         group: &ImmutableStoreGroup,
         bucket_count: usize,
         protect_local_fragment: bool,
+        cancellation: &CancellationCheck,
         run: &mut Vec<BucketPayload>,
     ) -> Option<Vec<BucketSizes>> {
         let mut sizes = Vec::with_capacity(bucket_count);
         for bucket_index in 0..bucket_count {
-            if self.gc_stop_requested() {
+            if self.gc_stop(cancellation).is_some() {
                 return None;
             }
             let mut bucket_sizes = BucketSizes::default();
@@ -4175,7 +4265,9 @@ impl LocalImmutableStore {
 
     /// Evicts the least recently accessed entries of every bucket over its share of
     /// `max_capacity`, and returns how many, with the write claim the pass took at its first
-    /// eviction, if it took one.
+    /// eviction, if it took one, and what stopped it before its last group, if anything did. A
+    /// stop lands before the pass waits for its permit, once it holds the permit and before each
+    /// group, and a cancel also in the wait for the permit.
     ///
     /// The caller receives the claim and holds it while writing the buckets the pass evicted
     /// from, or until it delegates those writes to flushes that acquire their own claims. Without
@@ -4185,22 +4277,28 @@ impl LocalImmutableStore {
         &self,
         max_capacity: usize,
         sink: Option<&crate::gc_event::GcEventSinkRef>,
-    ) -> (usize, Option<StoreGuard>) {
+    ) -> Eviction {
+        let cancellation = CancellationCheck::current();
         let mut evict_count = 0;
         let mut began = false;
         // Taken at the first eviction and handed back with the count, so the epoch advances
         // once rather than per bucket, and not at all when there is nothing to evict.
         let mut writing = None;
+        let mut stopped = None;
 
-        if self.gc_stop_requested() {
-            return (0, None);
+        if let Some(stop) = self.gc_stop(&cancellation) {
+            return Eviction::stopped_before_start(stop);
         }
-        let Ok(_permit) = self.eviction.acquire().await else {
-            lore_base::lore_warn!("Evict oldest failed to get permit");
-            return (0, None);
+        let _permit = match unless_cancelled(self.eviction.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_closed)) => {
+                lore_base::lore_warn!("Evict oldest failed to get permit");
+                return Eviction::default();
+            }
+            Err(Cancelled) => return Eviction::stopped_before_start(GcStop::CallCancelled),
         };
-        if self.gc_stop_requested() {
-            return (0, None);
+        if let Some(stop) = self.gc_stop(&cancellation) {
+            return Eviction::stopped_before_start(stop);
         }
 
         let target_percentage = if self.settings.target_capacity_percentage > 0
@@ -4216,7 +4314,8 @@ impl LocalImmutableStore {
         let mut group_count = 0;
         let mut bucket_count = 0;
         for group in self.group.iter() {
-            if self.gc_stop_requested() {
+            stopped = self.gc_stop(&cancellation);
+            if stopped.is_some() {
                 break;
             }
 
@@ -4259,11 +4358,11 @@ impl LocalImmutableStore {
                     // the eviction permit `stop_gc` waits for; the next pass comes anyway.
                     Ok(BackgroundClaim::Busy) => {
                         lore_base::lore_debug!("Eviction deferred: the store is in use");
-                        return (evict_count, None);
+                        return Eviction::default();
                     }
                     Err(err) => {
                         lore_base::lore_warn!("Eviction could not claim the store: {err}");
-                        return (evict_count, None);
+                        return Eviction::default();
                     }
                 }
                 if let Some(sink) = sink {
@@ -4307,7 +4406,11 @@ impl LocalImmutableStore {
             );
         }
 
-        (evict_count, writing)
+        Eviction {
+            evicted: evict_count,
+            writing,
+            stopped,
+        }
     }
 
     /// Whether eviction may take an entry holding `data`, or its payload: any entry, or with
@@ -4387,10 +4490,15 @@ impl LocalImmutableStore {
 
     /// Run a compaction step over the next `compaction_parallel_groups` groups from `at`, or
     /// start a pass when `at` is `None` and the store holds at least `max_size` bytes. Returns
-    /// the group the next step starts at, or `None` when there is no step left to take. A step
-    /// in which a group stopped with work left returns the group it started at, so that a later
-    /// step repeats it. Every bucket is loaded first, and [`Self::compact_group_packfiles`]
-    /// leaves out a group with a bucket that failed to load.
+    /// the group the next step starts at, or `None` when there is no step left to take, when the
+    /// store is in use and cannot be claimed without waiting, or when a stop request lands before
+    /// the step waits for its permit or once it holds it. A step in which a group stopped with
+    /// work left returns the group it started at, so that a later step repeats it. The step fails
+    /// with `Cancelled` where the cancel of the call it runs for stopped it before it waits for its
+    /// permit, in that wait, once it holds the permit, or in a group, leaving the resume point
+    /// where it was. A group's other failure is returned in place of `Cancelled`. Every bucket is
+    /// loaded first, and [`Self::compact_group_packfiles`] leaves out a group with a bucket that
+    /// failed to load.
     #[lore_macro::test_pub]
     async fn compact_packfiles(
         self: Arc<Self>,
@@ -4399,6 +4507,7 @@ impl LocalImmutableStore {
         sync_data: bool,
         sink: Option<crate::gc_event::GcEventSinkRef>,
     ) -> Result<Option<usize>, StoreError> {
+        let cancellation = CancellationCheck::current();
         let target_percentage = self.settings.target_size_percentage;
         let target_size = (max_size * target_percentage) / 100;
 
@@ -4440,15 +4549,21 @@ impl LocalImmutableStore {
         }
         let _ = self.deserialize_all_buckets().await;
 
-        if self.gc_stop_requested() {
+        if let Some(stop) = self.gc_stop(&cancellation) {
+            stop.reported()?;
             return Ok(None);
         }
-        let Ok(_permit) = self.compaction.acquire().await else {
-            lore_base::lore_warn!("Compact packfiles failed to get permit");
-            return Ok(None);
+        let _permit = match unless_cancelled(self.compaction.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_closed)) => {
+                lore_base::lore_warn!("Compact packfiles failed to get permit");
+                return Ok(None);
+            }
+            Err(Cancelled) => return GcStop::CallCancelled.reported().map(|()| None),
         };
 
-        if self.gc_stop_requested() {
+        if let Some(stop) = self.gc_stop(&cancellation) {
+            stop.reported()?;
             return Ok(None);
         }
 
@@ -4527,10 +4642,19 @@ impl LocalImmutableStore {
                 .map_err(|_err| Internal::msg("Task failure"))
                 .map_err(StoreError::from)
                 .flatten();
-            if let Ok(group_completed) = &group_result {
-                completed &= *group_completed;
+            match group_result {
+                Ok(group_completed) => completed &= group_completed,
+                Err(err) => {
+                    completed &= !err.is_cancelled();
+                    if final_result
+                        .as_ref()
+                        .err()
+                        .is_none_or(StoreError::is_cancelled)
+                    {
+                        final_result = Err(err);
+                    }
+                }
             }
-            final_result = final_result.and(group_result.map(|_| ()));
         }
 
         if !completed {
@@ -4591,13 +4715,14 @@ impl LocalImmutableStore {
     ///
     /// Returns whether the group was left complete, or the error that ended a rewrite. `false`
     /// means a stop request or a fan-out ended the pass with work left, eviction included, and
-    /// the caller must hold the compaction resume point so a later pass repeats this group. An
-    /// error leaves the group to the next full pass, so that a group that keeps failing does not
-    /// hold back the groups after it. A group with a bucket that failed to
-    /// load is left alone and reported complete, so that the pass moves on: that bucket holds
-    /// none of its entries, so the payloads only it references would look unreferenced. So is a
-    /// group whose buckets are laid out for a fan-out not yet committed on disk, see
-    /// [`ImmutableStoreGroup::fan_out_uncommitted`].
+    /// the caller must hold the compaction resume point so a later pass repeats this group.
+    /// `Cancelled` means the cancel of the call the pass runs for ended it so, and the caller
+    /// holds the resume point alike. Any other error leaves the group to the next full pass, so
+    /// that a group that keeps failing does not hold back the groups after it. A group with a
+    /// bucket that failed to load is left alone and reported complete, so that the pass moves on:
+    /// that bucket holds none of its entries, so the payloads only it references would look
+    /// unreferenced. So is a group whose buckets are laid out for a fan-out not yet committed on
+    /// disk, see [`ImmutableStoreGroup::fan_out_uncommitted`].
     #[lore_macro::test_pub]
     #[allow(clippy::too_many_arguments)]
     async fn compact_group_packfiles(
@@ -4610,6 +4735,7 @@ impl LocalImmutableStore {
         instruments: CompactionInstruments,
         sink: Option<crate::gc_event::GcEventSinkRef>,
     ) -> Result<bool, StoreError> {
+        let cancellation = CancellationCheck::current();
         if path.is_some() && !Self::group_loaded(&self.group[group_index]).await {
             lore_base::lore_warn!(
                 "Packstore compactor skipping group {group_index}, a bucket of it failed to load"
@@ -4651,7 +4777,8 @@ impl LocalImmutableStore {
             .group_evicted_size
             .record(evicted_size as u64, &labels);
 
-        if self.gc_stop_requested() {
+        if let Some(stop) = self.gc_stop(&cancellation) {
+            stop.reported()?;
             return Ok(false);
         }
         let Some(path) = path.as_ref() else {
@@ -4686,12 +4813,13 @@ impl LocalImmutableStore {
         for (position, (&packfile, &original_size)) in
             reclaimable.iter().zip(&original_sizes).enumerate()
         {
-            if self.gc_stop_requested() {
+            if let Some(stop) = self.gc_stop(&cancellation) {
                 lore_base::lore_debug!(
                     "Packstore compactor stopping group {group_index} before packfile {packfile}"
                 );
                 completed = false;
                 unprocessed = position;
+                failure = stop.reported().err();
                 break;
             }
 
@@ -5437,7 +5565,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
     async fn hold_for_command(self: Arc<Self>) -> Result<Option<StoreGuard>, StoreError> {
         // Read intent: this hold is for ordering, not for permission. The first write
         // inside the span advances the epoch then.
-        Ok(self.claim(Intent::Read).await?.map(StoreGuard::into_span))
+        Ok(self.claim_span().await?.map(StoreGuard::into_span))
     }
 
     fn try_join_claim(&self) -> Option<StoreGuard> {
@@ -5973,14 +6101,14 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         // from it. No claim is taken to look, because a write claim advances the epoch as it
         // is taken: claiming to write while evicting nothing would tell every other process
         // on the store that it changed, several times a minute.
-        let writing;
+        let (writing, stopped);
         let evicted = timed!(
             self.instruments.operation_latency,
             &self.instruments.get_labels_for_operation_context("evict"),
             {
-                let (count, claim) = self.evict_oldest(max_capacity, sink.as_ref()).await;
-                writing = claim;
-                Ok(count)
+                let eviction = self.evict_oldest(max_capacity, sink.as_ref()).await;
+                (writing, stopped) = (eviction.writing, eviction.stopped);
+                Ok(eviction.evicted)
             }
         );
         // **A pass on a store whose background writes a hold holds back leaves its changes to the
@@ -6009,6 +6137,9 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             let _ = self.clone().flush_all(self.path.clone(), options).await;
         }
         drop(writing);
+        if let Some(stop) = stopped {
+            stop.reported()?;
+        }
         evicted.into()
     }
 
