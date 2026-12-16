@@ -39,11 +39,13 @@ use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::layer;
 use crate::link;
+use crate::lock;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore_debug;
 use crate::lore_limit_drain_tasks;
 use crate::lore_trace;
+use crate::lore_warn;
 use crate::node;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -701,11 +703,26 @@ pub async fn reset(
         .into());
     }
 
-    let (state_current, state_staged, _branch) =
+    let (state_current, state_staged, branch) =
         State::deserialize_current_and_staged(repository.clone())
             .await
             .forward::<ResetError>("Failed to deserialize revision state")?;
     let state_current_revision = state_current.revision();
+
+    // Read before anything is changed, so that a lock service that can't be reached fails the
+    // reset as a whole.
+    let (release, carried_paths) = lock::staging::prepare_abandoned_release(
+        &repository,
+        branch,
+        (
+            &state_current,
+            state_staged.as_ref().unwrap_or(&state_current),
+        ),
+        &parent_paths,
+        options.single_node,
+    )
+    .await
+    .forward_any::<ResetError>("reading the locks of the files the reset discards")?;
 
     let state_target = if revision.is_empty() {
         state_current.clone()
@@ -787,6 +804,7 @@ pub async fn reset(
     let modified_times = Arc::new(crate::state::RecordedModifiedTimes::default());
     // One operation covers the whole reset: it resolves the case each path is held in and
     // writes every file, and one opened per file would freeze a filesystem per file.
+    let roots = parent_paths.clone();
     let result = with_operation(repository.file_system(), async |operation| {
         let paths = walk_paths_returning_moves(
             &operation,
@@ -847,7 +865,44 @@ pub async fn reset(
         modified_times.discard();
     }
 
+    if result.is_ok() && !execution_context().globals().dry_run() {
+        finish_release(
+            &repository,
+            release,
+            &carried_paths,
+            (&roots, options.single_node),
+        )
+        .await;
+    }
+
     result
+}
+
+/// Takes the reset files out of the merge carry and releases the locks of those the reset left
+/// neither staged nor dirty. A failure is warned about: the files are already reset.
+async fn finish_release(
+    repository: &Arc<RepositoryContext>,
+    mut release: lock::staging::Release,
+    carried_paths: &[RelativePath],
+    (roots, single_node): (&[RelativePath], bool),
+) {
+    if !carried_paths.is_empty()
+        && let Err(error) =
+            crate::merge_carry::remove_paths(repository.clone(), carried_paths).await
+    {
+        lore_warn!("Failed to take the reset files out of the merge carry: {error}");
+    }
+    // Only the files the reset left neither staged nor dirty give up their lock.
+    match release
+        .retain_unpending_under(repository, roots, single_node)
+        .await
+    {
+        Ok(()) => release.apply(repository).await,
+        Err(error) => lore_warn!(
+            "The files are reset, but reading which of them stay staged failed, so their \
+             locks stay: {error}"
+        ),
+    }
 }
 
 /// Stores `state_staged` where a reset changed it, as the staged anchor, or deletes the anchor
@@ -982,6 +1037,18 @@ pub async fn reset_to_last_merged(
         "Found branch point {branch_point} from branch {branch:?} for current branch {branch_current}"
     );
 
+    // Read before anything is changed, so that a lock service that can't be reached fails the
+    // reset as a whole.
+    let (release, carried_paths) = lock::staging::prepare_abandoned_release(
+        &repository,
+        branch_current,
+        (&state_current, &state_staged),
+        &paths,
+        options.single_node,
+    )
+    .await
+    .forward_any::<ResetError>("reading the locks of the files the reset discards")?;
+
     let stats = Arc::new(reset_stats(
         &layer::list(repository.clone())
             .await
@@ -999,6 +1066,7 @@ pub async fn reset_to_last_merged(
     let producer_stats = stats.clone();
     let branch_id = branch.id;
 
+    let roots = paths.clone();
     let modified_times = Arc::new(crate::state::RecordedModifiedTimes::default());
     // One operation covers the whole reset, as it does for a reset to a named revision.
     let result = with_operation(repository.file_system(), async |operation| {
@@ -1052,6 +1120,16 @@ pub async fn reset_to_last_merged(
     })
     .send();
     store_staged_tree(&repository, &outer_state_staged).await?;
+
+    if result.is_ok() && !execution_context().globals().dry_run() {
+        finish_release(
+            &repository,
+            release,
+            &carried_paths,
+            (&roots, options.single_node),
+        )
+        .await;
+    }
 
     result
 }

@@ -24,6 +24,7 @@ use crate::layer;
 use crate::link;
 use crate::link::LinkFlags;
 use crate::link::LoreLinkChangeEventData;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Hash;
@@ -507,7 +508,15 @@ pub async fn add(
         .send();
 
         // Fold nested link revisions up into the top-level state (no-op if flat).
-        link::propagate_link_chain(&chain, token, link::LinkPinRealize::StateOnly).await?;
+        let touched = TouchedNodes::new(repository.id);
+        touched.linked();
+        link::propagate_link_chain(
+            &chain,
+            token,
+            link::LinkPinRealize::StateOnly,
+            Some(&touched),
+        )
+        .await?;
 
         state_staged.reparent_onto(state_current.revision());
 
@@ -517,9 +526,9 @@ pub async fn add(
             .await
             .forward::<LinkError>("Failed to serialize state")?;
 
-        crate::instance::store_staged_anchor(&repository, signature)
+        crate::lock::staging::store_staged_anchor_locked(&repository, signature, &touched)
             .await
-            .forward::<LinkError>("Failed to serialize anchor")?;
+            .forward_any::<LinkError>("Failed to serialize anchor")?;
         operation.modified_times().store(repository.clone()).await;
         Ok(())
     })

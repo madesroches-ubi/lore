@@ -4,7 +4,7 @@
 
 import os
 import pytest
-from error_types import INVALID_ARGUMENTS, ImproperArgumentsError
+from error_types import INVALID_ARGUMENTS, NOT_CONNECTED, ImproperArgumentsError, LoreException
 from lore_parsers import parse_jsonl, parse_status_json
 
 from lore import Lore
@@ -47,7 +47,7 @@ def test_decisions_stage_commit_and_show_in_another_instance(new_lore_repo):
         "docs/c.txt": (False, "neither"),
     }
 
-    assert _decided(repo, "set", ["docs"], offline=True) == {
+    assert _decided(repo, "set", ["docs"]) == {
         "docs/b.txt": (True, "file"),
         "docs/c.txt": (True, "file"),
     }
@@ -70,7 +70,7 @@ def test_decisions_stage_commit_and_show_in_another_instance(new_lore_repo):
         "docs/c.txt": (True, "file"),
     }
 
-    assert _decided(other, "clear", ["art/a.psd"], offline=True) == {"art/a.psd": (False, "file")}
+    assert _decided(other, "clear", ["art/a.psd"]) == {"art/a.psd": (False, "file")}
     assert _shown(other, ["art/a.psd"]) == {"art/a.psd": (False, "file")}
     assert _decided(other, "auto", ["art/a.psd"]) == {"art/a.psd": (True, "extensionList")}
     assert _shown(other, ["art/a.psd"]) == {"art/a.psd": (True, "extensionList")}
@@ -81,8 +81,8 @@ def test_the_output_names_the_source_in_words(new_lore_repo):
     """The plain output of `set` and of `show` names the file's own decision as its source."""
     repo: Lore = new_lore_repo()
     repo.write_commit_push("Initial commit", {"a.txt": "a\n"})
-    for verb in ("set", "show"):
-        output = repo.file_unmergeable(verb, ["a.txt"], offline=True)
+    for verb, offline in (("set", False), ("show", True)):
+        output = repo.file_unmergeable(verb, ["a.txt"], offline=offline)
         assert "a.txt: unmergeable, by the file's own decision" in output, verb
 
 
@@ -95,8 +95,8 @@ def test_a_targets_file_names_the_paths(new_lore_repo, scratch_dir):
     targets = scratch_dir("targets", create=True) / "paths.txt"
     targets.write_text("\n".join(os.path.relpath(os.path.join(repo.path, name), targets.parent) for name in ("a.txt", "b.txt")) + "\n")
 
-    for verb in ("set", "show"):
-        output = repo.file_unmergeable(verb, targets=str(targets), json=True, offline=True)
+    for verb, offline in (("set", False), ("show", True)):
+        output = repo.file_unmergeable(verb, targets=str(targets), json=True, offline=offline)
         assert _reported(output) == {"a.txt": (True, "file"), "b.txt": (True, "file")}, verb
     assert _shown(repo, ["c.txt"], offline=True) == {"c.txt": (False, "neither")}
 
@@ -111,3 +111,19 @@ def test_a_path_the_staged_revision_lacks_is_refused(new_lore_repo):
         repo.file_unmergeable("set", ["a.txt", "missing.txt"], offline=True)
     assert refused.value.returncode == INVALID_ARGUMENTS
     assert _shown(repo, ["a.txt"], offline=True) == {"a.txt": (False, "neither")}
+
+
+@pytest.mark.smoke
+def test_an_offline_decision_that_needs_a_lock_is_refused_and_changes_nothing(new_lore_repo):
+    """`set` offline on a file whose change takes its lock is refused as not connected, and `show`
+    and `status` are as they were."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Initial commit", {"a.txt": "a\n"})
+    before_status = repo.status(json=True, offline=True)
+
+    with pytest.raises(LoreException) as refused:
+        repo.file_unmergeable("set", ["a.txt"], offline=True)
+    assert refused.value.returncode == NOT_CONNECTED
+
+    assert _shown(repo, ["a.txt"], offline=True) == {"a.txt": (False, "neither")}
+    assert repo.status(json=True, offline=True) == before_status

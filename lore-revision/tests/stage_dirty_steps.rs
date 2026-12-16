@@ -5,7 +5,8 @@
 //! A process of its own: the stage spawns a walk per file onto the runtime's workers, whose
 //! finds only the process-wide count covers, which another test's finds would add to. The tests
 //! of this binary take [`COUNTING`] for their whole body, so no test's steps land in another's
-//! count.
+//! count. The measured stages run without the check a test build makes of the files each stage
+//! records, which lists the staged state itself ([`skip_stage_oracle`]).
 #![allow(clippy::disallowed_methods)] // Test fixture writes; not subject to write-token discipline.
 
 use lore_base::runtime::LORE_CONTEXT;
@@ -13,6 +14,7 @@ use lore_base::types::Hash;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreString;
+use lore_revision::lock::staging::skip_stage_oracle;
 use lore_revision::lore::RepositoryId;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
@@ -151,6 +153,7 @@ async fn children_staged(
 #[tokio::test]
 async fn staging_a_directorys_dirty_files_searches_its_chain_for_none_of_them() {
     let _counting = COUNTING.lock().await;
+    let _oracle = skip_stage_oracle();
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("the stores");
     LORE_CONTEXT
@@ -295,6 +298,7 @@ async fn folders_staged(instance: &TestRepository, staged: &State, dir: &str) ->
 #[tokio::test]
 async fn staging_new_directories_of_a_committed_directory_lists_it_once() {
     let _counting = COUNTING.lock().await;
+    let _oracle = skip_stage_oracle();
     let (immutable_store, mutable_store, execution) =
         test_store_create().await.expect("the stores");
     LORE_CONTEXT

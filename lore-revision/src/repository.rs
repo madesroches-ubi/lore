@@ -4836,6 +4836,8 @@ pub async fn branch_switch(
         }
     }
 
+    let discards_staged = global.force() || (options.reset && options.bare);
+
     if by_id && !global.dry_run() {
         branch::cache_name_mapping(repository.clone(), branch.id, branch_name).await;
     }
@@ -4901,6 +4903,15 @@ pub async fn branch_switch(
                 .forward::<RepositoryError>("Failed to rebase staged anchor")
             })
             .await?;
+        }
+
+        // A switch that discards the staged state discards a pending merge too: a stale carry
+        // would stage its files again at a later commit, and keep their locks out of the next
+        // push's sweep. A bare switch runs no sync to delete it, and the sync of any other already
+        // has.
+        if discards_staged && let Err(error) = crate::merge_carry::delete(repository.clone()).await
+        {
+            lore_warn!("Failed to delete the merge carry the switch discards: {error}");
         }
 
         if branch_location == LoreBranchLocation::Remote {

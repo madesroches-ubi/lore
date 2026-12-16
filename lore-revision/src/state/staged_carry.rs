@@ -58,9 +58,14 @@ pub(crate) struct StagedPath {
 /// The files staged below a moved directory, which the diff does not report, are found apart
 /// ([`staged_files_below`]).
 /// A directory that only holds staged files carries nothing of its own.
+///
+/// With a `scope`, only the changes at or below it are read, each spelled from it, and a change
+/// that has one end outside it is reported by the end inside. The files staged below a moved
+/// directory are found whole, whatever the scope.
 pub(crate) async fn collect_staged_paths(
     repository: &Arc<RepositoryContext>,
     staged: &Arc<State>,
+    scope: Option<RelativePath>,
 ) -> Result<Vec<StagedPath>, StateError> {
     let current = State::deserialize(repository.clone(), staged.parent_self()).await?;
     let changes = super::diff_collect(
@@ -68,7 +73,7 @@ pub(crate) async fn collect_staged_paths(
         current.clone(),
         repository.clone(),
         staged.clone(),
-        None,
+        scope,
         FilterMode::CHANGES,
     )
     .await?;
@@ -211,7 +216,7 @@ async fn staged_files_below(
 
 /// Whether `node`, staged as moved below the parent `parent` in `staged`, stands elsewhere in
 /// `current`: below another parent, or under another name.
-async fn moved_apart(
+pub(crate) async fn moved_apart(
     repository: &Arc<RepositoryContext>,
     (current, staged): (&Arc<State>, &Arc<State>),
     node: NodeID,
@@ -520,6 +525,7 @@ pub(crate) async fn restage_carried(
             Some(operation),
             (from, &staged.path),
             options,
+            None,
         )
         .await
         {

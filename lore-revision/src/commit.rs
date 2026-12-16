@@ -49,6 +49,7 @@ use crate::interface::LoreMetadataType;
 use crate::interface::LoreString;
 use crate::layer;
 use crate::link;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -1690,6 +1691,9 @@ async fn commit_link_only_moving(
 
     link_modified_times.store(link_repository.clone()).await;
 
+    // What the commit stages in the parent's own tree, for its lock step: the pins of the links it
+    // commits are changes inside a link, and a directory holding one moves with its files.
+    let touched = TouchedNodes::new(repository.id);
     repin_mounts_of_committed(
         operation,
         (&owner_repository, &owner_state),
@@ -1701,6 +1705,7 @@ async fn commit_link_only_moving(
         (Some(link_staged_revision), link_signature),
     )
     .await?;
+    touched.linked();
 
     for i in (0..chain.levels.len()).rev() {
         let level = &chain.levels[i];
@@ -1789,6 +1794,7 @@ async fn commit_link_only_moving(
             (child_staged, child_signature),
         )
         .await?;
+        touched.linked();
     }
 
     // The commit holds the merges of the link and of the links on the way to it, so the rows the
@@ -1799,11 +1805,13 @@ async fn commit_link_only_moving(
         && !state_parent_staged.link_merge_hash().is_zero()
         && settle_committed_link_rows(&repository, &state_parent_staged, outermost).await?;
 
-    if state_parent_staged.holds_promoted_moves() {
+    let promoted = state_parent_staged.holds_promoted_moves();
+    if promoted {
         Box::pin(crate::file::stage::stage_promoted_moves_of_call(
             &repository,
             &state_parent_staged,
             None,
+            Some(&touched),
         ))
         .await
         .forward::<CommitError>("Failed to stage the move of a directory holding the link")?;
@@ -1814,9 +1822,19 @@ async fn commit_link_only_moving(
             .await
             .forward::<CommitError>("Failed to serialize parent state")?;
 
-        crate::instance::store_staged_anchor(&repository, parent_signature)
+        if promoted {
+            crate::lock::staging::store_staged_anchor_locked(
+                &repository,
+                parent_signature,
+                &touched,
+            )
             .await
-            .forward::<CommitError>("Failed to store staged anchor")?;
+            .forward_any::<CommitError>("Failed to store staged anchor")?;
+        } else {
+            crate::instance::store_staged_anchor(&repository, parent_signature)
+                .await
+                .forward::<CommitError>("Failed to store staged anchor")?;
+        }
     }
     // Only a commit that ends a merge restores its carry, so that is boxed rather than held by
     // every link's commit.
@@ -8705,6 +8723,7 @@ pub(crate) async fn prune_dirty_for_commit(
         Box::pin(crate::file::stage::stage_promoted_moves_of_call(
             &repository,
             &state,
+            None,
             None,
         ))
         .await

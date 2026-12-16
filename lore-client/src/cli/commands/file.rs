@@ -143,8 +143,9 @@ pub struct FileUnmergeableArgs {
 pub enum FileUnmergeableCommands {
     /// Make files unmergeable, whatever the repository's extension list says.
     ///
-    /// Stages each file with the decision, as any staged file is staged: the
-    /// next commit records the decision with what the working tree holds
+    /// Staging an unmergeable file takes its lock, and the lock is held until
+    /// the change is pushed or reset, or the file is unstaged clean. Stages each file with the
+    /// decision, as any staged file is staged: the next commit records the decision with what the working tree holds
     /// then, a deletion included, so edits to the file that aren't staged yet
     /// go into that commit too. That commit reads every file staged, one
     /// whose content is unchanged included. Nothing on disk changes. A

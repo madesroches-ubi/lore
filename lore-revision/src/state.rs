@@ -7948,7 +7948,7 @@ impl DirtyWalkOptions {
 ///
 /// A new directory only marked and holding nodes is carried by them; see
 /// [`marked_directory_carried_by_children`].
-fn dirty_path_contributes(child: &Node, skip_staged: bool) -> bool {
+pub(crate) fn dirty_path_contributes(child: &Node, skip_staged: bool) -> bool {
     child.action_bits() != 0
         && !(skip_staged && child.is_staged())
         && !marked_directory_carried_by_children(child)
@@ -7989,7 +7989,7 @@ pub(crate) fn marked_directory_carried_by_children(node: &Node) -> bool {
 /// walk goes `through_moves`. A directory that records no path of its own is still walked, a
 /// moved or deleted one too: staging a file stages the directories above it, so a staged
 /// directory is where a dirty-only file lives.
-fn dirty_path_descends(child: &Node, contributes: bool, through_moves: bool) -> bool {
+pub(crate) fn dirty_path_descends(child: &Node, contributes: bool, through_moves: bool) -> bool {
     child.is_directory()
         && (!contributes || !child.is_dirty_delete() && (through_moves || !child.is_dirty_move()))
 }

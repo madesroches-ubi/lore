@@ -523,7 +523,7 @@ impl DynamoDbLockStore {
 
         let results = self
             .dynamodb
-            .batch_get_item(&self.table_name, items, false /* consistent */)
+            .batch_get_item(&self.table_name, items, true /* consistent */)
             .await
             .map_err(shedding_or_internal("failed to batch get lock items"))?;
 

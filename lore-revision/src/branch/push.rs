@@ -1523,6 +1523,11 @@ async fn push_targets(
         push_target(&targets[target], token, run, report)
     })
     .await;
+    // Whatever the other targets' outcome: the locks of what the instance no longer holds as
+    // pending are freed.
+    if let Some(root) = targets.first().filter(|root| root.mount.is_none()) {
+        crate::lock::staging::sweep_after_push(&root.repository, root.branch).await;
+    }
     if failures.is_empty() {
         return Ok(());
     }

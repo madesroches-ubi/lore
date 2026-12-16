@@ -20,9 +20,11 @@ use crate::find;
 use crate::interface::LoreEvent;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
+use crate::lock;
 use crate::lore::Hash;
 use crate::lore::execution_context;
 use crate::lore_debug;
+use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
 use crate::metadata::MetadataInherit;
@@ -605,6 +607,13 @@ pub(crate) async fn restore(
 
     if remote_pushed {
         branch::store_last_sync(repository.clone(), current_branch, revision).await;
+    }
+
+    if let Err(error) = crate::merge_carry::delete(repository.clone()).await {
+        lore_warn!("Failed to delete the merge carry the restore discards: {error}");
+    }
+    if remote_pushed {
+        lock::staging::sweep_after_push(&repository, current_branch).await;
     }
 
     LoreEvent::RevisionRestoreRevision(LoreRevisionRestoreRevisionEventData {

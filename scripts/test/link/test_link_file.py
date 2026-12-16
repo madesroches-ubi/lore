@@ -155,7 +155,7 @@ def test_unmergeable_refuses_a_link_and_passes_its_mount_by(new_lore_repo):
             with pytest.raises(ImproperArgumentsError):
                 repo.file_unmergeable(verb, [path], offline=True)
 
-    output = repo.file_unmergeable("set", None, json=True, offline=True)
+    output = repo.file_unmergeable("set", None, json=True)
     assert [entry["path"] for entry in parse_jsonl(output, "fileUnmergeable")] == [
         DEFAULT_PARENT_FILE
     ]

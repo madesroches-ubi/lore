@@ -338,6 +338,12 @@ impl NodeChange {
         changes_mode_flags(self, NodeFileMode::SUPPORTED)
     }
 
+    /// Whether either side of the change lies in a repository other than `repository`, which is
+    /// where a change at or below a link stands.
+    pub fn crosses_link(&self, repository: RepositoryId) -> bool {
+        self.from.mapping.repository.id != repository || self.to.mapping.repository.id != repository
+    }
+
     /// The side the change resolves to: `from` for a delete, `to` otherwise.
     pub fn resolved_side(&self) -> &NodeChangeState {
         match self.action {

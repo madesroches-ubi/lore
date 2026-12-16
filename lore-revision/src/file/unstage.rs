@@ -26,11 +26,14 @@ use crate::interface::LoreString;
 use crate::layer;
 use crate::link;
 use crate::link::LinkTracker;
+use crate::lock;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_trace;
+use crate::lore_warn;
 use crate::node::Node;
 use crate::node::NodeBlock;
 use crate::node::NodeFlags;
@@ -266,7 +269,7 @@ async fn unstage_parent(
     options: UnstageOptions,
     stats: Arc<UnstageStats>,
 ) -> Result<(), UnstageError> {
-    let (current_revision, _current_branch) = crate::instance::load_current_anchor(&repository)
+    let (current_revision, current_branch) = crate::instance::load_current_anchor(&repository)
         .await
         .forward::<UnstageError>("Failed to deserialize current revision anchor")?;
     let Ok(staged_revision) = crate::instance::load_staged_revision(&repository)
@@ -292,6 +295,18 @@ async fn unstage_parent(
                 format!("Failed to deserialize revision state {staged_revision}")
             })?;
     state_staged.hold_current_where_staged_on(&state_current);
+
+    // Read before anything is changed, so that a lock service that can't be reached fails the
+    // unstage as a whole.
+    let (mut release, carried) = lock::staging::prepare_abandoned_release(
+        &repository,
+        current_branch,
+        (&state_current, &state_staged),
+        &paths,
+        options.single_node,
+    )
+    .await
+    .forward_any::<UnstageError>("reading the locks of the files the unstage releases")?;
 
     let discard = Arc::new(Discards::default());
     let link_tracker = LinkTracker::new();
@@ -356,11 +371,14 @@ async fn unstage_parent(
 
         state_staged.mark_dirty();
 
-        if state_staged.holds_promoted_moves() {
+        let touched = TouchedNodes::new(repository.id);
+        let promoted = state_staged.holds_promoted_moves();
+        if promoted {
             Box::pin(crate::file::stage::stage_promoted_moves_of_call(
                 &repository,
                 &state_staged,
                 None,
+                Some(&touched),
             ))
             .await
             .forward::<UnstageError>("Failed to stage the move of a directory holding a staged link")?;
@@ -369,9 +387,15 @@ async fn unstage_parent(
             .serialize(repository.clone(), token)
             .await
             .forward::<UnstageError>("Failed to serialize staged revision state")?;
-        crate::instance::store_staged_anchor(&repository, signature)
-            .await
-            .forward::<UnstageError>("Failed to serialize staged anchor")?;
+        if promoted {
+            crate::lock::staging::store_staged_anchor_locked(&repository, signature, &touched)
+                .await
+                .forward_any::<UnstageError>("Failed to serialize staged anchor")?;
+        } else {
+            crate::instance::store_staged_anchor(&repository, signature)
+                .await
+                .forward::<UnstageError>("Failed to serialize staged anchor")?;
+        }
         Ok::<_, UnstageError>(Some(signature))
     })
     .await?;
@@ -382,6 +406,25 @@ async fn unstage_parent(
             revision: signature,
         })
         .send();
+    }
+
+    if !execution_context().globals().dry_run() {
+        if !carried.is_empty()
+            && let Err(error) = crate::merge_carry::remove_paths(repository.clone(), &carried).await
+        {
+            lore_warn!("Failed to take the unstaged files out of the merge carry: {error}");
+        }
+        // Only the files the unstage left neither staged nor dirty give up their lock.
+        match release
+            .retain_unpending_under(&repository, &paths, options.single_node)
+            .await
+        {
+            Ok(()) => release.apply(&repository).await,
+            Err(error) => lore_warn!(
+                "The files are unstaged, but reading which of them stay staged failed, so their \
+                 locks stay: {error}"
+            ),
+        }
     }
 
     Ok(())
@@ -457,6 +500,7 @@ async fn unstage_from_layer(
         Box::pin(crate::file::stage::stage_promoted_moves_of_call(
             &layer_state.repository,
             &layer_state.state_staged,
+            None,
             None,
         ))
         .await

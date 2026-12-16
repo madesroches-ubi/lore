@@ -332,6 +332,14 @@ pub enum LoreCommands {
     /// the view: unchanged files included, with the deletion of what the
     /// working tree no longer holds, except what the view leaves out.
     /// `lore --force stage .` stages the whole working tree.
+    ///
+    /// Staging an unmergeable file takes its lock, and the whole stage fails, taking none, when
+    /// another user holds one of the locks or the branch has a newer revision that changes the
+    /// file: sync first. A file is unmergeable by its own decision (`lore file unmergeable`), else
+    /// by the repository's `unmergeable` extension list. Staging an unmergeable file offline, with
+    /// a remote configured, fails the same way, since its lock can't be taken, and so does staging
+    /// a file left to an extension list that isn't stored locally and can't be read. Staging a
+    /// file that is not unmergeable takes no lock.
     Stage(file::FileStageArgs),
     /// Mark files as dirty so they show up in `lore status` and get
     /// picked up by `lore stage` (no content is read or staged).
@@ -342,8 +350,16 @@ pub enum LoreCommands {
     /// `lore status --scan` or `lore stage --scan`.
     Dirty(file::FileDirtyArgs),
     /// Unstage changes to a file or directory
+    ///
+    /// Releases the caller's locks on the files unstaged, except on a file left dirty, such as one
+    /// with an unstaged edit, or changed by a commit not yet pushed, which keeps its lock until it
+    /// is reset, pushed or released with `lore lock release`.
     Unstage(file::FileUnstageArgs),
     /// Reset changes to a file or directory
+    ///
+    /// Releases the caller's locks on the files reset, except on a file left dirty or changed by a
+    /// commit not yet pushed, which keeps its lock until it is pushed or released with
+    /// `lore lock release`.
     Reset(file::FileResetArgs),
     /// Show differences between two revisions of a file
     Diff(file::FileDiffArgs),
@@ -352,13 +368,25 @@ pub enum LoreCommands {
     History(revision::RevisionHistoryArgs),
 
     /// Commit the staged revision
+    ///
+    /// A staged unmergeable file whose content is unchanged is released from the stage, unless the
+    /// commit keeps it staged. Its lock is freed by the next push of the branch.
     Commit(revision::RevisionCommitArgs),
 
     /// Synchronize to a repository state
+    ///
+    /// Takes the locks of staged files that carry over and are unmergeable on the incoming
+    /// revision. The locks of staged files the sync discards are freed by the next push of the
+    /// branch.
     #[clap(visible_alias("synchronize"))]
     Sync(revision::RevisionSyncArgs),
 
     /// Push commits to remote
+    ///
+    /// Once the push of the current branch is done, frees the locks you hold on that branch whose
+    /// file is no longer staged, dirty or carried by a pending merge, and not changed by a commit
+    /// still unpushed. That includes the files the push published and the files a sync, a switch,
+    /// a restore or a commit dropped.
     Push(branch::BranchPushArgs),
 
     /// Lock file

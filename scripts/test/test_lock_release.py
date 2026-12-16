@@ -47,6 +47,11 @@ def test_lock_release(new_lore_repo):
 
     repo.stage(scan=True)
     repo.commit()
+
+    # A file staged after the commit is still pending, so the push keeps its lock
+    with repo.open_file("subdir_a/file_a.txt", "w+b") as output_file:
+        output_file.write(os.urandom(1024))
+    repo.stage("subdir_a/file_a.txt")
     repo.push()
 
     # Lock release
@@ -56,4 +61,5 @@ def test_lock_release(new_lore_repo):
     with pytest.raises(LockInvalidPath):
         repo.lock_release("subdir_b/file_b.txt")
 
-    assert len(repo.lock_release("subdir_b/file_b.txt", force=True).released) == 1
+    # The push already freed the lock of the file it removed
+    assert len(repo.lock_release("subdir_b/file_b.txt", force=True).released) == 0

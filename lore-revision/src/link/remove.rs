@@ -15,6 +15,7 @@ use crate::fs::realize::MountedTree;
 use crate::fs::realize::open_mounted_tree;
 use crate::interface::LoreFileAction;
 use crate::link::LoreLinkChangeEventData;
+use crate::lock::staging::TouchedNodes;
 use crate::lore::Context;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -137,8 +138,15 @@ pub(crate) async fn remove(
             .forward::<LinkError>("Failed to remove link")?;
 
         // Fold nested link revisions up into the top-level state (no-op if flat).
-        crate::link::propagate_link_chain(&chain, token, crate::link::LinkPinRealize::StateOnly)
-            .await?;
+        let touched = TouchedNodes::new(repository.id);
+        touched.linked();
+        crate::link::propagate_link_chain(
+            &chain,
+            token,
+            crate::link::LinkPinRealize::StateOnly,
+            Some(&touched),
+        )
+        .await?;
         crate::link::serve_outermost_link(&operation, &chain).await?;
 
         state_staged.reparent_onto(state_current.revision());
@@ -149,9 +157,9 @@ pub(crate) async fn remove(
             .await
             .forward::<LinkError>("Failed to serialize state")?;
 
-        crate::instance::store_staged_anchor(&repository, signature)
+        crate::lock::staging::store_staged_anchor_locked(&repository, signature, &touched)
             .await
-            .forward::<LinkError>("Failed to serialize anchor")
+            .forward_any::<LinkError>("Failed to serialize anchor")
     })
     .await?;
 

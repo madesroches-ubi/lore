@@ -1810,11 +1810,12 @@ Decide whether files are unmergeable, or show what decides it
 
 Make files unmergeable, whatever the repository's extension list says.
 
-Stages each file with the decision, as any staged file is staged: the next commit records the decision with what the
-working tree holds then, a deletion included, so edits to the file that aren't staged yet go into that commit too. That
-commit reads every file staged, one whose content is unchanged included. Nothing on disk changes. A directory stands for
-every file below it, except the files below a link's mount, and a path naming a link, its mount or a path inside it is
-refused. A file that is unmergeable by its own decision already is left as it is.
+Staging an unmergeable file takes its lock, and the lock is held until the change is pushed or reset, or the file is
+unstaged clean. Stages each file with the decision, as any staged file is staged: the next commit records the decision
+with what the working tree holds then, a deletion included, so edits to the file that aren't staged yet go into that
+commit too. That commit reads every file staged, one whose content is unchanged included. Nothing on disk changes. A
+directory stands for every file below it, except the files below a link's mount, and a path naming a link, its mount or
+a path inside it is refused. A file that is unmergeable by its own decision already is left as it is.
 
 Files the view leaves out are reached only with `--force`, as a forced stage reaches them: without it, a directory
 passes them by and a path naming one is refused. A file the view leaves out, with no file in the working tree at its
@@ -2536,6 +2537,12 @@ regardless of its dirty flag, or with `--unchanged` even if it does not.
 them in one step. Use this when changes were made externally without going through `lore dirty`, or to recover after
 losing track of dirty state.
 
+Staging an unmergeable file takes its lock, and the whole stage fails, taking none, when another user holds one of the
+locks or the branch has a newer revision that changes the file: sync first. A file is unmergeable by its own decision
+(`lore file unmergeable`), else by the repository's `unmergeable` extension list. Staging an unmergeable file offline,
+with a remote configured, fails the same way, since its lock can't be taken, and so does staging a file left to an
+extension list that isn't stored locally and can't be read. Staging a file that is not unmergeable takes no lock.
+
 **Usage:** `lore stage [OPTIONS] <paths|--targets <file>>
        stage [OPTIONS] <COMMAND>`
 
@@ -2659,6 +2666,9 @@ Mark a file as copied (dirty)
 
 Unstage changes to a file or directory
 
+Releases the caller's locks on the files unstaged, except on a file left dirty, such as one with an unstaged edit, or
+changed by a commit not yet pushed, which keeps its lock until it is reset, pushed or released with `lore lock release`.
+
 **Usage:** `lore unstage <paths|--targets <file>>`
 
 ###### **Arguments:**
@@ -2672,6 +2682,9 @@ Unstage changes to a file or directory
 ## `lore reset`
 
 Reset changes to a file or directory
+
+Releases the caller's locks on the files reset, except on a file left dirty or changed by a commit not yet pushed, which
+keeps its lock until it is pushed or released with `lore lock release`.
 
 **Usage:** `lore reset [OPTIONS] <paths|--targets <file>>`
 
@@ -2737,6 +2750,9 @@ List revisions of a repository
 
 Commit the staged revision
 
+A staged unmergeable file whose content is unchanged is released from the stage, unless the commit keeps it staged. Its
+lock is freed by the next push of the branch.
+
 **Usage:** `lore commit [OPTIONS] <MESSAGE>`
 
 ###### **Arguments:**
@@ -2768,6 +2784,9 @@ Commit the staged revision
 
 Synchronize to a repository state
 
+Takes the locks of staged files that carry over and are unmergeable on the incoming revision. The locks of staged files
+the sync discards are freed by the next push of the branch.
+
 **Usage:** `lore sync [OPTIONS] [revision]`
 
 **Command Alias:** `synchronize`
@@ -2798,6 +2817,10 @@ Synchronize to a repository state
 ## `lore push`
 
 Push commits to remote
+
+Once the push of the current branch is done, frees the locks you hold on that branch whose file is no longer staged,
+dirty or carried by a pending merge, and not changed by a commit still unpushed. That includes the files the push
+published and the files a sync, a switch, a restore or a commit dropped.
 
 **Usage:** `lore push [OPTIONS] [branch]`
 

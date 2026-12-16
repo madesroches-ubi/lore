@@ -30,6 +30,8 @@ use lore_revision::revision::sync::SyncOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
 use lore_revision::state::diff_collect;
+use lore_transport::test_util::ScopeAnswer;
+use lore_transport::test_util::ScopeService;
 
 use super::instance::Edit;
 use super::instance::Instance;
@@ -938,7 +940,8 @@ fn with_remote_at(instance: &Instance, latest: Hash) -> Arc<RepositoryContext> {
         Ok(()),
         repository.id,
         Arc::new(PagedRemote::new(instance.main, latest)),
-    );
+    )
+    .with_repository(ScopeService::new(ScopeAnswer::Unimplemented));
     Arc::new(
         RepositoryContext::new(
             default_repository_creation_args(
@@ -980,6 +983,17 @@ async fn diverged_from(
     .await
     .expect("Failed to take the latest back to the first revision");
     commit_edits(instance, local, "Local").await;
+    let mut metadata = lore_revision::metadata::Metadata::new();
+    metadata
+        .set_string("unmergeable", "")
+        .expect("Failed to set the extension list");
+    let hash = metadata
+        .serialize(instance.repository.clone())
+        .await
+        .expect("Failed to store the repository metadata");
+    lore_revision::repository::metadata_store_hash(instance.repository.clone(), hash)
+        .await
+        .expect("Failed to record the repository metadata");
     with_remote_at(instance, latest)
 }
 
